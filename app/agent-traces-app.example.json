@@ -1,0 +1,10 @@
+{
+  "clientId": "client_…",
+  "projectId": "…",
+  "origin": "http://127.0.0.1:3100",
+  "apiUrl": "https://api.spiraldb.dev",
+  "authUrl": "https://auth.spiraldb.com",
+  "scandalUrl": "https://scandal.spiraldb.dev",
+  "scandalAudience": "https://scandal.spiraldb.dev",
+  "scopes": ["projects:read", "catalog:read", "tables:read"]
+}
