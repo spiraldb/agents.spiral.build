@@ -100,7 +100,10 @@ rows wait, and a start waits in step 2.
 You need [uv](https://docs.astral.sh/uv/), Node 20 or later, and a Spiral stack with
 `Table.ingest` and the `spiral.table.fold@1` Task
 ([spiraldb/spiraldb#10431](https://github.com/spiraldb/spiraldb/pull/10431)), with a Worker for
-the project.
+the project. `uv run` installs `spiral-sdk` 0.16.67 or later, the first release with both ingest
+and reads that outlive a storage grant
+([spiraldb/spiraldb#10575](https://github.com/spiraldb/spiraldb/pull/10575)); the app uses
+`@spiraldb/sdk` 0.1.15 or later.
 
 ### Configuration
 
@@ -108,14 +111,6 @@ The scripts take the project with `--project` or `AGENT_TRACES_PROJECT`, and the
 holds the source with `--source-project` or `AGENT_TRACES_SOURCE_PROJECT` (by default the same
 one). They talk to the stack that `SPIRAL__SERVER__URL` and `SPIRAL__SPFS__URL` name, or to the
 hosted stack the `spiral` CLI is signed in to when those are unset.
-
-No released `spiral-sdk` has `Table.ingest` yet. Until one does, point `SPIRAL_SDK` at the
-`lang/python/spiral-sdk` directory of a spiraldb checkout that has it, with libspiral built, and
-run the scripts through `./run.sh`, which installs that checkout in place of the released SDK:
-
-```bash
-export SPIRAL_SDK=~/Dev/spiraldb/spiraldb/lang/python/spiral-sdk
-```
 
 ### On a local stack
 
@@ -133,17 +128,17 @@ export AGENT_TRACES_PROJECT=<project>
    project. 200,000 rows hold 379 sessions, about 76 minutes of replay a pass.
 
    ```bash
-   ./run.sh replayer/copy_source.py export --rows 200000
+   uv run replayer/copy_source.py export --rows 200000
    ```
 
    ```bash
-   ./run.sh replayer/copy_source.py load
+   uv run replayer/copy_source.py load
    ```
 
 2. Create `observations_live` and its fold Automation:
 
    ```bash
-   ./run.sh replayer/create_tables.py
+   uv run replayer/create_tables.py
    ```
 
 3. Start the replayer, and leave it running:
@@ -152,14 +147,13 @@ export AGENT_TRACES_PROJECT=<project>
    replayer/run_replayer.sh
    ```
 
-4. The app reads through a ScanDAL server, which must include
-   [spiraldb/spiraldb#10575](https://github.com/spiraldb/spiraldb/pull/10575) (on `develop` since
-   2026-11-17): an older one fails a session page's reads about a minute after it opened them, on
-   an expired storage grant. A local stack's object store is plain-HTTP `localhost`, which the
-   server refuses as a custom endpoint. In a spiraldb worktree, set
-   `refuse_custom_endpoints: false` in `apps/spiral-scandal-server/src/main.rs` for a local build
-   only, `cargo build -p spiral-scandal-server`, and run it from `apps/spiral-scandal-server`,
-   where it serves `http://localhost:4281`:
+4. The app reads through a ScanDAL server, which must include #10575: an older one fails a
+   session page's reads about a minute after it opened them, on an expired storage grant. A local
+   stack's object store is plain-HTTP `localhost`, which the server refuses as a custom endpoint.
+   In a spiraldb worktree, set `refuse_custom_endpoints: false` in
+   `apps/spiral-scandal-server/src/main.rs` for a local build only,
+   `cargo build -p spiral-scandal-server`, and run it from `apps/spiral-scandal-server`, where it
+   serves `http://localhost:4281`:
 
    ```bash
    SPIRALDB__SPFS_ENDPOINT=$SPIRAL__SPFS__URL SPIRALDB__CAPABILITY_ISSUER=$SPIRAL_AUTH_URL ../../target/debug/scandal
@@ -169,7 +163,7 @@ export AGENT_TRACES_PROJECT=<project>
    token audience is its `127.0.0.1` address, and ScanDAL keeps the hosted audience:
 
    ```bash
-   ./run.sh replayer/register_app.py \
+   uv run replayer/register_app.py \
      --api-url "http://127.0.0.1:${SPIRAL__SERVER__URL##*:}" --auth-url "$SPIRAL_AUTH_URL" \
      --scandal-url http://localhost:4281 --scandal-audience https://scandal.spiraldb.dev
    ```
@@ -187,23 +181,24 @@ export AGENT_TRACES_PROJECT=<project>
 
 ### On a hosted stack
 
-Ingest and fold Tasks are not deployed to hosted stacks yet. Once they are, the same steps work
-with the hosted defaults: skip `load` and pass `--source-project agent-traces-560644` (or set
-`AGENT_TRACES_SOURCE_PROJECT`), skip step 4, and run `register_app.py` without endpoint flags.
+Hosted stacks have ingest and fold Tasks, and Spiral-managed Worker Pools run folds, since
+2026-11-17. The same steps work with the hosted defaults: skip `load` and pass
+`--source-project agent-traces-560644` (or set `AGENT_TRACES_SOURCE_PROJECT`), skip step 4, and run
+`register_app.py` without endpoint flags.
 
 ## Operating
 
-- `./run.sh replayer/status.py` prints the table's rows and fold Tasks, and checks that the folded
+- `uv run replayer/status.py` prints the table's rows and fold Tasks, and checks that the folded
   batches run from 0 without a gap and that no observation is there twice.
 - Stop the replayer with SIGTERM; it finishes the current batch. A restart resumes the schedule
   exactly where it stopped, shifted by the time it was stopped.
-- `./run.sh replayer/create_tables.py --reset` drops the table, its Automation and the resume
+- `uv run replayer/create_tables.py --reset` drops the table, its Automation and the resume
   state, and creates the table again, for a fresh replay.
 
 ## Known gaps
 
-- The app's first load aggregates the whole table, and an aggregate keeps at most 100,000
-  sessions exactly; it drops the rest. That is fine for a local slice, but a hosted replay passes
+- The app's first load aggregates the whole table, about 45 s for 220,000 rows in 158 files on a
+  local stack, and an aggregate keeps at most 100,000 sessions exactly; it drops the rest. That is fine for a local slice, but a hosted replay passes
   100,000 sessions in about two weeks, and reading every prompt for titles grows with it. A
   long-running deployment should bound the sessions list to a recent window.
 - A session's harness is the least `service_name` among its rows, and its model the greatest

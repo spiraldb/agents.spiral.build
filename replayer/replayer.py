@@ -31,7 +31,6 @@ import os
 import random
 import signal
 import time
-from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
@@ -141,15 +140,10 @@ def session_starts(head: spiral.BranchHead) -> dict[str, int]:
 
 class SourceReader:
     """Reads the source's timed rows in order, pass after pass. Virtual row
-    `(pass - 1) * rows + row` is source row `row` in pass `pass`.
+    `(pass - 1) * rows + row` is source row `row` in pass `pass`."""
 
-    It opens the source again for every chunk: in SDKs without spiraldb/spiraldb#10575, a
-    long-lived Table handle's reads fail once its storage grant expires."""
-
-    def __init__(
-        self, open_source: Callable[[], Table], rows: int, schedule: Schedule, start: int, chunk: int = 50_000
-    ) -> None:
-        self.open_source, self.rows, self.schedule, self.chunk = open_source, rows, schedule, chunk
+    def __init__(self, source: Table, rows: int, schedule: Schedule, start: int, chunk: int = 50_000) -> None:
+        self.source, self.rows, self.schedule, self.chunk = source, rows, schedule, chunk
         self.buffer = pa.table({})
         self.buffer_start = start
         self.originals = np.empty(0, dtype=np.int64)  # original observed times of the buffer's rows
@@ -169,7 +163,7 @@ class SourceReader:
         start = self.next_virtual_row
         passes, row = divmod(start, self.rows)
         end = min(self.rows, row + self.chunk)
-        rows = self.open_source().scan(row_ids=[(row, end)], row_id_column=SOURCE_ROW).to_table()
+        rows = self.source.scan(row_ids=[(row, end)], row_id_column=SOURCE_ROW).to_table()
         rows = rows.sort_by([(SOURCE_ROW, "ascending")]).drop_columns([SOURCE_ROW])
         self.buffer, self.buffer_start, self.pos = rows, start, 0
         self.originals = rows["observed_time"].cast(pa.int64()).to_numpy()
@@ -424,9 +418,6 @@ def main() -> None:
             np.fromiter(starts.values(), np.int64), last_ns, 60e9 / sessions_per_minute, realtime_ns, wall_anchor
         )
 
-    def open_source() -> Table:
-        return spiral_client.project(source_project).branch(BRANCH).table(SOURCE)
-
     state = recover(spiral_client, args.project, states)
     if state is None:
         # The first sessions started `--backfill` ago, so the live table opens with history.
@@ -434,7 +425,7 @@ def main() -> None:
             args.sessions_per_minute, parse_duration(args.realtime), time.time_ns() - parse_duration(args.backfill)
         )
         batch_seq = 0
-        reader = SourceReader(open_source, timed_rows, schedule, 0)
+        reader = SourceReader(source, timed_rows, schedule, 0)
         pending = Pending(interval_ns, emitted_before=0)
         log(
             f"fresh start: {schedule.sessions:,} sessions and {timed_rows:,} rows per pass, {args.backfill} of backfill"
@@ -446,7 +437,7 @@ def main() -> None:
         schedule = schedule_for(
             state["sessions_per_minute"], state["realtime_ns"], state["schedule_wall_anchor"] + stopped_for
         )
-        reader = SourceReader(open_source, timed_rows, schedule, state["resume_virtual_row"])
+        reader = SourceReader(source, timed_rows, schedule, state["resume_virtual_row"])
         pending = Pending(interval_ns, emitted_before=state["emitted_before"] + stopped_for)
         log(f"resuming at batch {batch_seq} in pass {reader.replay_pass} after {stopped_for / 1e9:,.0f} s stopped")
         # `state` stays the state before the next batch: a later restart that shifts it by its own
