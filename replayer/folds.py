@@ -1,4 +1,4 @@
-"""The fold Automations that append each live table's ingested segments on `main`."""
+"""The fold Automation that appends a table's ingested segments on `main`."""
 
 from __future__ import annotations
 

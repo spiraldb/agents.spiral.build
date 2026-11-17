@@ -32,10 +32,6 @@ export function clock(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }
 
-export function sourceDate(at: number): string {
-  return new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
-}
-
 export function repoName(repo: string | undefined): string | undefined {
   return repo?.replace(/^https?:\/\/github\.com\//, "");
 }

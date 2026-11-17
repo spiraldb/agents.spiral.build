@@ -4,10 +4,9 @@ import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 import { Icon, type IconName } from "./components/Icon.tsx";
 import { Lockup } from "./components/Lockup.tsx";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
-import { config } from "./config.ts";
+import { config, TABLES } from "./config.ts";
 import { LiveProvider, useLive, useNow } from "./data/live.tsx";
-import type { ReplayPosition } from "./data/liveStore.ts";
-import { ago, sourceDate } from "./format.ts";
+import { ago } from "./format.ts";
 import { LivePage } from "./pages/LivePage.tsx";
 import { SessionPage } from "./pages/SessionPage.tsx";
 import { SessionsPage } from "./pages/SessionsPage.tsx";
@@ -108,7 +107,7 @@ function IngestStatus() {
   let line: string;
   if (error) line = `Cannot reach Spiral: ${String(error)}`;
   else if (live.status === "error") line = `Reading failed: ${live.error}`;
-  else if (live.status === "waiting") line = "Waiting for the replayer to create the live tables.";
+  else if (live.status === "waiting") line = `Waiting for the replayer to create ${TABLES.observations}.`;
   else if (live.status === "connecting") line = "Connecting to Spiral…";
   else if (live.rowsSeenAt === undefined) line = "Following main. Waiting for the next fold.";
   else line = `Rows folded ${ago(live.rowsSeenAt, now)}`;
@@ -117,19 +116,17 @@ function IngestStatus() {
   return (
     <div className="at-ingest">
       <p className={`app-status ${tone}`} role="status">{line}</p>
-      {live.replay && <ReplayNote replay={live.replay} />}
+      {live.replayPass !== undefined && <ReplayNote pass={live.replayPass} />}
       <p className="at-ingest-project"><span>Project</span>{config.projectId}</p>
     </div>
   );
 }
 
-/** The live tables are a replay: say how it repeats sessions and where in the source it is. */
-function ReplayNote({ replay }: { replay: ReplayPosition }) {
+/** The live table is a replay: say how it repeats sessions. */
+function ReplayNote({ pass }: { pass: number }) {
   return (
     <p className="at-ingest-replay">
-      A live replay of SWE-chat, in pass {replay.pass}. Each pass starts every recorded session again under a new ID,
-      {" "}{replay.sessionsPerMinute} a minute, at its original pace for its first {Math.round(replay.realtimeMs / 60_000)} minutes.
-      {" "}This pass is replaying what SWE-chat recorded around {sourceDate(replay.sourceTime)} UTC.
+      A live replay of SWE-chat, in pass {pass}. Each pass starts every recorded session again under a new ID.
     </p>
   );
 }

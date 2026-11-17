@@ -13,11 +13,8 @@ from spiral.services.catalog.wire import CatalogEmpty, CatalogListNamespaceReque
 # The replay source: SWE-chat's sessions in arrival order, and each session's first and last time.
 SOURCE = "observations_by_arrival"
 WINDOWS = "session_windows"
-# The live tables the replayer ingests into.
+# The table the replayer ingests into.
 LIVE = "observations_live"
-ACTIVITY = "session_activity_live"
-PROGRESS = "replay_progress"
-LIVE_TABLES = (LIVE, ACTIVITY, PROGRESS)
 # Folds append only to `main`.
 BRANCH = "main"
 

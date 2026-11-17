@@ -5,14 +5,15 @@ arrive.
 
 - `replayer/` turns the [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code
   and Codex sessions, mapped to an observation schema, into a stream that never stops. It ingests
-  each batch into three tables, and fold Tasks append what it ingested.
+  each batch into one table, `observations_live`, and a fold Task appends what it ingested.
 - `app/` is a browser-only React app on `@spiraldb/sdk` and `@spiraldb/react`. It polls the
-  branch head, reads only the rows each fold appended, and replays any session.
+  branch head, reads only the rows each fold appended, computes sessions from them with
+  aggregate scans, and replays any session.
 
 ```
-observations_by_arrival ──▶ replayer.py ──ingest──▶ segments ──fold Task, every 60 s──▶ observations_live
-session_windows                                                                         session_activity_live
-                                                                                        replay_progress ──▶ app
+observations_by_arrival ──▶ replayer.py ──ingest──▶ segments ──fold Task, every 60 s──▶ observations_live ──▶ app
+session_windows                │
+                               └──▶ data/replayer-<project>.json (resume state)
 ```
 
 ## How the replay works
@@ -29,69 +30,67 @@ time. The replayer reads its timed rows in order, pass after pass:
   (`--sessions-per-minute`, `--realtime`). Every timestamp is moved onto that schedule, and
   `observed_time` is when the row arrived. Sessions SWE-chat has no timestamps for are skipped.
 - **A fresh start opens with history**: the first sessions started `--backfill` (15 minutes) ago.
+- **Token counts get typed columns.** SWE-chat keeps them in the `attributes` JSON; the replayer
+  copies them into `input_tokens` and `output_tokens` where those are null, so readers can sum
+  them.
 
-Every `--interval` (10 s) the rows due by then form one batch, which goes to three tables:
-
-| Table | Rows |
-| --- | --- |
-| `observations_live` | the batch's observations: the source's columns, `replay_pass`, `source_session_id` and `batch_seq`; sorted by `session_id`, `observed_time` |
-| `session_activity_live` | one rollup per session in the batch: counts, tokens, model, harness, title, first prompt |
-| `replay_progress` | one row per batch: its size, where the replay is in the source, and the state a restart resumes from |
+Every `--interval` (10 s) the rows due by then form one batch. `observations_live` holds the
+source's columns plus `replay_pass`, `source_session_id` and the `batch_seq` that ingested the
+row. It is sorted by `session_id`, `observed_time`, and keeps a bloom filter on `session_id`.
 
 ## Writing through ingest and folds
 
-The replayer does not commit. `Table.ingest(rows)` stores the rows as one numbered segment of the
-handle's writer and returns once they are durable: 0.06–0.1 s per batch on a local stack, where
-committing similar batches took 1.7–2.9 s. It makes no version, so no read sees the rows yet.
-Each table has an Automation that runs the `spiral.table.fold@1` Task every 60 s (the shortest
-interval an Automation takes). A fold appends the segments waiting on `main` as one version, in
-the table's sort order, so a table gains one sorted file a minute instead of one small file every
-10 s.
+The replayer does not commit. `Table.ingest(rows)` stores a batch as one numbered segment of the
+handle's writer and returns once it is durable: 0.04–0.1 s per batch on a local stack, where
+committing similar batches took 1.7–2.9 s. It makes no version, so no read sees the rows yet. An
+Automation runs the `spiral.table.fold@1` Task every 60 s (the shortest interval an Automation
+takes). A fold appends the segments waiting on `main` as one version, in the table's sort order,
+so the table gains one sorted file a minute instead of one small file every 10 s.
 
-That changes the design in four places.
+That shapes the design in four places.
 
-**Rows arrive a fold later, table by table.** A batch is visible about a fold interval after it
-was ingested, and the three tables fold independently, so for up to a minute a batch can be in
-`observations_live` but not yet in `session_activity_live`, or the other way round. The app
-measures "working now" and "the last full minute" from the newest folded event rather than the
-clock, and its status line says when rows last arrived. Its activity ribbon keeps the clock, so
-the fold lag shows as the empty strip at its right edge.
+**One table.** The first version also ingested per-session rollups and a progress row per batch
+into two more tables. Both repeated what the observations already say, and three tables folding
+independently could disagree for up to a minute. Now the app computes sessions itself (below),
+and each batch is a single segment, so a batch is in the table entirely or not at all.
 
-**Row IDs come from the fold.** Before, the replayer committed each batch itself, knew the row
-IDs it wrote, and recorded each session's row-ID range in `session_activity_live`, so the app
-read a session by range. Now a row has no ID until a fold appends it, and a fold numbers its rows
-in the table's sort order, by session, not in the order they were ingested. What still holds is
-that every fold numbers its rows above all earlier rows, so a reader that remembers the last row
-ID it read sees every later row exactly once. The app therefore:
+**Rows arrive a fold later.** A batch is visible about a fold interval after it was ingested.
+The app measures "working now" and "the last full minute" from the newest folded event rather
+than the clock, and its status line says when rows last arrived. Its activity ribbon keeps the
+clock, so the fold lag shows as the empty strip at its right edge.
 
-- reads a session by `session_id` alone, which the sort order makes cheap: each file's statistics
-  rule out the files and zones without it;
-- follows a session by reading its rows after the last row ID it saw, whenever the live view
-  sees new rows of that session;
-- fills its 15-minute event window with a filter on `observed_time`, which skips older folds'
-  files by their statistics, and orders events by time rather than row ID.
+**Row IDs come from the fold.** A row has no ID until a fold appends it, and a fold numbers its
+rows in the table's sort order, by session, not in the order they were ingested. Every fold
+numbers its rows above all earlier rows, though, so a reader that remembers the last row ID it
+read sees every later row exactly once. On each fold, the app reads the new rows' range, and
+within it:
 
-`session_activity_live` lost `first_row_id` and `last_row_id`, and `replay_progress` lost
-`live_first_row_id` and `live_last_row_id`; `committed_at` became `ingested_at`.
+- an aggregate scan grouped by `session_id`: event, tool-call and turn counts, token sums,
+  first and last times, harness, model, and the repo from `attributes` (`spql.json.get`);
+- the AI titles and user prompts, by a filter on `name`, for each session's title;
+- the rows of the last half hour, by a filter on `observed_time` that skips older folds' files by
+  their statistics, for the minute series and the event feed.
 
-**Resuming cannot rely on one commit.** The batch, its rollups and its resume state used to land
-in one commit, so the newest progress row was always consistent with the other tables. With
-ingest, each table's segments are durable separately and invisible until folded, and a new process
-cannot see the segments an earlier one left waiting. The replayer resumes like this:
+A session page finds its rows by `session_id`. Every fold file spans the whole range of session
+IDs, so min/max statistics cannot skip files for one session; the bloom filter can, and the sort
+order keeps the session's rows in few zones of each file. The page then reads the session's rows
+after the last row ID it saw whenever the live view sees new rows of it.
 
-1. Each batch ingests its observations and rollups first, and its progress row only after both
-   are stored. A batch is finished once its progress row is stored.
-2. On start, it folds every table until a fold finds nothing waiting, so whatever earlier runs
-   stored is in the tables.
-3. It resumes after the newest folded progress row, and deletes rows with a later `batch_seq`
-   from `observations_live` and `session_activity_live`: those of a batch that stopped between
-   its first segment and its progress row.
+**Resuming.** The replay's state after a batch (its schedule, the end of the emitted rows, and
+where reading resumes) cannot be read back from the observations, and it no longer travels with
+them in a commit. The replayer keeps it in `data/replayer-<project>.json`, beside its lock:
+
+1. Before it ingests batch N, it writes the state after N to that file, keeping the state after
+   N − 1.
+2. On start, it folds the table until a fold finds nothing waiting, so whatever earlier runs
+   stored is in the table.
+3. It resumes from the state of the newest `batch_seq` in the table: N if the batch was stored,
+   N − 1 if the run stopped before it was.
 
 Within one run, an ingest that fails is retried with the same rows on the same handle, and the
-writer stores them once. So no batch is skipped, half there or there twice. The cost is a few fold
-Tasks on every start (seconds on a local stack), and the replayer needs permission to run Tasks.
-Only one replayer may write a project: it holds `data/replayer-<project>.lock`, which guards one
-machine only.
+writer stores them once. So no batch is skipped or there twice. The cost is a fold Task or two on
+every start, and the replayer needs permission to run Tasks. The state ties a replay to the
+machine that runs it, as the lock already does: only one replayer may write a project.
 
 **Folding needs a Worker.** Fold Tasks run on the project's Worker pool. Without one, ingested
 rows wait, and a start waits in step 2.
@@ -141,7 +140,7 @@ export AGENT_TRACES_PROJECT=<project>
    ./run.sh replayer/copy_source.py load
    ```
 
-2. Create the live tables and their fold Automations:
+2. Create `observations_live` and its fold Automation:
 
    ```bash
    ./run.sh replayer/create_tables.py
@@ -153,8 +152,11 @@ export AGENT_TRACES_PROJECT=<project>
    replayer/run_replayer.sh
    ```
 
-4. The app reads through a ScanDAL server. A local stack's object store is plain-HTTP
-   `localhost`, which the server refuses as a custom endpoint. In the spiraldb worktree, set
+4. The app reads through a ScanDAL server, which must include
+   [spiraldb/spiraldb#10575](https://github.com/spiraldb/spiraldb/pull/10575) (on `develop` since
+   2026-11-17): an older one fails a session page's reads about a minute after it opened them, on
+   an expired storage grant. A local stack's object store is plain-HTTP `localhost`, which the
+   server refuses as a custom endpoint. In a spiraldb worktree, set
    `refuse_custom_endpoints: false` in `apps/spiral-scandal-server/src/main.rs` for a local build
    only, `cargo build -p spiral-scandal-server`, and run it from `apps/spiral-scandal-server`,
    where it serves `http://localhost:4281`:
@@ -191,19 +193,21 @@ with the hosted defaults: skip `load` and pass `--source-project agent-traces-56
 
 ## Operating
 
-- `./run.sh replayer/status.py` prints each table's rows and fold Tasks, and checks that the
-  finished batches agree across the three tables with no observation twice.
-- Stop the replayer with SIGTERM to its Python process; it finishes the current batch. A restart
-  resumes the schedule exactly where it stopped, shifted by the time it was stopped.
-- `./run.sh replayer/create_tables.py --reset` drops the live tables and their Automations and
-  creates them again, for a fresh replay.
+- `./run.sh replayer/status.py` prints the table's rows and fold Tasks, and checks that the folded
+  batches run from 0 without a gap and that no observation is there twice.
+- Stop the replayer with SIGTERM; it finishes the current batch. A restart resumes the schedule
+  exactly where it stopped, shifted by the time it was stopped.
+- `./run.sh replayer/create_tables.py --reset` drops the table, its Automation and the resume
+  state, and creates the table again, for a fresh replay.
 
 ## Known gaps
 
-- Nothing compacts the live tables. Folds keep them to one sorted file a minute per table, but
-  over hours reads slow down until maintenance merges them. A maintenance Automation is not
-  scheduled here.
-- A long-lived SDK Table handle's reads fail once its storage grant expires, about 70 s on a local
-  stack ([spiraldb/spiraldb#10575](https://github.com/spiraldb/spiraldb/pull/10575)). The replayer
-  opens the source again for every chunk it reads, and keeps long-lived handles only for
-  ingesting.
+- The app's first load aggregates the whole table, and an aggregate keeps at most 100,000
+  sessions exactly; it drops the rest. That is fine for a local slice, but a hosted replay passes
+  100,000 sessions in about two weeks, and reading every prompt for titles grows with it. A
+  long-running deployment should bound the sessions list to a recent window.
+- A session's harness is the least `service_name` among its rows, and its model the greatest
+  `provided_model_name`: aggregates offer min and max, not the most common value. SWE-chat's
+  `unknown` sorts after every harness name, so the app shows a named one when a session has one.
+- Nothing compacts the table. Folds keep it to one sorted file a minute, but over hours reads slow
+  down until maintenance merges files. A maintenance Automation is not scheduled here.

@@ -12,20 +12,14 @@ Every timestamp is moved to the moment the replay emits the row:
   with the replay, so a session that was left open for days finishes minutes later instead.
 
 `observed_time` is when the row arrives. Rows without any time are skipped. Every `--interval`,
-the rows due by then form one batch, which the replayer ingests into three tables:
+the rows due by then form one batch, which the replayer ingests into `observations_live` as one
+segment. Ingesting makes no version; the table's fold Automation (see `create_tables.py`)
+appends what was ingested, so a batch shows up at most a fold interval later, whole.
 
-- `observations_live`: the rows;
-- `session_activity_live`: one rollup per session in the batch;
-- `replay_progress`: one row per batch, with the schedule and position a restart resumes from.
-
-Ingesting stores a segment and makes no version. Each table's fold Automation (see
-`create_tables.py`) appends what was ingested on its own schedule, so a batch shows up in the
-tables at most a fold interval later, and not in all three at once.
-
-A batch is finished once its progress row is stored, which is always after its other rows. A
-restart folds every segment that earlier runs stored, resumes after the newest folded progress
-row, and deletes the rows of any later batch from the other two tables, so no batch is half
-there or there twice.
+Because a batch is one segment, it is in the table entirely or not at all. The schedule and
+position a restart resumes from are kept in `data/replayer-<project>.json`, written before each
+batch is ingested together with the state before it. A restart folds what earlier runs ingested
+and resumes from the state of the newest batch in the table, so no batch is skipped or there twice.
 """
 
 from __future__ import annotations
@@ -33,13 +27,11 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import os
 import random
-import re
 import signal
 import time
-from collections import Counter
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
@@ -48,31 +40,20 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 import spiral
-from spiral import BranchMoved, PublishConflict, SortKey, Table, TopK
-from spiral.expressions import column, gt, literal
+from spiral import SortKey, Table, TopK
 
 from folds import drain
-from schema import REPLAY_LINEAGE, REPLAY_PROGRESS, SESSION_ACTIVITY, TS
-from settings import (
-    ACTIVITY,
-    BRANCH,
-    LIVE,
-    LIVE_TABLES,
-    PROGRESS,
-    SOURCE,
-    WINDOWS,
-    add_project_arguments,
-    client,
-    log,
-)
-from slices import slices
+from schema import REPLAY_LINEAGE, TS
+from settings import BRANCH, LIVE, SOURCE, WINDOWS, add_project_arguments, client, log
+from slices import MAX_BYTES
 
 VIRTUAL_ROW = "_virtual_row"
 SOURCE_ROW = "_source_row"
-PROMPT_CHARS = 300
 # Columns that identify a session's rows; each pass gives them new values.
 ID_COLUMNS = ("id", "trace_id", "span_id", "parent_span_id", "session_id", "parent_session_id", "correlation_id")
 TIME_COLUMNS = ("start_time", "end_time", "completion_start_time", "observed_time")
+# Token counts SWE-chat keeps in `attributes`, copied into the typed columns that readers sum.
+TOKEN_COLUMNS = ("input_tokens", "output_tokens")
 # How much faster than originally a session runs after its realtime window, at most; the reader
 # can be far faster where the source is quiet. Restarts assume the same value.
 CATCH_UP_SPEED = 120
@@ -162,8 +143,8 @@ class SourceReader:
     """Reads the source's timed rows in order, pass after pass. Virtual row
     `(pass - 1) * rows + row` is source row `row` in pass `pass`.
 
-    It opens the source again for every chunk: a long-lived Table handle's reads fail once its
-    storage grant expires (spiraldb/spiraldb#10575)."""
+    It opens the source again for every chunk: in SDKs without spiraldb/spiraldb#10575, a
+    long-lived Table handle's reads fail once its storage grant expires."""
 
     def __init__(
         self, open_source: Callable[[], Table], rows: int, schedule: Schedule, start: int, chunk: int = 50_000
@@ -248,6 +229,31 @@ def replay_rows(
     return rows.append_column(VIRTUAL_ROW, pa.array(virtual_rows))
 
 
+def with_typed_tokens(rows: pa.Table) -> pa.Table:
+    """`rows` with each token column filled, where it is null, from the count in `attributes`."""
+    attributes = [_json(text) for text in rows["attributes"].to_pylist()]
+    for name in TOKEN_COLUMNS:
+        counts = pa.array([_count(a.get(name)) for a in attributes], pa.int64())
+        index = rows.schema.get_field_index(name)
+        rows = rows.set_column(index, rows.schema.field(index), pc.coalesce(rows[name], counts))
+    return rows
+
+
+def _json(text: str | None) -> dict:
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _count(value: object) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 class Pending:
     """Rows read but not yet emitted, bucketed by the `interval_ns` of wall time they arrive in.
     A bucket is emitted whole once it has ended, so `emitted_before` is a single wall time: every
@@ -270,20 +276,24 @@ class Pending:
             part = rows.slice(start, end - start)
             self.buckets.setdefault(int(keys[start]), []).append((part, pc.min(part[VIRTUAL_ROW]).as_py()))
 
-    def take_due(self, now_ns: int, max_rows: int) -> pa.Table | None:
-        """The oldest buckets that have ended by `now_ns`, at least one and up to about
-        `max_rows` rows, in arrival order; None when no bucket has ended."""
+    def take_due(self, now_ns: int, max_rows: int, max_bytes: int) -> pa.Table | None:
+        """The oldest buckets that have ended by `now_ns`, at least one and up to `max_rows` rows
+        and `max_bytes`, in arrival order; None when no bucket has ended."""
         parts: list[pa.Table] = []
+        rows = size = 0
         for key in sorted(k for k in self.buckets if (k + 1) * self.interval_ns <= now_ns):
-            bucket = self.buckets[key]
-            if parts and sum(p.num_rows for p in parts) + sum(p.num_rows for p, _ in bucket) > max_rows:
+            bucket = [part for part, _ in self.buckets[key]]
+            bucket_rows, bucket_size = sum(p.num_rows for p in bucket), sum(p.nbytes for p in bucket)
+            if parts and (rows + bucket_rows > max_rows or size + bucket_size > max_bytes):
                 break
-            parts.extend(part for part, _ in self.buckets.pop(key))
+            parts.extend(bucket)
+            rows, size = rows + bucket_rows, size + bucket_size
+            del self.buckets[key]
             self.emitted_before = (key + 1) * self.interval_ns
         if not parts:
             return None
-        rows = pa.concat_tables(parts)
-        return rows.take(pc.sort_indices(rows, [("observed_time", "ascending"), (VIRTUAL_ROW, "ascending")]))
+        batch = pa.concat_tables(parts)
+        return batch.take(pc.sort_indices(batch, [("observed_time", "ascending"), (VIRTUAL_ROW, "ascending")]))
 
     @property
     def rows(self) -> int:
@@ -293,223 +303,74 @@ class Pending:
         return min((first for bucket in self.buckets.values() for _, first in bucket), default=None)
 
 
-def _json(text: str | None) -> dict:
-    try:
-        value = json.loads(text) if text else {}
-    except ValueError:
-        return {}
-    return value if isinstance(value, dict) else {}
+class ResumeStates:
+    """The replay's state after each of the last two batches, in a local file.
+
+    The state after a batch is written before the batch is ingested, beside the state before it,
+    so whichever of the two batches the table holds last, its state is here. A state holds the
+    schedule (`sessions_per_minute`, `realtime_ns`, `schedule_wall_anchor`), the end of the
+    emitted rows (`emitted_before`), where reading resumes (`resume_virtual_row`) and when the
+    batch was taken (`taken_at`), which a restart shifts the schedule by.
+    """
+
+    def __init__(self, project_id: str) -> None:
+        self.path = DATA / f"replayer-{project_id}.json"
+
+    def load(self) -> list[dict]:
+        try:
+            return json.loads(self.path.read_text())["states"]
+        except FileNotFoundError:
+            return []
+
+    def save(self, previous: dict | None, state: dict) -> None:
+        states = [s for s in (previous, state) if s is not None]
+        temporary = self.path.with_suffix(".tmp")
+        with temporary.open("w") as handle:
+            json.dump({"states": states}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(self.path)
+
+    def clear(self) -> None:
+        self.path.unlink(missing_ok=True)
 
 
-def _content(text: str | None) -> str | None:
-    content = _json(text).get("content")
-    return content if isinstance(content, str) else None
+def ingest(table: Table, rows: pa.Table) -> spiral.IngestedSegment:
+    """Ingest `rows` as one segment, retrying with the same rows after an error: the handle's
+    writer then stores them once."""
+    for attempt in range(INGEST_ATTEMPTS):
+        try:
+            return table.ingest(rows)
+        except spiral.SpiralError as error:
+            if attempt == INGEST_ATTEMPTS - 1:
+                raise
+            log(f"ingest failed, retrying ({attempt + 1}/{INGEST_ATTEMPTS}): {str(error)[:200]}")
+            time.sleep(min(10.0, 0.5 * 2 ** min(attempt, 5)) * (0.5 + random.random()))
+    raise AssertionError("unreachable")
 
 
-# Context the harness injects ahead of the user's words. Mirrors `isBoilerplate` in the app's
-# sessionTitle.ts.
-INJECTED = re.compile(
-    r"^\s*(<(recommended_plugins|environment_context|INSTRUCTIONS|user_instructions|system-reminder|local-command-[\w-]+)>"
-    r"|# (AGENTS|CLAUDE)\.md|Caveat: The messages below)",
-    re.IGNORECASE,
-)
-COMMAND = re.compile(r"<command-name>\s*(/?[^<\s]+)\s*</command-name>")
-COMMAND_ARGS = re.compile(r"<command-args>([\s\S]*?)</command-args>")
-UTILITY_COMMANDS = {
-    "/model",
-    "/clear",
-    "/compact",
-    "/config",
-    "/cost",
-    "/help",
-    "/login",
-    "/logout",
-    "/status",
-    "/resume",
-    "/exit",
-}
+def newest_batch(head: spiral.BranchHead) -> int | None:
+    """The newest `batch_seq` in the folded table, or None when it holds no rows."""
+    top = head.table(LIVE).scan(columns=["batch_seq"], top_k=TopK(1, [SortKey("batch_seq", descending=True)]))
+    batches = top.to_table()["batch_seq"]
+    return batches[0].as_py() if len(batches) else None
 
 
-def is_boilerplate(prompt: str) -> bool:
-    """Whether a prompt is harness context or a utility command rather than the user's ask."""
-    if INJECTED.match(prompt):
-        return True
-    command = COMMAND.search(prompt)
-    args = COMMAND_ARGS.search(prompt)
-    return command is not None and not (args and args.group(1).strip()) and command.group(1) in UTILITY_COMMANDS
-
-
-def _ai_title(output: str | None) -> str | None:
-    title = _json(_content(output)).get("aiTitle")
-    return title if isinstance(title, str) else None
-
-
-def session_rollups(rows: pa.Table, batch_seq: int) -> pa.Table:
-    columns = [
-        "tenant_id",
-        "project_id",
-        "session_id",
-        "replay_pass",
-        "source_session_id",
-        "trace_id",
-        "parent_session_id",
-        "service_name",
-        "type",
-        "name",
-        "provided_model_name",
-        "attributes",
-    ]
-    data = {name: rows[name].to_pylist() for name in columns}
-    observed = rows["observed_time"].cast(pa.int64()).to_numpy()
-    sessions: dict[str, dict] = {}
-    models: dict[str, Counter] = {}
-    harnesses: dict[str, Counter] = {}
-    for i, session_id in enumerate(data["session_id"]):
-        if session_id is None:
-            continue
-        s = sessions.get(session_id)
-        if s is None:
-            s = sessions[session_id] = {
-                "tenant_id": data["tenant_id"][i],
-                "project_id": data["project_id"][i],
-                "session_id": session_id,
-                "replay_pass": data["replay_pass"][i],
-                "source_session_id": data["source_session_id"][i],
-                "trace_id": data["trace_id"][i],
-                "parent_session_id": data["parent_session_id"][i],
-                "harness": None,
-                "batch_seq": batch_seq,
-                "first_observed_time": int(observed[i]),
-                "events": 0,
-                "tool_calls": 0,
-                "llm_turns": 0,
-                "user_prompts": 0,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "cache_read_tokens": 0,
-                "model": None,
-                "repo_id": None,
-                "ai_title": None,
-                "first_prompt": None,
-            }
-            models[session_id] = Counter()
-            harnesses[session_id] = Counter()
-        s["last_observed_time"] = int(observed[i])
-        s["events"] += 1
-        name = data["name"][i]
-        s["tool_calls"] += data["type"][i] == "TOOL"
-        s["llm_turns"] += name == "assistant_response"
-        # SWE-chat names the harness "unknown" on some rows of sessions whose other rows name it.
-        if data["service_name"][i] and data["service_name"][i] != "unknown":
-            harnesses[session_id][data["service_name"][i]] += 1
-        if data["provided_model_name"][i]:
-            models[session_id][data["provided_model_name"][i]] += 1
-        attributes = _json(data["attributes"][i])
-        s["input_tokens"] += int(attributes.get("input_tokens") or 0)
-        s["output_tokens"] += int(attributes.get("output_tokens") or 0)
-        s["cache_read_tokens"] += int(attributes.get("cache_read_input_tokens") or 0)
-        s["repo_id"] = s["repo_id"] or attributes.get("repo_id")
-        if name == "user_prompt":
-            s["user_prompts"] += 1
-            current = s["first_prompt"]
-            if current is None or is_boilerplate(current):
-                prompt = _content(rows["input"][i].as_py())
-                if prompt and (current is None or not is_boilerplate(prompt)):
-                    s["first_prompt"] = prompt[:PROMPT_CHARS]
-        elif name == "ai_title":
-            s["ai_title"] = _ai_title(rows["output"][i].as_py()) or s["ai_title"]
-    for session_id, s in sessions.items():
-        s["minute"] = s["first_observed_time"] // 60_000_000_000
-        s["model"] = models[session_id].most_common(1)[0][0] if models[session_id] else None
-        s["harness"] = harnesses[session_id].most_common(1)[0][0] if harnesses[session_id] else None
-    return pa.Table.from_pylist(list(sessions.values()), schema=SESSION_ACTIVITY)
-
-
-def ingest(table: Table, rows: pa.Table) -> list[spiral.IngestedSegment]:
-    """Ingest `rows` as one segment per slice, retrying each slice with the same rows after an
-    error: the handle's writer then stores it once."""
-    segments = []
-    for part in slices(rows):
-        for attempt in range(INGEST_ATTEMPTS):
-            try:
-                segments.append(table.ingest(part))
-                break
-            except spiral.SpiralError as error:
-                if attempt == INGEST_ATTEMPTS - 1:
-                    raise
-                log(f"ingest failed, retrying ({attempt + 1}/{INGEST_ATTEMPTS}): {str(error)[:200]}")
-                time.sleep(min(10.0, 0.5 * 2 ** min(attempt, 5)) * (0.5 + random.random()))
-    return segments
-
-
-class Ingester:
-    """Ingests each batch into the live tables, the progress row last.
-
-    It keeps one handle per table for its whole run, so each table's segments come from one
-    writer, numbered in order; the SDK moves to a new writer when one expires."""
-
-    def __init__(self, project: spiral.Project) -> None:
-        head = project.branch(BRANCH)
-        self.tables = {name: head.table(name) for name in LIVE_TABLES}
-        self.live_schema = self.tables[LIVE].schema()
-
-    def ingest(self, batch: pa.Table, activity: pa.Table, progress: dict) -> spiral.IngestedSegment:
-        """Store the batch; return the observations' last segment."""
-        with ThreadPoolExecutor(2) as pool:
-            # Segments must match the table's schema, including which columns are required.
-            observations = pool.submit(ingest, self.tables[LIVE], batch.cast(self.live_schema))
-            pool.submit(ingest, self.tables[ACTIVITY], activity).result()
-            segments = observations.result()
-        progress = {**progress, "ingested_at": time.time_ns()}
-        ingest(self.tables[PROGRESS], pa.Table.from_pylist([progress], schema=REPLAY_PROGRESS))
-        return segments[-1]
-
-
-def last_progress(head: spiral.BranchHead) -> dict | None:
-    """The newest folded `replay_progress` row, timestamps as epoch nanoseconds."""
-    last = head.table(PROGRESS).scan(top_k=TopK(1, [SortKey("batch_seq", descending=True)])).to_table()
-    if not last.num_rows:
+def recover(spiral_client: spiral.Client, project_id: str, states: ResumeStates) -> dict | None:
+    """Fold everything earlier runs ingested and return the state after the newest batch in the
+    table, or None when it holds none."""
+    log(f"folding what earlier runs ingested into {LIVE}")
+    drain(spiral_client, project_id, LIVE)
+    newest = newest_batch(spiral_client.project(project_id).branch(BRANCH))
+    if newest is None:
         return None
-    return {
-        name: (values.cast(pa.int64()) if pa.types.is_timestamp(values.type) else values)[0].as_py()
-        for name, values in zip(last.column_names, last.columns, strict=True)
-    }
-
-
-def discard_unfinished(project: spiral.Project, finished: int) -> None:
-    """Delete the rows of batches after `finished`, whose progress row was never stored."""
-    unfinished = gt(column("batch_seq"), literal(finished, pa.int64()))
-    for name in (LIVE, ACTIVITY):
-        for attempt in range(10):
-            head = project.branch(BRANCH)
-            deleted = head.table(name).delete_rows(unfinished)
-            if not deleted.rows:
-                break
-            commit = head.commit(f"Discard {deleted.rows} rows of unfinished replay batches from {name}")
-            commit.update_table(deleted.table)
-            try:
-                log(
-                    f"discarded {deleted.rows:,} rows of batches after {finished} from {name} in commit "
-                    f"{commit.publish().commit_id}"
-                )
-                break
-            except (BranchMoved, PublishConflict):
-                log(f"branch moved while discarding from {name}; retrying ({attempt + 1})")
-        else:
-            raise SystemExit(f"could not discard the unfinished batches from {name}")
-
-
-def recover(spiral_client: spiral.Client, project_id: str) -> dict | None:
-    """Fold everything earlier runs ingested, discard what their last batch left half stored, and
-    return the newest progress row, or None when no batch finished."""
-    log("folding what earlier runs ingested")
-    with ThreadPoolExecutor(len(LIVE_TABLES)) as pool:
-        for future in [pool.submit(drain, spiral_client, project_id, name) for name in LIVE_TABLES]:
-            future.result()
-    project = spiral_client.project(project_id)
-    state = last_progress(project.branch(BRANCH))
-    discard_unfinished(project, -1 if state is None else state["batch_seq"])
-    return state
+    for state in states.load():
+        if state["batch_seq"] == newest:
+            return state
+    raise SystemExit(
+        f"{LIVE} ends at batch {newest}, but {states.path} has no state for it; "
+        "run create_tables.py --reset to start the replay again"
+    )
 
 
 def hold_single_writer_lock(project_id: str) -> TextIO:
@@ -547,6 +408,7 @@ def main() -> None:
     args = parser.parse_args()
 
     lock = hold_single_writer_lock(args.project)  # noqa: F841 - held for the life of the process
+    states = ResumeStates(args.project)
     spiral_client = client()
     source_project = args.source_project or args.project
     source_head = spiral_client.project(source_project).branch(BRANCH)
@@ -565,9 +427,9 @@ def main() -> None:
     def open_source() -> Table:
         return spiral_client.project(source_project).branch(BRANCH).table(SOURCE)
 
-    state = recover(spiral_client, args.project)
+    state = recover(spiral_client, args.project, states)
     if state is None:
-        # The first sessions started `--backfill` ago, so the live tables open with history.
+        # The first sessions started `--backfill` ago, so the live table opens with history.
         schedule = schedule_for(
             args.sessions_per_minute, parse_duration(args.realtime), time.time_ns() - parse_duration(args.backfill)
         )
@@ -580,13 +442,15 @@ def main() -> None:
     else:
         batch_seq = state["batch_seq"] + 1
         # Shift the schedule by the time the replay was stopped, so it resumes where it was.
-        stopped_for = time.time_ns() - state["ingested_at"]
+        stopped_for = time.time_ns() - state["taken_at"]
         schedule = schedule_for(
             state["sessions_per_minute"], state["realtime_ns"], state["schedule_wall_anchor"] + stopped_for
         )
         reader = SourceReader(open_source, timed_rows, schedule, state["resume_virtual_row"])
         pending = Pending(interval_ns, emitted_before=state["emitted_before"] + stopped_for)
         log(f"resuming at batch {batch_seq} in pass {reader.replay_pass} after {stopped_for / 1e9:,.0f} s stopped")
+        # `state` stays the state before the next batch: a later restart that shifts it by its own
+        # `taken_at` lands on this run's shifted schedule.
 
     stopping = False
 
@@ -598,7 +462,10 @@ def main() -> None:
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
 
-    ingester = Ingester(spiral_client.project(args.project))
+    # One handle for the whole run, so its segments come from one writer, numbered in order; the
+    # SDK moves to a new writer when one stops taking segments.
+    table = spiral_client.project(args.project).branch(BRANCH).table(LIVE)
+    live_schema = table.schema()
     batches = 0
     while not stopping:
         tick = time.time()
@@ -606,34 +473,34 @@ def main() -> None:
         # Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
         for replay_pass, first_row, rows in reader.take_until(schedule.position_at(now_ns)):
             pending.add(replay_rows(rows, replay_pass, first_row, starts, schedule))
-        while not stopping and (batch := pending.take_due(now_ns - DUE_MARGIN_NS, args.max_batch_rows)) is not None:
+        while (
+            not stopping
+            and (batch := pending.take_due(now_ns - DUE_MARGIN_NS, args.max_batch_rows, MAX_BYTES)) is not None
+        ):
             n = batch.num_rows
-            batch = batch.drop_columns([VIRTUAL_ROW]).append_column(
-                "batch_seq", pa.array(np.full(n, batch_seq, np.int64))
-            )
-            activity = session_rollups(batch, batch_seq)
+            batch_seq_column = pa.array(np.full(n, batch_seq, np.int64))
+            batch = with_typed_tokens(batch.drop_columns([VIRTUAL_ROW]).append_column("batch_seq", batch_seq_column))
             pending_row = pending.first_virtual_row()
             resume_row = reader.next_virtual_row if pending_row is None else min(pending_row, reader.next_virtual_row)
-            progress = {
+            taken = {
                 "batch_seq": batch_seq,
-                "rows": n,
-                "sessions": activity.num_rows,
-                "replay_pass": reader.replay_pass,
-                "source_time": reader.read_through,
+                "taken_at": time.time_ns(),
                 "sessions_per_minute": 60e9 / schedule.ns_per_session,
                 "realtime_ns": schedule.realtime_ns,
                 "schedule_wall_anchor": schedule.wall_anchor,
                 "emitted_before": pending.emitted_before,
                 "resume_virtual_row": resume_row,
             }
+            states.save(state, taken)
             started = time.time()
-            segment = ingester.ingest(batch, activity, progress)
+            # Segments must match the table's schema, including which columns are required.
+            segment = ingest(table, batch.cast(live_schema))
             log(
-                f"batch {batch_seq}: {n:,} rows, {activity.num_rows} sessions, pass {reader.replay_pass} read to "
-                f"{utc(reader.read_through)}, {pending.rows:,} pending, ingested in {time.time() - started:.2f}s "
+                f"batch {batch_seq}: {n:,} rows, pass {reader.replay_pass} read to {utc(reader.read_through)}, "
+                f"{pending.rows:,} pending, ingested in {time.time() - started:.2f}s "
                 f"(segment {segment.sequence} of writer {segment.writer[:13]})"
             )
-            batch_seq, batches = batch_seq + 1, batches + 1
+            state, batch_seq, batches = taken, batch_seq + 1, batches + 1
             if args.batches and batches >= args.batches:
                 stopping = True
         time.sleep(max(0.0, args.interval - (time.time() - tick)))
