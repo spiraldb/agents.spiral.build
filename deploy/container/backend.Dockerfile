@@ -1,18 +1,27 @@
 # syntax=docker/dockerfile:1
-# The Python backend: sign-in, the app's reads, replayer control and the replayer role.
-FROM ghcr.io/astral-sh/uv:0.9.17@sha256:5cb6b54d2bc3fe2eb9a8483db958a0b9eebf9edff68adedb369df8e7b98711a2 AS uv
+# The Rust backend: sign-in, the app's reads, replayer control and the replayer role.
+FROM rust:1.98.0-slim-bookworm@sha256:1469a27c125cb5a3aebfa4f4e4665d935b02fb72cc093b2c974b3d740e43f157 AS build
+WORKDIR /build
+# The image's toolchain is the one rust-toolchain.toml pins, so that file stays out: it would make
+# rustup fetch clippy and rustfmt, which a release build does not use.
+COPY Cargo.toml Cargo.lock ./
+COPY backend/Cargo.toml backend/Cargo.toml
+COPY backend/migrations backend/migrations
+COPY backend/src backend/src
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked && cp target/release/agent-traces /usr/local/bin/agent-traces
 
-FROM python:3.12.12-slim-bookworm@sha256:593bd06efe90efa80dc4eee3948be7c0fde4134606dd40d8dd8dbcade98e669c AS runtime
-COPY --from=uv /uv /usr/local/bin/uv
-WORKDIR /app
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
-COPY pyproject.toml uv.lock .python-version ./
-RUN uv sync --frozen --no-dev --no-install-project
-COPY backend backend
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc AS runtime
+# Spiral's endpoints are verified against the system roots.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+COPY --from=build /usr/local/bin/agent-traces /usr/local/bin/agent-traces
 ARG RELEASE_SHA=unknown
 LABEL org.opencontainers.image.revision=$RELEASE_SHA
 USER 65532:65532
-ENV PATH=/app/.venv/bin:$PATH AGENT_TRACES_BIND=0.0.0.0:8081
+ENV AGENT_TRACES_BIND=0.0.0.0:8081
 EXPOSE 8081
+# The backend stops its replayer after the current batch on SIGTERM.
 STOPSIGNAL SIGTERM
-CMD ["python", "backend/server.py"]
+ENTRYPOINT ["agent-traces"]
+CMD ["serve"]

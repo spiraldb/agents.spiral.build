@@ -1,0 +1,394 @@
+//! PostgreSQL: the replayer's settings, its resume state, and the lease that lets one backend
+//! replay.
+//!
+//! Each live project has one settings row, one row per batch with the replay's state after it,
+//! and the backend that holds the replay. Migrations are the SQL files in `migrations/`, applied
+//! in name order and recorded in `schema_migrations`.
+
+use std::collections::BTreeSet;
+use std::str::FromStr;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::{DateTime, Utc};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_postgres::{Client, NoTls};
+use uuid::Uuid;
+
+use crate::config::Migrations;
+use crate::engine::ReplayState;
+
+/// The committed migrations, in name order.
+const MIGRATIONS: &[(&str, &str)] = &[(
+    "0001_replayer",
+    include_str!("../migrations/0001_replayer.sql"),
+)];
+const LEASE_RETRY: Duration = Duration::from_secs(5);
+/// How long opening a connection may take; a database that accepts a socket but never answers
+/// fails instead of hanging the caller.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `apply` the committed migrations a database lacks, or `verify` that it has exactly them.
+pub async fn migrate(client: &Client, mode: Migrations) -> Result<()> {
+    client
+        .batch_execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, \
+             applied_at timestamptz NOT NULL DEFAULT now())",
+        )
+        .await?;
+    let applied: BTreeSet<String> = client
+        .query("SELECT version FROM schema_migrations", &[])
+        .await?
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let names: BTreeSet<String> = MIGRATIONS
+        .iter()
+        .map(|(name, _)| (*name).to_owned())
+        .collect();
+    let unknown: Vec<&String> = applied.difference(&names).collect();
+    if !unknown.is_empty() {
+        bail!("the database has migrations this release lacks: {unknown:?}");
+    }
+    let missing: Vec<&(&str, &str)> = MIGRATIONS
+        .iter()
+        .filter(|(name, _)| !applied.contains(*name))
+        .collect();
+    if mode == Migrations::Verify {
+        if !missing.is_empty() {
+            let names: Vec<&str> = missing.iter().map(|(name, _)| *name).collect();
+            bail!("the database lacks migrations: {names:?}");
+        }
+        return Ok(());
+    }
+    for (name, sql) in missing {
+        client.batch_execute("BEGIN").await?;
+        let applied = async {
+            client.batch_execute(sql).await?;
+            client
+                .execute(
+                    "INSERT INTO schema_migrations (version) VALUES ($1)",
+                    &[name],
+                )
+                .await?;
+            client.batch_execute("COMMIT").await
+        }
+        .await;
+        if let Err(error) = applied {
+            let _ = client.batch_execute("ROLLBACK").await;
+            return Err(error).with_context(|| format!("apply migration {name}"));
+        }
+    }
+    Ok(())
+}
+
+/// One connection of its own, outside the pool.
+pub async fn connect(url: &str) -> Result<(Client, JoinHandle<()>)> {
+    let (client, connection) =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio_postgres::connect(url, NoTls))
+            .await
+            .map_err(|_| anyhow!("the database did not answer within {CONNECT_TIMEOUT:?}"))??;
+    let task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    Ok((client, task))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    pub running: bool,
+    pub sessions_per_minute: f64,
+    pub realtime_minutes: f64,
+    pub revision: i64,
+}
+
+impl Settings {
+    /// The values the replay's schedule depends on.
+    pub fn schedule(&self) -> (f64, f64) {
+        (self.sessions_per_minute, self.realtime_minutes)
+    }
+
+    fn from_row(row: &tokio_postgres::Row) -> Self {
+        Self {
+            running: row.get(0),
+            sessions_per_minute: row.get(1),
+            realtime_minutes: row.get(2),
+            revision: row.get(3),
+        }
+    }
+}
+
+pub struct LastBatch {
+    pub batch_seq: i64,
+    pub rows: i32,
+    pub ingested_at: DateTime<Utc>,
+}
+
+pub struct Status {
+    pub last_batch: Option<LastBatch>,
+    pub rows_last_minute: i64,
+    /// Whether a backend holds the replay and has checked in within the last half minute.
+    pub holder_active: bool,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    url: String,
+    pool: Pool,
+}
+
+impl Store {
+    pub fn new(url: &str) -> Result<Self> {
+        let config = tokio_postgres::Config::from_str(url).context("AGENT_TRACES_DATABASE_URL")?;
+        let manager = Manager::from_config(
+            config,
+            NoTls,
+            ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            },
+        );
+        let pool = Pool::builder(manager)
+            .max_size(4)
+            .runtime(Runtime::Tokio1)
+            .create_timeout(Some(CONNECT_TIMEOUT))
+            .wait_timeout(Some(CONNECT_TIMEOUT))
+            .recycle_timeout(Some(CONNECT_TIMEOUT))
+            .build()?;
+        Ok(Self {
+            url: url.to_owned(),
+            pool,
+        })
+    }
+
+    async fn client(&self) -> Result<deadpool_postgres::Object> {
+        self.pool
+            .get()
+            .await
+            .map_err(|error| anyhow!("database connection: {error}"))
+    }
+
+    pub async fn migrate(&self, mode: Migrations) -> Result<()> {
+        let client = self.client().await?;
+        migrate(&client, mode).await
+    }
+
+    pub async fn settings(&self, project: &str) -> Result<Settings> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO replayer_settings (project_id) VALUES ($1) ON CONFLICT DO NOTHING",
+                &[&project],
+            )
+            .await?;
+        let row = client
+            .query_one(
+                "SELECT running, sessions_per_minute, realtime_minutes, revision \
+                 FROM replayer_settings WHERE project_id = $1",
+                &[&project],
+            )
+            .await?;
+        Ok(Settings::from_row(&row))
+    }
+
+    pub async fn update_settings(
+        &self,
+        project: &str,
+        user: &str,
+        running: Option<bool>,
+        sessions_per_minute: Option<f64>,
+        realtime_minutes: Option<f64>,
+    ) -> Result<Settings> {
+        self.settings(project).await?;
+        let row = self
+            .client()
+            .await?
+            .query_one(
+                "UPDATE replayer_settings SET running = coalesce($1, running), \
+                 sessions_per_minute = coalesce($2, sessions_per_minute), \
+                 realtime_minutes = coalesce($3, realtime_minutes), revision = revision + 1, \
+                 updated_at = now(), updated_by = $4 WHERE project_id = $5 \
+                 RETURNING running, sessions_per_minute, realtime_minutes, revision",
+                &[
+                    &running,
+                    &sessions_per_minute,
+                    &realtime_minutes,
+                    &user,
+                    &project,
+                ],
+            )
+            .await?;
+        Ok(Settings::from_row(&row))
+    }
+
+    pub async fn state(&self, project: &str, batch_seq: i64) -> Result<Option<ReplayState>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT state FROM replayer_batches WHERE project_id = $1 AND batch_seq = $2",
+                &[&project, &batch_seq],
+            )
+            .await?;
+        row.map(|row| {
+            let state: serde_json::Value = row.get(0);
+            serde_json::from_value(state).context("read a stored replay state")
+        })
+        .transpose()
+    }
+
+    /// Drop the states of batches after `batch_seq`, which never reached the table.
+    pub async fn forget_after(&self, project: &str, batch_seq: i64) -> Result<()> {
+        self.client()
+            .await?
+            .execute(
+                "DELETE FROM replayer_batches WHERE project_id = $1 AND batch_seq > $2",
+                &[&project, &batch_seq],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Record the state after a batch, before the batch is ingested.
+    pub async fn save(&self, project: &str, state: &ReplayState, rows: usize) -> Result<()> {
+        let json = serde_json::to_value(state)?;
+        let rows = i32::try_from(rows)?;
+        self.client()
+            .await?
+            .execute(
+                "INSERT INTO replayer_batches (project_id, batch_seq, state, rows, taken_at) \
+                 VALUES ($1, $2, $3, $4, to_timestamp($5::bigint / 1e9)) \
+                 ON CONFLICT (project_id, batch_seq) DO UPDATE SET state = excluded.state, \
+                 rows = excluded.rows, taken_at = excluded.taken_at, ingested_at = NULL",
+                &[&project, &state.batch_seq, &json, &rows, &state.taken_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn ingested(&self, project: &str, batch_seq: i64) -> Result<()> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE replayer_batches SET ingested_at = now() \
+                 WHERE project_id = $1 AND batch_seq = $2",
+                &[&project, &batch_seq],
+            )
+            .await?;
+        // Keep a day of batches for status; restarts need only the newest.
+        client
+            .execute(
+                "DELETE FROM replayer_batches WHERE project_id = $1 AND batch_seq < $2::bigint - 10 \
+                 AND taken_at < now() - interval '1 day'",
+                &[&project, &batch_seq],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn status(&self, project: &str) -> Result<Status> {
+        let client = self.client().await?;
+        let last = client
+            .query_opt(
+                "SELECT batch_seq, rows, ingested_at FROM replayer_batches \
+                 WHERE project_id = $1 AND ingested_at IS NOT NULL ORDER BY batch_seq DESC LIMIT 1",
+                &[&project],
+            )
+            .await?;
+        let minute = client
+            .query_one(
+                "SELECT coalesce(sum(rows), 0)::bigint FROM replayer_batches \
+                 WHERE project_id = $1 AND ingested_at > now() - interval '1 minute'",
+                &[&project],
+            )
+            .await?;
+        let holder = client
+            .query_opt(
+                "SELECT heartbeat_at > now() - interval '30 seconds' FROM replayer_holders \
+                 WHERE project_id = $1",
+                &[&project],
+            )
+            .await?;
+        Ok(Status {
+            last_batch: last.map(|row| LastBatch {
+                batch_seq: row.get(0),
+                rows: row.get(1),
+                ingested_at: row.get(2),
+            }),
+            rows_last_minute: minute.get(0),
+            holder_active: holder.is_some_and(|row| row.get(0)),
+        })
+    }
+
+    /// Hold the project's replay lease, waiting while another backend holds it; None when
+    /// `stopping` turned true first. A PostgreSQL session advisory lock is released when its
+    /// connection closes, so a backend that dies gives the lease up.
+    pub async fn lease(
+        &self,
+        project: &str,
+        stopping: &mut watch::Receiver<bool>,
+    ) -> Result<Option<Lease>> {
+        let (client, connection) = connect(&self.url).await?;
+        let key = format!("agent-traces:replayer:{project}");
+        loop {
+            let held: bool = client
+                .query_one(
+                    "SELECT pg_try_advisory_lock(hashtextextended($1, 0))",
+                    &[&key],
+                )
+                .await?
+                .get(0);
+            if held {
+                return Ok(Some(Lease {
+                    client,
+                    connection,
+                    project: project.to_owned(),
+                }));
+            }
+            if *stopping.borrow() {
+                return Ok(None);
+            }
+            let _ = tokio::time::timeout(LEASE_RETRY, stopping.changed()).await;
+        }
+    }
+}
+
+/// Which backend holds a replay, for status; the advisory lock is what keeps it to one.
+pub fn holder() -> &'static str {
+    static HOLDER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOLDER.get_or_init(|| {
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        let id = Uuid::new_v4().simple().to_string();
+        format!("{host}:{}:{}", std::process::id(), &id[..8])
+    })
+}
+
+/// A held replay lease. `check` fails once the lock's connection is gone.
+pub struct Lease {
+    client: Client,
+    connection: JoinHandle<()>,
+    project: String,
+}
+
+impl Lease {
+    pub async fn check(&self) -> Result<()> {
+        let revision = std::env::var("K_REVISION").ok();
+        self.client
+            .execute(
+                "INSERT INTO replayer_holders (project_id, holder, revision, heartbeat_at) \
+                 VALUES ($1, $2, $3, now()) ON CONFLICT (project_id) DO UPDATE SET \
+                 holder = excluded.holder, revision = excluded.revision, \
+                 heartbeat_at = excluded.heartbeat_at",
+                &[&self.project, &holder(), &revision],
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.connection.abort();
+    }
+}

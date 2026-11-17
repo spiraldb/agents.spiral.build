@@ -10,18 +10,17 @@ backend="agent-traces-backend:$sha"
 docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" -f deploy/container/web.Dockerfile -t "$web" . >&2
 docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" -f deploy/container/backend.Dockerfile -t "$backend" . >&2
 
-# Smoke: the backend refuses to start without configuration, so serve a stub on 8081 and check
-# that nginx serves the app and forwards /api/ to it.
+# Smoke: the backend binary runs on the target platform. It refuses to serve without its
+# configuration and database, so a busybox httpd stands in for it on 8081, and nginx must serve
+# the app and forward /api/ to that stub.
+docker run --rm --platform linux/amd64 "$backend" --help >/dev/null
+stub_image="busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 network="agent-traces-smoke-$$"
 docker network create "$network" >/dev/null
 cleanup() { docker rm -f "web-$$" "stub-$$" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null 2>&1 || true; }
 trap cleanup EXIT
-docker run -d --rm --name "stub-$$" --network "$network" --entrypoint python "$backend" \
-  -c 'import http.server as h
-class S(h.BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200); self.end_headers(); self.wfile.write(b"stub")
-h.HTTPServer(("0.0.0.0", 8081), S).serve_forever()' >/dev/null
+docker run -d --rm --name "stub-$$" --network "$network" "$stub_image" \
+  sh -c 'mkdir -p /www/api && printf stub > /www/api/readiness && exec httpd -f -p 8081 -h /www' >/dev/null
 docker run -d --rm --name "web-$$" --network "$network" -e "AGENT_TRACES_BACKEND_ORIGIN=http://stub-$$:8081" -p 127.0.0.1::8080 "$web" >/dev/null
 port=$(docker port "web-$$" 8080 | head -1 | sed 's/.*://')
 for _ in $(seq 30); do curl -fsS "http://127.0.0.1:$port/healthz" >/dev/null 2>&1 && break; sleep 1; done

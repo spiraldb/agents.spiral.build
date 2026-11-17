@@ -15,14 +15,20 @@ Nothing here has been run. Every step below is for an operator.
    project's Organization:
 
    ```bash
-   uv run backend/create_tables.py --project <LIVE_PROJECT> --source-project agent-traces-560644
-   uv run backend/register_app.py --project <LIVE_PROJECT> --name "Agent Traces" \
-     --origin https://agent-traces.spiral.build --scandal-url https://scandal.spiraldb.dev
+   uv run backend/register_app.py --project <LIVE_PROJECT> --source-project agent-traces-560644 \
+     --name "Agent Traces" --origin https://agent-traces.spiral.build \
+     --scandal-url https://scandal.spiraldb.dev
+   cargo build --release
+   env -i HOME="$HOME" PATH="$PATH" AGENT_TRACES_SETUP_TOKEN="<the owner's access token>" \
+     bash -c 'set -a; source data/backend.env; exec target/release/agent-traces setup'
    ```
 
    This registers the callback `https://agent-traces.spiral.build/oauth/callback`, the scopes,
    and the public half of a new Application key, and approves the installation. Keep its
-   `data/app-key.json` only long enough to store it in Secret Manager.
+   `data/app-key.json` only long enough to store it in Secret Manager. `setup` creates
+   `observations_live` and its fold and maintenance Automations; Spiral runs an Automation as the
+   user or workload that created it, so it acts with a user's access token rather than as the
+   installation.
 2. **GCP project resources** in one project and region:
    - an Artifact Registry Docker repository;
    - a Cloud SQL for PostgreSQL instance, a database and a user, with the Cloud SQL Admin API on;

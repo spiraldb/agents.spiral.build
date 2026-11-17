@@ -15,14 +15,32 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Install the pinned toolchain
+        # rust-toolchain.toml names the version and its rustfmt and clippy components.
+        run: rustup toolchain install
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --locked
+
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install uv
         run: python3 -m pip install --user uv==0.9.17
-      - name: Lint and format
+      - name: Lint and format the operator scripts
         run: |
           uvx ruff@0.17.5 check backend deploy
           uvx ruff@0.17.5 format --check backend deploy
-      - name: Import the backend
-        run: uv sync --frozen && uv run python -c "import sys; sys.path.insert(0, 'backend'); import server"
+      - name: Import the operator scripts
+        run: uv sync --frozen && uv run python -c "import sys; sys.path.insert(0, 'backend'); import copy_source, register_app"
 
   web:
     runs-on: ubuntu-24.04

@@ -1,4 +1,8 @@
-"""Where the scripts run: the Spiral client, the project and the table names they share."""
+"""What the Python scripts share: the Spiral client, the project and the table names.
+
+The backend itself is the Rust crate in this directory; these helpers serve `copy_source.py` and
+`register_app.py`, which run on an operator's machine.
+"""
 
 from __future__ import annotations
 
@@ -13,9 +17,6 @@ from spiral.services.catalog.wire import CatalogEmpty, CatalogListNamespaceReque
 # The replay source: SWE-chat's sessions in arrival order, and each session's first and last time.
 SOURCE = "observations_by_arrival"
 WINDOWS = "session_windows"
-# The table the replayer ingests into.
-LIVE = "observations_live"
-# Folds append only to `main`.
 BRANCH = "main"
 
 

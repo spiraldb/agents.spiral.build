@@ -1,0 +1,268 @@
+//! Spiral: the clients the backend acts through, the tables it names, and the Automations that
+//! fold and maintain the live table.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow};
+use arrow_array::Array as _;
+use arrow_array::cast::AsArray;
+use arrow_array::types::Int64Type;
+use futures::TryStreamExt as _;
+use serde_json::json;
+use spiral::emit::{Emit, SortKey, TopK};
+use spiral::resources::task::{
+    RunTriggerRequest, TaskSpecId, TaskTrigger, TriggerAction, TriggerDefinition,
+    TriggerPageRequest, TriggerSource, TriggerSourceInterval,
+};
+use spiral::{BranchHead, Client, ScanOptions, Table};
+use uuid::Uuid;
+
+use crate::arrow_util::{column, read_all};
+use crate::config::Platform;
+use crate::log;
+
+/// The replay source: SWE-chat's sessions in arrival order, and each session's first and last time.
+pub const SOURCE: &str = "observations_by_arrival";
+pub const WINDOWS: &str = "session_windows";
+/// The table the replayer ingests into.
+pub const LIVE: &str = "observations_live";
+/// Folds append only to `main`.
+pub const BRANCH: &str = "main";
+
+pub const FOLD: (&str, u32) = ("spiral.table.fold", 1);
+pub const MAINTENANCE: (&str, u32) = ("spiral.table.maintenance", 2);
+/// The shortest interval an Automation takes.
+pub const MIN_INTERVAL_SECONDS: u32 = 60;
+
+pub fn fold_name(table: &str) -> String {
+    format!("Fold {table}")
+}
+
+pub fn maintenance_name(table: &str) -> String {
+    format!("Maintain {table}")
+}
+
+/// The Application's client acting as its installation. It signs in with the Application's
+/// private key and renews both credentials; it never carries a user's token.
+pub async fn installation_client(platform: &Platform) -> Result<Client> {
+    let (installation_id, key) = platform.installation()?;
+    let application = Client::builder()
+        .api_url(&platform.api_url)
+        .auth_url(&platform.auth_url)
+        .scandal_url(&platform.scandal_url)
+        .private_key(&platform.client_id, key)?
+        .build()?;
+    let installation = application
+        .applications()
+        .current()
+        .installation(installation_id)
+        .authenticate()
+        .await
+        .context("authenticate as the installation")?;
+    Ok(installation.project(&platform.project)?.client().clone())
+}
+
+/// A client with a fixed bearer token, and nothing else.
+pub fn bearer_client(platform: &Platform, token: &str) -> Result<Client> {
+    Ok(Client::builder()
+        .api_url(&platform.api_url)
+        .auth_url(&platform.auth_url)
+        .scandal_url(&platform.scandal_url)
+        .bearer_token(token)
+        .build()?)
+}
+
+/// The head of `main` in `project`.
+pub async fn main_head(client: &Client, project: &str) -> Result<BranchHead> {
+    Ok(client.project(project)?.branch(BRANCH).await?)
+}
+
+/// The project's Automations by name, as trigger IDs.
+pub async fn automations(client: &Client, project: &str) -> Result<BTreeMap<String, Uuid>> {
+    let mut found = BTreeMap::new();
+    let mut page_token = None;
+    loop {
+        let page = client
+            .tasks()
+            .list_triggers(
+                project.to_owned(),
+                TriggerPageRequest {
+                    legacy_table_id: None,
+                    page_token,
+                    resource_id: None,
+                },
+            )
+            .await?;
+        for trigger in page.items {
+            let TaskTrigger {
+                definition,
+                trigger_id,
+                ..
+            } = trigger;
+            found.insert(definition.name, trigger_id);
+        }
+        match page.next_page_token {
+            Some(token) if !token.is_empty() => page_token = Some(token),
+            _ => return Ok(found),
+        }
+    }
+}
+
+/// An Automation that runs `spec` on `table` on `main` every `every` seconds; its trigger ID.
+pub async fn create_automation(
+    client: &Client,
+    head: &BranchHead,
+    name: &str,
+    spec: (&str, u32),
+    table: &Table,
+    every: u32,
+) -> Result<Uuid> {
+    let definition = TriggerDefinition {
+        name: name.to_owned(),
+        enabled: true,
+        source: TriggerSource::Interval(TriggerSourceInterval {
+            every_seconds: every,
+            start_at_micros: None,
+        }),
+        action: TriggerAction {
+            task_spec_id: TaskSpecId {
+                name: spec.0.to_owned(),
+                version: spec.1,
+            },
+            input: json!({
+                "readTarget": {"type": "latestOnBranch", "branchId": head.branch_id().to_string()},
+                "tableResourceId": table.identity().resource_id.to_string(),
+            }),
+            options: None,
+        },
+    };
+    let project = head.project().id().to_string();
+    Ok(client
+        .tasks()
+        .create_trigger(project, definition)
+        .await?
+        .trigger_id)
+}
+
+pub async fn delete_automation(client: &Client, project: &str, name: &str) -> Result<()> {
+    if let Some(trigger_id) = automations(client, project).await?.get(name) {
+        client
+            .tasks()
+            .delete_trigger(project.to_owned(), *trigger_id)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Fold `table` until a fold finds nothing to append; return the versions published.
+///
+/// Nothing else may ingest into the table meanwhile, or this need not end. A fold the
+/// Automation already runs or holds makes a request wait its turn, and one the overlap policy
+/// skips is asked again.
+pub async fn drain(client: &Client, project: &str, table: &str) -> Result<usize> {
+    let trigger_id = *automations(client, project)
+        .await?
+        .get(&fold_name(table))
+        .ok_or_else(|| {
+            anyhow!(
+                "{project} has no Automation '{}'; run `agent-traces setup`",
+                fold_name(table)
+            )
+        })?;
+    let handle = client.project(project)?;
+    let mut published = 0;
+    loop {
+        let invocation = client
+            .tasks()
+            .run_trigger(
+                project.to_owned(),
+                trigger_id,
+                RunTriggerRequest {
+                    request_id: Uuid::new_v4(),
+                },
+            )
+            .await?;
+        let Some(task_id) = invocation.task_id else {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        let versions = handle.task(task_id).wait().await?.versions.len();
+        if versions == 0 {
+            return Ok(published);
+        }
+        published += versions;
+        log!("  folded {table}: {versions} version(s)");
+    }
+}
+
+/// The newest `batch_seq` in the folded table, or None when it holds no rows.
+pub async fn newest_batch(head: &BranchHead) -> Result<Option<i64>> {
+    let table = head.table(LIVE).await?;
+    let scan = table
+        .scan(ScanOptions {
+            columns: Some(vec!["batch_seq".to_owned()]),
+            emit: Some(Emit::TopK(TopK {
+                k: 1,
+                keys: vec![SortKey {
+                    column: "batch_seq".to_owned(),
+                    descending: Some(true),
+                    nulls_first: None,
+                }],
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let top = read_all(scan).await?;
+    let batches = arrow_cast::cast(column(&top, "batch_seq")?, &arrow_schema::DataType::Int64)?;
+    let batches = batches.as_primitive::<Int64Type>();
+    Ok((!batches.is_empty() && batches.is_valid(0)).then(|| batches.value(0)))
+}
+
+/// Root names of a project's catalog at `head` that name tables.
+pub async fn table_names(head: &BranchHead) -> Result<Vec<String>> {
+    Ok(head.table_names().await?)
+}
+
+/// Whether `head` binds `name` at the project root.
+pub async fn has_table(head: &BranchHead, name: &str) -> Result<bool> {
+    Ok(table_names(head).await?.iter().any(|table| table == name))
+}
+
+/// Every task of `spec` on `table`'s resource, counted by status.
+pub async fn task_counts(
+    client: &Client,
+    project: &str,
+    table: &Table,
+    spec: &str,
+) -> Result<BTreeMap<String, usize>> {
+    let request = spiral::resources::task::ListTasksRequest {
+        legacy_table_id: None,
+        origin: None,
+        page_size: Some(1000),
+        page_token: None,
+        parent_task_id: None,
+        query: None,
+        resource_id: Some(table.identity().resource_id),
+        resource_role: None,
+        status: None,
+        task_spec_name: Some(spec.to_owned()),
+        worker_pool_id: None,
+        worker_session_id: None,
+    };
+    let tasks: Vec<_> = client
+        .tasks()
+        .list_tasks_list(project.to_owned(), request)
+        .stream()
+        .try_collect()
+        .await?;
+    let mut counts = BTreeMap::new();
+    for task in tasks {
+        let status = serde_json::to_value(&task.status)?
+            .as_str()
+            .unwrap_or("unknown")
+            .to_owned();
+        *counts.entry(status).or_insert(0) += 1;
+    }
+    Ok(counts)
+}

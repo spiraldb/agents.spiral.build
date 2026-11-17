@@ -1,0 +1,859 @@
+//! The replay: SWE-chat as a live, never-ending stream of coding-agent traces.
+//!
+//! The replay reads the timed rows of `observations_by_arrival` in order, pass after pass, and
+//! only ever adds rows. Each pass replays every source session again as a new session: its IDs
+//! get a `~r<pass>` suffix, and the `replay_pass` and `source_session_id` columns name the pass
+//! and the original session. `observations_live` therefore holds each conversation once per pass.
+//!
+//! Every timestamp is moved to the moment the replay emits the row: sessions start at a steady
+//! rate, in their original order, and each plays at its original pace for its first minutes, then
+//! keeps up with the replay. `observed_time` is when the row arrives. Every interval, the rows due
+//! by then form one batch, which the replayer ingests into `observations_live` as one segment.
+//!
+//! A batch's state (the schedule, the end of the emitted rows and where reading resumes) is what
+//! a restart resumes from. The schedule is piecewise: a change of rate or pace starts a new
+//! segment at the position the replay has reached, so every row it placed before keeps its time,
+//! and a restart recomputes exactly which rows it already emitted.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context, Result, anyhow, bail};
+use arrow_array::{
+    Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray, UInt32Array,
+};
+use arrow_ord::sort::{SortColumn, lexsort_to_indices, sort_to_indices};
+use arrow_schema::{DataType, Field, Schema, TimeUnit};
+use arrow_select::concat::concat_batches;
+use arrow_select::take::take_record_batch;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use spiral::{Client, ScanOptions, Table};
+
+use crate::arrow_util::{batch_bytes, column, i64_values, read_all, row_ids, strings, without};
+use crate::platform::{BRANCH, SOURCE, WINDOWS};
+use crate::schedule::{Schedule, Segment, search_right};
+
+pub const VIRTUAL_ROW: &str = "_virtual_row";
+const SOURCE_ROW: &str = "_source_row";
+/// Columns that identify a session's rows; each pass gives them new values.
+const ID_COLUMNS: [&str; 7] = [
+    "id",
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "session_id",
+    "parent_session_id",
+    "correlation_id",
+];
+const TIME_COLUMNS: [&str; 4] = [
+    "start_time",
+    "end_time",
+    "completion_start_time",
+    "observed_time",
+];
+/// Token counts SWE-chat keeps in `attributes`, copied into the typed columns that readers sum.
+const TOKEN_COLUMNS: [&str; 2] = ["input_tokens", "output_tokens"];
+/// Rounding can place a row that is not read yet up to a few nanoseconds before its reach time.
+const DUE_MARGIN_NS: i64 = 1_000_000;
+/// Source rows read per scan.
+const CHUNK_ROWS: u64 = 50_000;
+
+/// The replay's state after a batch: what a restart resumes from. It is stored as JSON in
+/// `replayer_batches.state`, in the format the Python replayer wrote.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReplayState {
+    pub batch_seq: i64,
+    pub taken_at: i64,
+    pub segments: Vec<Segment>,
+    pub emitted_before: i64,
+    pub resume_virtual_row: i64,
+    pub replay_pass: i64,
+    pub source_time: Option<i64>,
+}
+
+pub fn now_ns() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or_default()
+}
+
+/// The original observed time of source row `row`, or None when it has none.
+async fn source_time(source: &Table, row: u64) -> Result<Option<i64>> {
+    let scan = source
+        .scan(ScanOptions {
+            columns: Some(vec!["observed_time".to_owned()]),
+            row_ids: row_ids(row..row + 1),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let rows = read_all(scan).await?;
+    let values = i64_values(column(&rows, "observed_time")?.as_ref())?;
+    Ok(values.first().copied().flatten())
+}
+
+/// The first source row whose original time is at or after `at_ns`; untimed rows sort last.
+async fn first_row_at(source: &Table, total: u64, at_ns: i64) -> Result<u64> {
+    let (mut low, mut high) = (0, total);
+    while low < high {
+        let mid = (low + high) / 2;
+        match source_time(source, mid).await? {
+            Some(time) if time < at_ns => low = mid + 1,
+            _ => high = mid,
+        }
+    }
+    Ok(low)
+}
+
+/// Each timed source session's first original time.
+async fn session_starts(windows: &Table) -> Result<HashMap<String, i64>> {
+    let scan = windows
+        .scan(ScanOptions {
+            columns: Some(vec![
+                "session_id".to_owned(),
+                "first_observed_time".to_owned(),
+            ]),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let rows = read_all(scan).await?;
+    let sessions = strings(column(&rows, "session_id")?.as_ref())?;
+    let firsts = i64_values(column(&rows, "first_observed_time")?.as_ref())?;
+    Ok(sessions
+        .iter()
+        .zip(firsts)
+        .filter_map(|(session, first)| Some((session?.to_owned(), first?)))
+        .collect())
+}
+
+/// Reads the source's timed rows in order, pass after pass. Virtual row
+/// `(pass - 1) * rows + row` is source row `row` in pass `pass`.
+struct SourceReader {
+    source: Table,
+    rows: u64,
+    schedule: Schedule,
+    buffer: Option<RecordBatch>,
+    buffer_start: u64,
+    /// Original observed times of the buffer's rows.
+    originals: Vec<i64>,
+    /// Where the schedule reaches each of them.
+    positions: Vec<f64>,
+    pos: usize,
+    /// Original time of the last row taken.
+    read_through: Option<i64>,
+}
+
+/// Source rows the reader took: their pass, the virtual row of the first, and the rows.
+struct Taken {
+    replay_pass: i64,
+    first_virtual_row: i64,
+    rows: RecordBatch,
+}
+
+impl SourceReader {
+    fn new(source: Table, rows: u64, schedule: Schedule, start: u64) -> Self {
+        Self {
+            source,
+            rows,
+            schedule,
+            buffer: None,
+            buffer_start: start,
+            originals: Vec::new(),
+            positions: Vec::new(),
+            pos: 0,
+            read_through: None,
+        }
+    }
+
+    fn next_virtual_row(&self) -> u64 {
+        self.buffer_start + self.pos as u64
+    }
+
+    fn replay_pass(&self) -> i64 {
+        (self.next_virtual_row() / self.rows + 1) as i64
+    }
+
+    fn buffered(&self) -> usize {
+        self.buffer.as_ref().map_or(0, RecordBatch::num_rows)
+    }
+
+    async fn refill(&mut self) -> Result<()> {
+        let start = self.next_virtual_row();
+        let (passes, row) = (start / self.rows, start % self.rows);
+        let end = self.rows.min(row + CHUNK_ROWS);
+        let scan = self
+            .source
+            .scan(ScanOptions {
+                row_ids: row_ids(row..end),
+                row_id_column: Some(SOURCE_ROW.to_owned()),
+                ..ScanOptions::default()
+            })
+            .await?;
+        let rows = read_all(scan).await?;
+        if rows.num_rows() as u64 != end - row {
+            bail!(
+                "{SOURCE} returned {} rows for row IDs {row}..{end}",
+                rows.num_rows()
+            );
+        }
+        let order = sort_to_indices(column(&rows, SOURCE_ROW)?, None, None)?;
+        let rows = without(&take_record_batch(&rows, &order)?, SOURCE_ROW)?;
+        self.originals = i64_values(column(&rows, "observed_time")?.as_ref())?
+            .into_iter()
+            .map(|time| time.ok_or_else(|| anyhow!("a timed source row has no observed_time")))
+            .collect::<Result<_>>()?;
+        let replay_pass = passes as i64 + 1;
+        self.positions = self
+            .originals
+            .iter()
+            .map(|original| self.schedule.position(*original, replay_pass))
+            .collect();
+        self.buffer = Some(rows);
+        self.buffer_start = start;
+        self.pos = 0;
+        Ok(())
+    }
+
+    /// The rows the schedule reaches by `position`, by pass.
+    async fn take_until(&mut self, position: f64) -> Result<Vec<Taken>> {
+        let mut taken = Vec::new();
+        loop {
+            if self.pos >= self.buffered() {
+                self.refill().await?;
+            }
+            let rest = &self.positions[self.pos..];
+            let count = search_right(rest.len(), |i| rest[i], position);
+            if count == 0 {
+                return Ok(taken);
+            }
+            let first = self.next_virtual_row();
+            let buffer = self.buffer.as_ref().expect("a refilled buffer");
+            taken.push(Taken {
+                replay_pass: (first / self.rows + 1) as i64,
+                first_virtual_row: first as i64,
+                rows: buffer.slice(self.pos, count),
+            });
+            self.pos += count;
+            self.read_through = Some(self.originals[self.pos - 1]);
+            if self.pos < self.buffered() {
+                return Ok(taken);
+            }
+        }
+    }
+}
+
+/// Source rows as this pass replays them: new IDs, lineage columns, and timestamps on the
+/// replay schedule, plus the `_virtual_row` that orders them and resumes the replay.
+fn replay_rows(
+    rows: &RecordBatch,
+    replay_pass: i64,
+    first_virtual_row: i64,
+    starts: &HashMap<String, i64>,
+    schedule: &Schedule,
+) -> Result<RecordBatch> {
+    let count = rows.num_rows();
+    let observed: Vec<i64> = i64_values(column(rows, "observed_time")?.as_ref())?
+        .into_iter()
+        .map(|time| time.ok_or_else(|| anyhow!("a timed source row has no observed_time")))
+        .collect::<Result<_>>()?;
+    let sessions = strings(column(rows, "session_id")?.as_ref())?;
+    // A row of a session without a window starts its own; no session starts after its rows.
+    let session_start: Vec<i64> = (0..count)
+        .map(|i| {
+            let start = sessions
+                .is_valid(i)
+                .then(|| starts.get(sessions.value(i)).copied())
+                .flatten()
+                .unwrap_or(observed[i]);
+            start.min(observed[i])
+        })
+        .collect();
+
+    let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
+    let mut placed_times: HashMap<&str, Vec<Option<i64>>> = HashMap::new();
+    for name in TIME_COLUMNS {
+        let source = column(rows, name)?;
+        let timezone = match source.data_type() {
+            DataType::Timestamp(TimeUnit::Nanosecond, timezone) => timezone.clone(),
+            other => bail!("{name} is {other}, not a nanosecond timestamp"),
+        };
+        let placed: Vec<Option<i64>> = i64_values(source.as_ref())?
+            .into_iter()
+            .enumerate()
+            .map(|(i, original)| {
+                original.map(|original| schedule.place(original, session_start[i], replay_pass))
+            })
+            .collect();
+        replaced.insert(
+            name,
+            Arc::new(TimestampNanosecondArray::from(placed.clone()).with_timezone_opt(timezone)),
+        );
+        placed_times.insert(name, placed);
+    }
+    let original_durations = i64_values(column(rows, "duration_ns")?.as_ref())?;
+    let durations: Int64Array = (0..count)
+        .map(
+            |i| match (placed_times["start_time"][i], placed_times["end_time"][i]) {
+                (Some(start), Some(end)) => Some(end.wrapping_sub(start)),
+                _ => original_durations[i],
+            },
+        )
+        .collect();
+    replaced.insert(
+        "duration_ns",
+        arrow_cast::cast(&durations, column(rows, "duration_ns")?.data_type())?,
+    );
+    let suffix = format!("~r{replay_pass}");
+    for name in ID_COLUMNS {
+        let ids = strings(column(rows, name)?.as_ref())?;
+        let suffixed: StringArray = ids
+            .iter()
+            .map(|id| id.map(|id| format!("{id}{suffix}")))
+            .collect();
+        replaced.insert(
+            name,
+            arrow_cast::cast(&suffixed, column(rows, name)?.data_type())?,
+        );
+    }
+
+    let schema = rows.schema();
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let mut columns: Vec<ArrayRef> = schema
+        .fields()
+        .iter()
+        .zip(rows.columns())
+        .map(|(field, values)| {
+            replaced
+                .get(field.name().as_str())
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(values))
+        })
+        .collect();
+    fields.push(Field::new("replay_pass", DataType::Int64, false));
+    columns.push(Arc::new(Int64Array::from(vec![replay_pass; count])));
+    fields.push(Field::new("source_session_id", DataType::Utf8, true));
+    columns.push(Arc::new(sessions));
+    fields.push(Field::new(VIRTUAL_ROW, DataType::Int64, false));
+    columns.push(Arc::new(Int64Array::from_iter_values(
+        (0..count as i64).map(|i| first_virtual_row + i),
+    )));
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
+}
+
+/// A batch's rows as `observations_live` stores them.
+///
+/// Readers sum, filter and list values that SWE-chat keeps in JSON text, so they are copied into
+/// plain columns here: token counts into the typed columns where those are null, and the repo,
+/// the user's prompt and the AI title into `repo_id`, `prompt_text` and `ai_title`. The JSON
+/// columns stay as they are.
+fn live_rows(rows: &RecordBatch, batch_seq: i64) -> Result<RecordBatch> {
+    let rows = without(rows, VIRTUAL_ROW)?;
+    let count = rows.num_rows();
+    let attributes: Vec<Map<String, Value>> = strings(column(&rows, "attributes")?.as_ref())?
+        .iter()
+        .map(json_object)
+        .collect();
+    let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
+    for name in TOKEN_COLUMNS {
+        let values = i64_values(column(&rows, name)?.as_ref())?;
+        let filled: Int64Array = values
+            .into_iter()
+            .zip(&attributes)
+            .map(|(value, attributes)| value.or_else(|| count_of(attributes.get(name))))
+            .collect();
+        replaced.insert(
+            name,
+            arrow_cast::cast(&filled, column(&rows, name)?.data_type())?,
+        );
+    }
+    let names = strings(column(&rows, "name")?.as_ref())?;
+    let inputs = strings(column(&rows, "input")?.as_ref())?;
+    let outputs = strings(column(&rows, "output")?.as_ref())?;
+    let repo_ids: StringArray = attributes
+        .iter()
+        .map(|attributes| text(attributes.get("repo_id")))
+        .collect();
+    let prompts: StringArray = (0..count)
+        .map(|i| {
+            (names.is_valid(i) && names.value(i) == "user_prompt")
+                .then(|| content(inputs.is_valid(i).then(|| inputs.value(i))))
+                .flatten()
+        })
+        .collect();
+    let titles: StringArray = (0..count)
+        .map(|i| {
+            (names.is_valid(i) && names.value(i) == "ai_title")
+                .then(|| {
+                    let title = content(outputs.is_valid(i).then(|| outputs.value(i)));
+                    text(json_object(title.as_deref()).get("aiTitle"))
+                })
+                .flatten()
+        })
+        .collect();
+
+    let schema = rows.schema();
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let mut columns: Vec<ArrayRef> = schema
+        .fields()
+        .iter()
+        .zip(rows.columns())
+        .map(|(field, values)| {
+            replaced
+                .get(field.name().as_str())
+                .cloned()
+                .unwrap_or_else(|| Arc::clone(values))
+        })
+        .collect();
+    fields.push(Field::new("batch_seq", DataType::Int64, false));
+    columns.push(Arc::new(Int64Array::from(vec![batch_seq; count])));
+    for (name, values) in [
+        ("repo_id", repo_ids),
+        ("prompt_text", prompts),
+        ("ai_title", titles),
+    ] {
+        fields.push(Field::new(name, DataType::Utf8, true));
+        columns.push(Arc::new(values));
+    }
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
+}
+
+/// A JSON object from text, or an empty one when the text is missing, invalid or not an object.
+fn json_object(text: Option<&str>) -> Map<String, Value> {
+    match text
+        .filter(|text| !text.is_empty())
+        .map(serde_json::from_str)
+    {
+        Some(Ok(Value::Object(object))) => object,
+        _ => Map::new(),
+    }
+}
+
+/// A nonempty string value.
+fn text(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+        _ => None,
+    }
+}
+
+/// The `content` string of a JSON payload.
+fn content(payload: Option<&str>) -> Option<String> {
+    text(json_object(payload).get("content"))
+}
+
+/// A token count as Python's `int()` reads it from a JSON value: integers, truncated floats,
+/// booleans and integer strings.
+fn count_of(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Bool(flag) => Some(i64::from(*flag)),
+        Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|f| f.is_finite() && f.abs() < 9.2e18)
+                .map(|f| f.trunc() as i64)
+        }),
+        Value::String(text) => python_int(text),
+        _ => None,
+    }
+}
+
+/// `int(text)` for a base-10 string: surrounding whitespace, a sign, and underscores between
+/// digits.
+fn python_int(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let (negative, digits) = match text.as_bytes().first()? {
+        b'-' => (true, &text[1..]),
+        b'+' => (false, &text[1..]),
+        _ => (false, text),
+    };
+    if digits.is_empty()
+        || digits.starts_with('_')
+        || digits.ends_with('_')
+        || digits.contains("__")
+        || !digits.bytes().all(|b| b.is_ascii_digit() || b == b'_')
+    {
+        return None;
+    }
+    let value: i64 = digits.replace('_', "").parse().ok()?;
+    Some(if negative { -value } else { value })
+}
+
+/// Rows read but not yet emitted, bucketed by the `interval_ns` of wall time they arrive in.
+/// A bucket is emitted whole once it has ended, so `emitted_before` is a single wall time: every
+/// row that arrives before it has been emitted, and no row after it has.
+struct Pending {
+    interval_ns: i64,
+    emitted_before: i64,
+    buckets: BTreeMap<i64, Vec<(RecordBatch, i64)>>,
+}
+
+impl Pending {
+    fn new(interval_ns: i64, emitted_before: i64) -> Self {
+        Self {
+            interval_ns,
+            emitted_before,
+            buckets: BTreeMap::new(),
+        }
+    }
+
+    fn add(&mut self, rows: &RecordBatch) -> Result<()> {
+        let arrival: Vec<i64> = i64_values(column(rows, "observed_time")?.as_ref())?
+            .into_iter()
+            .map(|time| time.unwrap_or(i64::MIN))
+            .collect();
+        // Rows that arrive earlier were emitted before a restart.
+        let mut order: Vec<u32> = (0..arrival.len() as u32)
+            .filter(|i| arrival[*i as usize] >= self.emitted_before)
+            .collect();
+        order.sort_by_key(|i| arrival[*i as usize]);
+        if order.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<i64> = order
+            .iter()
+            .map(|i| arrival[*i as usize].div_euclid(self.interval_ns))
+            .collect();
+        let rows = take_record_batch(rows, &UInt32Array::from(order))?;
+        let virtual_rows = i64_values(column(&rows, VIRTUAL_ROW)?.as_ref())?;
+        let mut start = 0;
+        while start < keys.len() {
+            let mut end = start + 1;
+            while end < keys.len() && keys[end] == keys[start] {
+                end += 1;
+            }
+            let first = virtual_rows[start..end]
+                .iter()
+                .flatten()
+                .min()
+                .copied()
+                .unwrap_or(i64::MAX);
+            self.buckets
+                .entry(keys[start])
+                .or_default()
+                .push((rows.slice(start, end - start), first));
+            start = end;
+        }
+        Ok(())
+    }
+
+    /// The oldest buckets that have ended by `now_ns`, at least one and up to `max_rows` rows and
+    /// `max_bytes`, in arrival order; None when no bucket has ended.
+    fn take_due(
+        &mut self,
+        now_ns: i64,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<Option<RecordBatch>> {
+        let due: Vec<i64> = self
+            .buckets
+            .keys()
+            .copied()
+            .filter(|key| key.wrapping_add(1).wrapping_mul(self.interval_ns) <= now_ns)
+            .collect();
+        let mut parts: Vec<RecordBatch> = Vec::new();
+        let (mut rows, mut size) = (0, 0);
+        for key in due {
+            let bucket = &self.buckets[&key];
+            let bucket_rows: usize = bucket.iter().map(|(part, _)| part.num_rows()).sum();
+            let bucket_size: usize = bucket.iter().map(|(part, _)| batch_bytes(part)).sum();
+            if !parts.is_empty()
+                && (rows + bucket_rows > max_rows || size + bucket_size > max_bytes)
+            {
+                break;
+            }
+            let bucket = self.buckets.remove(&key).expect("a due bucket");
+            parts.extend(bucket.into_iter().map(|(part, _)| part));
+            rows += bucket_rows;
+            size += bucket_size;
+            self.emitted_before = (key + 1) * self.interval_ns;
+        }
+        let Some(first) = parts.first() else {
+            return Ok(None);
+        };
+        let batch = concat_batches(&first.schema(), &parts)?;
+        let order = lexsort_to_indices(
+            &[
+                SortColumn {
+                    values: Arc::clone(column(&batch, "observed_time")?),
+                    options: None,
+                },
+                SortColumn {
+                    values: Arc::clone(column(&batch, VIRTUAL_ROW)?),
+                    options: None,
+                },
+            ],
+            None,
+        )?;
+        Ok(Some(take_record_batch(&batch, &order)?))
+    }
+
+    fn first_virtual_row(&self) -> Option<i64> {
+        self.buckets
+            .values()
+            .flat_map(|bucket| bucket.iter().map(|(_, first)| *first))
+            .min()
+    }
+}
+
+/// A started replay: the schedule, the reader and the rows waiting to be emitted.
+struct Run {
+    schedule: Schedule,
+    reader: SourceReader,
+    pending: Pending,
+    batch_seq: i64,
+}
+
+/// The replay of the source into `observations_live`: which rows each batch holds.
+///
+/// `start` sets it up from a batch's state, or fresh; `take` returns the next due batch, as the
+/// live table's rows, with the state after it.
+pub struct Replay {
+    source: Table,
+    timed_rows: u64,
+    starts: HashMap<String, i64>,
+    last_ns: i64,
+    interval_ns: i64,
+    backfill_ns: i64,
+    run: Option<Run>,
+}
+
+impl Replay {
+    pub async fn open(
+        client: &Client,
+        source_project: &str,
+        interval_ns: i64,
+        backfill_ns: i64,
+    ) -> Result<Self> {
+        let head = client.project(source_project)?.branch(BRANCH).await?;
+        let source = head.table(SOURCE).await.context(SOURCE)?;
+        let windows = head.table(WINDOWS).await.context(WINDOWS)?;
+        let splits = source
+            .scan(ScanOptions {
+                columns: Some(vec!["observed_time".to_owned()]),
+                ..ScanOptions::default()
+            })
+            .await?;
+        let total: u64 = splits
+            .splits()
+            .iter()
+            .map(|split| {
+                split
+                    .estimated_rows
+                    .filter(|rows| *rows != 0)
+                    .unwrap_or(split.rows.end - split.rows.start)
+            })
+            .sum();
+        let timed_rows = first_row_at(&source, total, i64::MAX).await?;
+        if timed_rows == 0 {
+            bail!("{SOURCE} has no timed rows");
+        }
+        let starts = session_starts(&windows).await?;
+        if starts.is_empty() {
+            bail!("{WINDOWS} has no timed sessions");
+        }
+        let last_ns = source_time(&source, timed_rows - 1)
+            .await?
+            .ok_or_else(|| anyhow!("the last timed row of {SOURCE} has no time"))?;
+        Ok(Self {
+            source,
+            timed_rows,
+            starts,
+            last_ns,
+            interval_ns,
+            backfill_ns,
+            run: None,
+        })
+    }
+
+    /// Resume after `state`'s batch, or start fresh when it is None. `stopped` shifts the
+    /// schedule by the time since that batch, as after a stop; otherwise the replay continues
+    /// where it is. Either way a rate or pace that differs applies from now on.
+    pub fn start(
+        &mut self,
+        state: Option<&ReplayState>,
+        ns_per_session: f64,
+        realtime_ns: i64,
+        now_ns: i64,
+        stopped: bool,
+    ) {
+        let starts: Vec<i64> = self.starts.values().copied().collect();
+        let (schedule, batch_seq, start, emitted_before) = match state {
+            None => {
+                let segment = Segment {
+                    position: 0.0,
+                    wall: now_ns - self.backfill_ns,
+                    ns_per_session,
+                    realtime_ns,
+                };
+                (Schedule::new(&starts, self.last_ns, vec![segment]), 0, 0, 0)
+            }
+            Some(state) => {
+                let schedule = Schedule::new(&starts, self.last_ns, state.segments.clone());
+                let shift = if stopped { now_ns - state.taken_at } else { 0 };
+                let schedule = schedule
+                    .shifted(shift)
+                    .changed(now_ns, ns_per_session, realtime_ns);
+                (
+                    schedule,
+                    state.batch_seq + 1,
+                    state.resume_virtual_row,
+                    state.emitted_before + shift,
+                )
+            }
+        };
+        self.run = Some(Run {
+            reader: SourceReader::new(
+                self.source.clone(),
+                self.timed_rows,
+                schedule.clone(),
+                start as u64,
+            ),
+            schedule,
+            pending: Pending::new(self.interval_ns, emitted_before),
+            batch_seq,
+        });
+    }
+
+    /// The next due batch as `observations_live` rows, and the state after it.
+    pub async fn take(
+        &mut self,
+        now_ns: i64,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<Option<(RecordBatch, ReplayState)>> {
+        let run = self
+            .run
+            .as_mut()
+            .ok_or_else(|| anyhow!("start the replay first"))?;
+        // Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
+        let reach = run.schedule.position_at(now_ns);
+        for taken in run.reader.take_until(reach).await? {
+            let rows = replay_rows(
+                &taken.rows,
+                taken.replay_pass,
+                taken.first_virtual_row,
+                &self.starts,
+                &run.schedule,
+            )?;
+            run.pending.add(&rows)?;
+        }
+        let Some(batch) = run
+            .pending
+            .take_due(now_ns - DUE_MARGIN_NS, max_rows, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        let rows = live_rows(&batch, run.batch_seq)?;
+        let reader_row = run.reader.next_virtual_row() as i64;
+        let state = ReplayState {
+            batch_seq: run.batch_seq,
+            taken_at: self::now_ns(),
+            segments: run.schedule.segments().to_vec(),
+            emitted_before: run.pending.emitted_before,
+            resume_virtual_row: run
+                .pending
+                .first_virtual_row()
+                .map_or(reader_row, |pending| pending.min(reader_row)),
+            replay_pass: run.reader.replay_pass(),
+            source_time: run.reader.read_through,
+        };
+        run.batch_seq += 1;
+        Ok(Some((rows, state)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::UInt64Type;
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn counts_read_like_python_int() {
+        assert_eq!(count_of(Some(&json!(12))), Some(12));
+        assert_eq!(count_of(Some(&json!(12.9))), Some(12));
+        assert_eq!(count_of(Some(&json!(true))), Some(1));
+        assert_eq!(count_of(Some(&json!(" 1_000 "))), Some(1000));
+        assert_eq!(count_of(Some(&json!("-7"))), Some(-7));
+        assert_eq!(count_of(Some(&json!("1.5"))), None);
+        assert_eq!(count_of(Some(&json!(null))), None);
+        assert_eq!(count_of(Some(&json!([1]))), None);
+        assert_eq!(count_of(None), None);
+    }
+
+    #[test]
+    fn extracts_titles_from_nested_json() {
+        let output = r#"{"content": "{\"aiTitle\": \"Fix the build\"}"}"#;
+        let title = content(Some(output));
+        assert_eq!(
+            text(json_object(title.as_deref()).get("aiTitle")),
+            Some("Fix the build".to_owned())
+        );
+        assert_eq!(content(Some("not json")), None);
+        assert_eq!(content(Some(r#"{"content": ""}"#)), None);
+    }
+
+    #[test]
+    fn states_round_trip_the_python_format() {
+        let stored = json!({
+            "segments": [{"wall": 1794942307809595000_i64, "position": 0.0, "realtime_ns": 1800000000000_i64, "ns_per_session": 12000000000.0}],
+            "taken_at": 1794944118135615000_i64, "batch_seq": 91, "replay_pass": 1,
+            "source_time": null, "emitted_before": 1794944110000000000_i64, "resume_virtual_row": 145
+        });
+        let state: ReplayState = serde_json::from_value(stored).unwrap();
+        assert_eq!(state.segments[0].ns_per_session, 12e9);
+        assert_eq!(state.source_time, None);
+        let again: ReplayState =
+            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert_eq!(again, state);
+    }
+
+    #[test]
+    fn pending_emits_whole_buckets_in_arrival_order() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "observed_time",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                false,
+            ),
+            Field::new(VIRTUAL_ROW, DataType::Int64, false),
+        ]));
+        let rows = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(TimestampNanosecondArray::from(vec![25, 5, 12, 3, 18])),
+                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])),
+            ],
+        )
+        .unwrap();
+        let mut pending = Pending::new(10, 4);
+        pending.add(&rows).unwrap();
+        assert_eq!(pending.first_virtual_row(), Some(0));
+        assert!(pending.take_due(9, 100, 1 << 20).unwrap().is_none());
+        let due = pending.take_due(20, 100, 1 << 20).unwrap().unwrap();
+        assert_eq!(
+            i64_values(due.column(1).as_ref()).unwrap(),
+            vec![Some(1), Some(2), Some(4)]
+        );
+        assert_eq!(pending.emitted_before, 20);
+        assert_eq!(pending.first_virtual_row(), Some(0));
+    }
+
+    #[test]
+    fn source_rows_sort_by_row_id() {
+        let ids = arrow_array::UInt64Array::from(vec![3, 1, 2]);
+        let order = sort_to_indices(&ids, None, None).unwrap();
+        let sorted = arrow_select::take::take(&ids, &order, None).unwrap();
+        assert_eq!(sorted.as_primitive::<UInt64Type>().values(), &[1, 2, 3]);
+    }
+}

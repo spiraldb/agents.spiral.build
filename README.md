@@ -3,10 +3,12 @@
 A live replay of real coding-agent sessions into Spiral, and a web app that watches them arrive
 and lets its operators start, stop and pace the replay.
 
-- `backend/` is one Python service: it signs users in with Spiral, serves the app's reads with
-  each user's own credential, stores the replayer's settings and state in PostgreSQL, and runs
-  the replayer, which turns the [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat)
-  Claude Code and Codex sessions into a stream that never stops.
+- `backend/` is one Rust service, the `agent-traces` binary: it signs users in with Spiral,
+  serves the app's reads with each user's own credential, stores the replayer's settings and
+  state in PostgreSQL, and runs the replayer, which turns the
+  [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code and Codex sessions
+  into a stream that never stops. Two Python scripts beside it prepare a stack: `copy_source.py`
+  copies the replay source and `register_app.py` registers the Application.
 - `app/` is a React app with no Spiral credentials of its own. It calls the backend on its own
   origin.
 - `deploy/` holds the container images, the Cloud Run service and its release script, and a
@@ -22,8 +24,11 @@ and lets its operators start, stop and pace the replay.
 
 ## The backend
 
-The backend is Python, unlike o11y's Rust: the replayer and its ingest code are Python on the
-Python SDK, and keeping the service in one language keeps the replayer inside it.
+The backend is a Rust crate on the [Spiral Rust SDK](https://crates.io/crates/spiral-sdk), like
+o11y's. Every Table operation, the users' reads and the replayer's ingest alike, runs on a ScanDAL
+server (`AGENT_TRACES_SCANDAL_URL`), so the binary links no query engine. It has three commands:
+`serve` (the default) runs the HTTP server and the replayer, `setup` creates the live table and its
+Automations, and `status` checks the folded table.
 
 **Sign-in** follows o11y. The backend runs the authorization code flow with PKCE on the
 Application's public client registration, with the callback `<origin>/oauth/callback`. It checks
@@ -53,7 +58,7 @@ its Project, as Spiral's permission check reports for that user. So that the che
 user's real permission, sessions request `tables:write`; the backend uses the token only to read
 and check. Changes must come from the app's origin. The Live page shows the controls.
 
-**The replayer** runs as a background thread of the backend, as the Application's installation:
+**The replayer** runs as a background task of the backend, as the Application's installation:
 it signs in with the Application's private key and never uses a user's token. It needs
 `tables:write` to ingest and `compute:read` and `compute:run` to find and run fold Tasks. Every
 interval it reads its settings: stopped, it ingests nothing; started again, it resumes with its
@@ -94,7 +99,7 @@ filter on `session_id`.
 
 ## Writing through ingest and folds
 
-The replayer does not commit. `Table.ingest(rows)` stores a batch as one numbered segment of the
+The replayer does not commit. `Table::ingest` stores a batch as one numbered segment of the
 handle's writer and returns once it is durable: 0.04–0.1 s per batch on a local stack, where
 committing similar batches took 1.7–2.9 s. It makes no version, so no read sees the rows yet. An
 Automation runs the `spiral.table.fold@1` Task every 60 s (the shortest interval an Automation
@@ -136,9 +141,10 @@ Worker pool; without one, ingested rows wait, and a start waits in step 2.
 
 ## Run it on a local stack
 
-You need [uv](https://docs.astral.sh/uv/), Node 20 or later, Docker, and the local stack of a
-spiraldb worktree (`just dev up`) with a Worker for the project. `spiral-sdk` 0.16.67 or later
-has `Table.ingest` and reads that outlive a storage grant.
+You need Rust (`rust-toolchain.toml` pins the version), [uv](https://docs.astral.sh/uv/), Node 20
+or later, Docker, and the local stack of a spiraldb worktree (`just dev up`) with a Worker for the
+project. The backend uses the Rust `spiral-sdk` 0.1.19, which has `Table::ingest` and reads that
+outlive a storage grant; the scripts use the Python `spiral-sdk` 0.16.67 or later.
 
 1. Copy a slice of the source. `export` reads hosted `agent-traces-560644`, so run it in a shell
    without the stack's environment, signed in with `spiral login`; it writes Parquet to `data/`,
@@ -154,13 +160,7 @@ has `Table.ingest` and reads that outlive a storage grant.
    uv run backend/copy_source.py load
    ```
 
-2. Create `observations_live` and its fold and maintenance Automations:
-
-   ```bash
-   uv run backend/create_tables.py
-   ```
-
-3. Register the Application, give it a key and install it for the project. It writes
+2. Register the Application, give it a key and install it for the project. It writes
    `data/backend.env` (with a new cookie-sealing key) and `data/app-key.json`. On a local stack
    the API's token audience is its `127.0.0.1` address, and ScanDAL keeps the hosted audience:
 
@@ -171,6 +171,18 @@ has `Table.ingest` and reads that outlive a storage grant.
      --scandal-audience https://scandal.spiraldb.dev
    ```
 
+3. Build the backend, then create `observations_live` and its fold and maintenance Automations.
+   Spiral runs an Automation as the user or workload that created it, so `setup` acts with a
+   user's access token in `AGENT_TRACES_SETUP_TOKEN`, here the stack's CLI login; the
+   installation alone can only check that both are there:
+
+   ```bash
+   cargo build --release
+   token="$(jq -r .tokens.access_token "$SPIRAL_AUTH_FILE")"
+   env -i HOME="$HOME" PATH="$PATH" AGENT_TRACES_SETUP_TOKEN="$token" \
+     bash -c 'set -a; source data/backend.env; exec target/release/agent-traces setup'
+   ```
+
 4. Start PostgreSQL and the backend ([deploy/local](deploy/local/README.md)). Run the backend
    without the stack's environment, so the Application's key is its only credential source:
 
@@ -179,7 +191,7 @@ has `Table.ingest` and reads that outlive a storage grant.
    ```
 
    ```bash
-   env -i HOME="$HOME" PATH="$PATH" bash -c 'set -a; source data/backend.env; exec uv run backend/server.py'
+   env -i HOME="$HOME" PATH="$PATH" bash -c 'set -a; source data/backend.env; exec target/release/agent-traces serve'
    ```
 
 5. Run the app and open http://127.0.0.1:3100. The dev server forwards `/api/` and `/oauth/` to
@@ -195,8 +207,8 @@ object store is plain-HTTP `localhost`, which the server refuses as a custom end
 with `refuse_custom_endpoints: false` in `apps/spiral-scandal-server/src/main.rs` (local builds
 only), `cargo build --release -p spiral-scandal-server`, and run `../../target/release/scandal`
 from `apps/spiral-scandal-server` with `SPIRALDB__SPFS_ENDPOINT=$SPIRAL__SPFS__URL` and
-`SPIRALDB__CAPABILITY_ISSUER=$SPIRAL_AUTH_URL`. Leave `--scandal-url` out to scan in the backend
-instead.
+`SPIRALDB__CAPABILITY_ISSUER=$SPIRAL_AUTH_URL`. The backend needs a ScanDAL server: it runs no
+scans of its own.
 
 ## Deploy
 
@@ -205,10 +217,13 @@ GitHub Actions release that ships `main`'s newest commit with green CI.
 
 ## Operating
 
-- `uv run backend/status.py` prints the table's rows and fold Tasks, and checks that the folded
-  batches run from 0 without a gap and that no observation is there twice.
-- `uv run backend/create_tables.py --reset` drops the table and its Automations and creates them
-  again; the replayer then starts the replay afresh.
+The operator commands read `data/backend.env` like the server (`set -a; source data/backend.env`):
+
+- `agent-traces status` prints the table's rows and fold Tasks, and checks that the folded batches
+  run from 0 without a gap and that no observation is there twice; it exits non-zero when they
+  have a gap or a repeat. It runs as the installation.
+- `agent-traces setup --reset` drops the table and its Automations and creates them again, with
+  `AGENT_TRACES_SETUP_TOKEN`; the replayer then starts the replay afresh.
 - The backend stops its replayer after the current batch on SIGTERM.
 
 ## Known gaps
