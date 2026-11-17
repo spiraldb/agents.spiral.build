@@ -1,0 +1,15 @@
+# PostgreSQL for a backend running beside a local Spiral stack; see deploy/local/README.md.
+name: agent-traces
+services:
+  postgres:
+    image: postgres:18.6-alpine
+    environment:
+      POSTGRES_USER: agent_traces
+      POSTGRES_PASSWORD: agent_traces
+      POSTGRES_DB: agent_traces
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - postgres:/var/lib/postgresql
+volumes:
+  postgres: {}

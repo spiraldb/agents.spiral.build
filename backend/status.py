@@ -11,7 +11,7 @@ from collections import Counter
 
 import pyarrow.compute as pc
 
-from folds import FOLD
+from automations import FOLD
 from settings import BRANCH, LIVE, add_project_arguments, client
 
 

@@ -1,9 +1,7 @@
-# Exported traces and the replayer lock; never commit trace data.
+# Exported traces, keys and local settings; never commit them.
 /data/
 /.venv/
 __pycache__/
 /app/node_modules/
 /app/dist/
 /app/tsconfig.tsbuildinfo
-# Written by replayer/register_app.py for one stack.
-/app/agent-traces-app.json

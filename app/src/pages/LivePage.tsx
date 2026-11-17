@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { Link } from "react-router-dom";
 
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
+import { ReplayerControls } from "../components/ReplayerControls.tsx";
 import { Sparkline } from "../components/Sparkline.tsx";
 import { useLive, useNow } from "../data/live.tsx";
 import type { LiveEvent, MinuteStats } from "../data/liveStore.ts";
@@ -38,6 +39,8 @@ export function LivePage() {
         <Rate label="Tool calls per minute" values={series.map((m) => m.toolCalls)} />
         <Rate label="Tokens per minute" values={series.map((m) => m.tokens)} />
       </div>
+
+      <ReplayerControls />
 
       <section className="at-section">
         <div className="at-section-head">

@@ -1,4 +1,4 @@
-"""The fold Automation that appends a table's ingested segments on `main`."""
+"""The Automations that fold a table's ingested segments on `main` and maintain its files."""
 
 from __future__ import annotations
 
@@ -18,38 +18,51 @@ from spiral.services.tasks.wire import (
 from settings import log
 
 FOLD = TasksTaskSpecId(name="spiral.table.fold", version=1)
+MAINTENANCE = TasksTaskSpecId(name="spiral.table.maintenance", version=2)
 # The shortest interval an Automation takes.
 MIN_INTERVAL_SECONDS = 60
 
 
-def automation_name(table: str) -> str:
+def fold_name(table: str) -> str:
     return f"Fold {table}"
 
 
-def fold_input(head: spiral.BranchHead, table: str) -> dict:
-    return {
-        "readTarget": {"type": "latestOnBranch", "branchId": head.branch_id},
-        "tableResourceId": head.table(table).resource_id,
-    }
+def maintenance_name(table: str) -> str:
+    return f"Maintain {table}"
 
 
-def fold_automations(client: spiral.Client, project: str) -> dict[str, str]:
+def automations(client: spiral.Client, project: str) -> dict[str, str]:
     """The project's Automations by name, as trigger IDs."""
     return {str(t.definition.name): str(t.trigger_id) for t in client.tasks.list_triggers_items(project)}
 
 
-def create_fold_automation(client: spiral.Client, project: str, head: spiral.BranchHead, table: str, every: int) -> str:
+def create_automation(
+    client: spiral.Client,
+    project: str,
+    name: str,
+    spec: TasksTaskSpecId,
+    head: spiral.BranchHead,
+    table: str,
+    every: int,
+) -> str:
+    """An Automation that runs `spec` on `table` on `main` every `every` seconds; its trigger ID."""
     definition = TasksTriggerDefinition(
-        name=automation_name(table),
+        name=name,
         enabled=True,
         source=TasksTriggerSource(interval=TasksTriggerSourceInterval(every_seconds=every)),
-        action=TasksTriggerAction(task_spec_id=FOLD, input=fold_input(head, table)),
+        action=TasksTriggerAction(
+            task_spec_id=spec,
+            input={
+                "readTarget": {"type": "latestOnBranch", "branchId": head.branch_id},
+                "tableResourceId": head.table(table).resource_id,
+            },
+        ),
     )
     return str(client.tasks.create_trigger(project, definition).trigger_id)
 
 
-def delete_fold_automation(client: spiral.Client, project: str, table: str) -> None:
-    trigger_id = fold_automations(client, project).get(automation_name(table))
+def delete_automation(client: spiral.Client, project: str, name: str) -> None:
+    trigger_id = automations(client, project).get(name)
     if trigger_id is not None:
         client.tasks.delete_trigger(project, trigger_id)
 
@@ -61,9 +74,9 @@ def drain(client: spiral.Client, project: str, table: str) -> int:
     Automation already runs or holds makes a request wait its turn, and one the overlap policy
     skips is asked again.
     """
-    trigger_id = fold_automations(client, project).get(automation_name(table))
+    trigger_id = automations(client, project).get(fold_name(table))
     if trigger_id is None:
-        raise SystemExit(f"{project} has no Automation '{automation_name(table)}'; run create_tables.py")
+        raise SystemExit(f"{project} has no Automation '{fold_name(table)}'; run create_tables.py")
     published = 0
     while True:
         request = TasksRunTriggerRequest(request_id=str(uuid.uuid4()))

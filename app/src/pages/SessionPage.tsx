@@ -2,20 +2,17 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { Icon } from "../components/Icon.tsx";
-import { TABLES } from "../config.ts";
 import { useLive, useNow } from "../data/live.tsx";
 import { isConversation, loadSessionEvents, type TraceEvent } from "../data/sessionEvents.ts";
 import { ago, compact, duration, harnessKey, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
-import { useConnectionValue } from "../spiral/connection.tsx";
 
-type Loaded = { events: TraceEvent[]; through: bigint | undefined; firstReadMs: number };
+type Loaded = { events: TraceEvent[]; through: number | undefined; firstReadMs: number };
 
 export function SessionPage() {
   const { id = "" } = useParams();
   const live = useLive();
   const now = useNow(5_000);
-  const { client } = useConnectionValue();
   const session = live.byId.get(id);
   const [loaded, setLoaded] = useState<Loaded>();
   const [error, setError] = useState<string>();
@@ -27,31 +24,31 @@ export function SessionPage() {
   useEffect(() => {
     setLoaded(undefined);
     setError(undefined);
-    if (!client || !session) return;
+    if (!session) return;
     const controller = new AbortController();
     const started = performance.now();
-    loadSessionEvents(client, id, undefined, controller.signal).then(
+    loadSessionEvents(id, undefined, controller.signal).then(
       ({ events, through }) => setLoaded({ events: bySeq(events), through, firstReadMs: performance.now() - started }),
       (e: unknown) => !controller.signal.aborted && setError(String(e)),
     );
     return () => controller.abort();
     // Only a different session restarts the read; growth is handled below.
-  }, [client, id, known]);
+  }, [id, known]);
 
   // A live session grows: once a fold appends rows of it that the live view has seen, read only
   // the session's rows after the last read.
   const newestRow = live.newestEventRow.get(id);
   useEffect(() => {
-    if (!client || !loaded || newestRow === undefined || tailing.current) return;
+    if (!loaded || newestRow === undefined || tailing.current) return;
     if (loaded.through !== undefined && newestRow <= loaded.through) return;
     tailing.current = true;
-    loadSessionEvents(client, id, loaded.through)
+    loadSessionEvents(id, loaded.through)
       .then(({ events: added, through }) =>
         setLoaded((prev) => prev && { ...prev, events: bySeq(prev.events.concat(added)), through: through ?? prev.through }),
       )
       .catch((e: unknown) => setError(String(e)))
       .finally(() => (tailing.current = false));
-  }, [client, id, newestRow, loaded]);
+  }, [id, newestRow, loaded]);
 
   const shown = useMemo(() => (loaded ? (showAll ? loaded.events : loaded.events.filter(isConversation)) : []), [loaded, showAll]);
   const origin = useMemo(() => loaded?.events.reduce<number | undefined>((min, e) => (e.at !== undefined && (min === undefined || e.at < min) ? e.at : min), undefined), [loaded]);
@@ -96,7 +93,7 @@ export function SessionPage() {
           <div className="at-transcript-bar">
             <p className="at-note">
               First read: {compact(loaded.events.length)} events in {(loaded.firstReadMs / 1000).toFixed(1)} s, found by
-              session ID in <span className="at-mono">{TABLES.observations}</span>.
+              session ID in <span className="at-mono">observations_live</span>.
             </p>
             <label className="app-check at-check">
               <input type="checkbox" className="sr-only" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />

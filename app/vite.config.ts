@@ -1,11 +1,17 @@
 import react from "@vitejs/plugin-react";
-import { readFileSync } from "node:fs";
 import { defineConfig } from "vite";
 
-// Sign-in redirects only to the origin the Application registered, so serve exactly there.
-const { origin } = JSON.parse(readFileSync(new URL("./agent-traces-app.json", import.meta.url), "utf8")) as { origin: string };
-const { hostname, port } = new URL(origin);
-const server = { host: hostname, port: Number(port), strictPort: true };
+// The page and the backend share one origin: in production nginx forwards `/api/` and `/oauth/`
+// to the backend; here the dev server does. Sign-in redirects to this origin's `/oauth/callback`,
+// so it must equal the backend's AGENT_TRACES_PUBLIC_ORIGIN.
+const origin = new URL(process.env.AGENT_TRACES_PUBLIC_ORIGIN ?? "http://127.0.0.1:3100");
+const backend = process.env.AGENT_TRACES_BACKEND ?? "http://127.0.0.1:8081";
+const server = {
+  host: origin.hostname,
+  port: Number(origin.port),
+  strictPort: true,
+  proxy: { "/api/": backend, "/oauth/": backend },
+};
 
 export default defineConfig({
   plugins: [react()],

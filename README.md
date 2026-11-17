@@ -1,20 +1,68 @@
 # Agent Traces
 
-A live replay of real coding-agent sessions into Spiral, and a browser app that watches them
-arrive.
+A live replay of real coding-agent sessions into Spiral, and a web app that watches them arrive
+and lets its operators start, stop and pace the replay.
 
-- `replayer/` turns the [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code
-  and Codex sessions, mapped to an observation schema, into a stream that never stops. It ingests
-  each batch into one table, `observations_live`, and a fold Task appends what it ingested.
-- `app/` is a browser-only React app on `@spiraldb/sdk` and `@spiraldb/react`. It polls the
-  branch head, reads only the rows each fold appended, computes sessions from them with
-  aggregate scans, and replays any session.
+- `backend/` is one Python service: it signs users in with Spiral, serves the app's reads with
+  each user's own credential, stores the replayer's settings and state in PostgreSQL, and runs
+  the replayer, which turns the [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat)
+  Claude Code and Codex sessions into a stream that never stops.
+- `app/` is a React app with no Spiral credentials of its own. It calls the backend on its own
+  origin.
+- `deploy/` holds the container images, the Cloud Run service and its release script, and a
+  local PostgreSQL. It mirrors [o11y.spiral.build](https://github.com/spiraldb/o11y.spiral.build).
 
 ```
-observations_by_arrival ──▶ replayer.py ──ingest──▶ segments ──fold Task, every 60 s──▶ observations_live ──▶ app
-session_windows                │
-                               └──▶ data/replayer-<project>.json (resume state)
+                     one Cloud Run service
+ browser ──HTTPS──▶ [ web: nginx :8080 ] ──/api/, /oauth/──▶ [ backend :8081 ] ──▶ PostgreSQL
+                                                             │  user's credential: reads, checks
+                                                             └─ installation credential: replayer
+ observations_by_arrival ──replayer──ingest──▶ segments ──fold Task, every 60 s──▶ observations_live
 ```
+
+## The backend
+
+The backend is Python, unlike o11y's Rust: the replayer and its ingest code are Python on the
+Python SDK, and keeping the service in one language keeps the replayer inside it.
+
+**Sign-in** follows o11y. The backend runs the authorization code flow with PKCE on the
+Application's public client registration, with the callback `<origin>/oauth/callback`. It checks
+that the token works for this Application's active installation in the user's Organization, then
+seals the session, the access token and the refresh grant in separate host-only, HttpOnly,
+`SameSite=Strict` cookies (AES-GCM under `AGENT_TRACES_BROWSER_COOKIE_KEY`). One sign-in lasts up
+to seven days; the page asks `/api/browser/session` to redeem the refresh grant shortly before
+the access token expires. The browser never holds a Spiral token.
+
+**Reads** are typed routes rather than a ScanDAL proxy. A proxy would have kept the browser's
+SDK scans, but the SDK obtains a ScanDAL capability for every Table version it reads, which is a
+Spiral credential in the browser unless the proxy also took over storage resolution. The routes
+run the same scans in the backend with the user's credential, on one pinned table version each,
+and return JSON columns:
+
+- `GET /api/live/rows?after=&version=&since_ms=`: what `observations_live` gained after a row ID,
+  unless its version is unchanged: one aggregate per session, the prompt and title rows, and the
+  rows of a recent window;
+- `GET /api/sessions/{id}/events?after=`: one session's rows, found through the bloom filter.
+
+**Controls.** `GET /api/replayer` returns the settings and status: running or stopped, whether a
+backend holds the replay, the last batch and the rows ingested in the last minute. `PUT
+/api/replayer` changes `running`, `sessionsPerMinute` and `realtimeMinutes` (how long each
+session keeps its original pace). Anyone signed in sees the status; a change needs the user's own
+authority over the live table: the user must read `observations_live` and hold `table:write` on
+its Project, as Spiral's permission check reports for that user. So that the check reports the
+user's real permission, sessions request `tables:write`; the backend uses the token only to read
+and check. Changes must come from the app's origin. The Live page shows the controls.
+
+**The replayer** runs as a background thread of the backend, as the Application's installation:
+it signs in with the Application's private key and never uses a user's token. It needs
+`tables:write` to ingest and `compute:read` and `compute:run` to find and run fold Tasks. Every
+interval it reads its settings: stopped, it ingests nothing; started again, it resumes with its
+schedule shifted by the stop; a new rate or pace applies from the next batch.
+
+Only one replayer may run per project, across instances and across the old and new revisions
+during a deploy: each replayer ingests through a writer of its own, so two would store every
+batch twice. The replayer holds a PostgreSQL session advisory lock; a second backend serves
+requests while its replayer waits for the lock, and takes over when the first stops.
 
 ## How the replay works
 
@@ -25,18 +73,24 @@ time. The replayer reads its timed rows in order, pass after pass:
 - **Sessions repeat.** Each pass replays every source session again as a new session: every ID
   gets a `~r<pass>` suffix, and `replay_pass` and `source_session_id` name the pass and the
   original session.
-- **Times are the replay's.** Sessions start at a steady 5 a minute in their original order. Each
-  plays at its original pace for its first 30 minutes, then catches up at up to 120×
-  (`--sessions-per-minute`, `--realtime`). Every timestamp is moved onto that schedule, and
-  `observed_time` is when the row arrived. Sessions SWE-chat has no timestamps for are skipped.
-- **A fresh start opens with history**: the first sessions started `--backfill` (15 minutes) ago.
-- **Token counts get typed columns.** SWE-chat keeps them in the `attributes` JSON; the replayer
-  copies them into `input_tokens` and `output_tokens` where those are null, so readers can sum
-  them.
+- **Times are the replay's.** Sessions start at a steady rate (5 a minute by default) in their
+  original order. Each plays at its original pace for its first minutes (30 by default), then
+  catches up at up to 120×. Every timestamp is moved onto that schedule, and `observed_time` is
+  when the row arrived. Sessions SWE-chat has no timestamps for are skipped.
+- **The schedule is piecewise.** A change of rate or pace starts a new segment at the position
+  the replay has reached, so every row placed before keeps its time and a restart recomputes
+  exactly which rows were emitted.
+- **A fresh start opens with history**: the first sessions started 15 minutes ago
+  (`AGENT_TRACES_BACKFILL`).
+- **JSON values get plain columns.** SWE-chat keeps token counts, the repo, the user's prompt and
+  the AI title in JSON text. The replayer copies the counts into `input_tokens` and
+  `output_tokens` where those are null, and the others into `repo_id`, `prompt_text` and
+  `ai_title`, so readers sum, filter and list plain columns. The JSON columns stay as they were.
 
-Every `--interval` (10 s) the rows due by then form one batch. `observations_live` holds the
-source's columns plus `replay_pass`, `source_session_id` and the `batch_seq` that ingested the
-row. It is sorted by `session_id`, `observed_time`, and keeps a bloom filter on `session_id`.
+Every 10 s the rows due by then form one batch. `observations_live` holds the source's columns
+plus `replay_pass`, `source_session_id`, the `batch_seq` that ingested the row, `repo_id`,
+`prompt_text` and `ai_title`. It is sorted by `session_id`, `observed_time`, and keeps a bloom
+filter on `session_id`.
 
 ## Writing through ingest and folds
 
@@ -44,165 +98,128 @@ The replayer does not commit. `Table.ingest(rows)` stores a batch as one numbere
 handle's writer and returns once it is durable: 0.04–0.1 s per batch on a local stack, where
 committing similar batches took 1.7–2.9 s. It makes no version, so no read sees the rows yet. An
 Automation runs the `spiral.table.fold@1` Task every 60 s (the shortest interval an Automation
-takes). A fold appends the segments waiting on `main` as one version, in the table's sort order,
-so the table gains one sorted file a minute instead of one small file every 10 s.
+takes). A fold appends the segments waiting on `main` as one version, in the table's sort order.
+Every scan pays a request per file, so a second Automation runs `spiral.table.maintenance@2`
+every 15 minutes to merge them. A batch goes to ScanDAL as record batches of at most 16 MiB, cut
+by each row's size, because ScanDAL refuses a record batch over 64 MiB.
 
 That shapes the design in four places.
 
-**One table.** The first version also ingested per-session rollups and a progress row per batch
-into two more tables. Both repeated what the observations already say, and three tables folding
-independently could disagree for up to a minute. Now the app computes sessions itself (below),
-and each batch is a single segment, so a batch is in the table entirely or not at all.
+**One table.** Each batch is a single segment, so it is in the table entirely or not at all, and
+the app derives sessions from the observations rather than from rollup tables that would fold
+out of step with them.
 
-**Rows arrive a fold later.** A batch is visible about a fold interval after it was ingested.
-The app measures "working now" and "the last full minute" from the newest folded event rather
-than the clock, and its status line says when rows last arrived. Its activity ribbon keeps the
-clock, so the fold lag shows as the empty strip at its right edge.
+**Rows arrive a fold later.** The Live page measures "working now" and "the last full minute"
+from the newest folded event rather than the clock, and its activity ribbon shows the fold lag as
+the empty strip at its right edge.
 
 **Row IDs come from the fold.** A row has no ID until a fold appends it, and a fold numbers its
-rows in the table's sort order, by session, not in the order they were ingested. Every fold
-numbers its rows above all earlier rows, though, so a reader that remembers the last row ID it
-read sees every later row exactly once. On each fold, the app reads the new rows' range, and
-within it:
+rows in the table's sort order, by session. Every fold numbers its rows above all earlier rows,
+though, so a reader that remembers the last row ID it read sees every later row exactly once.
+That is how `/api/live/rows` tails the table. A session page finds its rows by `session_id`:
+every fold file spans the whole range of session IDs, so min/max statistics cannot skip files
+for one session, but the bloom filter can.
 
-- an aggregate scan grouped by `session_id`: event, tool-call and turn counts, token sums,
-  first and last times, harness, model, and the repo from `attributes` (`spql.json.get`);
-- the AI titles and user prompts, by a filter on `name`, for each session's title;
-- the rows of the last half hour, by a filter on `observed_time` that skips older folds' files by
-  their statistics, for the minute series and the event feed.
+**Resuming.** The replay's state after a batch (its schedule segments, the end of the emitted
+rows, and where reading resumes) cannot be read back from the observations. The backend keeps it
+in PostgreSQL, one row per batch:
 
-A session page finds its rows by `session_id`. Every fold file spans the whole range of session
-IDs, so min/max statistics cannot skip files for one session; the bloom filter can, and the sort
-order keeps the session's rows in few zones of each file. The page then reads the session's rows
-after the last row ID it saw whenever the live view sees new rows of it.
-
-**Resuming.** The replay's state after a batch (its schedule, the end of the emitted rows, and
-where reading resumes) cannot be read back from the observations, and it no longer travels with
-them in a commit. The replayer keeps it in `data/replayer-<project>.json`, beside its lock:
-
-1. Before it ingests batch N, it writes the state after N to that file, keeping the state after
-   N − 1.
+1. Before it ingests batch N, the replayer stores the state after N.
 2. On start, it folds the table until a fold finds nothing waiting, so whatever earlier runs
    stored is in the table.
-3. It resumes from the state of the newest `batch_seq` in the table: N if the batch was stored,
-   N − 1 if the run stopped before it was.
+3. It resumes from the state of the newest `batch_seq` in the table, and forgets the states of
+   later batches, which never reached it.
 
 Within one run, an ingest that fails is retried with the same rows on the same handle, and the
-writer stores them once. So no batch is skipped or there twice. The cost is a fold Task or two on
-every start, and the replayer needs permission to run Tasks. The state ties a replay to the
-machine that runs it, as the lock already does: only one replayer may write a project.
+writer stores them once. So no batch is skipped or there twice. Fold Tasks run on the project's
+Worker pool; without one, ingested rows wait, and a start waits in step 2.
 
-**Folding needs a Worker.** Fold Tasks run on the project's Worker pool. Without one, ingested
-rows wait, and a start waits in step 2.
+## Run it on a local stack
 
-## Setup
-
-You need [uv](https://docs.astral.sh/uv/), Node 20 or later, and a Spiral stack with
-`Table.ingest` and the `spiral.table.fold@1` Task
-([spiraldb/spiraldb#10431](https://github.com/spiraldb/spiraldb/pull/10431)), with a Worker for
-the project. `uv run` installs `spiral-sdk` 0.16.67 or later, the first release with both ingest
-and reads that outlive a storage grant
-([spiraldb/spiraldb#10575](https://github.com/spiraldb/spiraldb/pull/10575)); the app uses
-`@spiraldb/sdk` 0.1.15 or later.
-
-### Configuration
-
-The scripts take the project with `--project` or `AGENT_TRACES_PROJECT`, and the project that
-holds the source with `--source-project` or `AGENT_TRACES_SOURCE_PROJECT` (by default the same
-one). They talk to the stack that `SPIRAL__SERVER__URL` and `SPIRAL__SPFS__URL` name, or to the
-hosted stack the `spiral` CLI is signed in to when those are unset.
-
-### On a local stack
-
-These steps use the local stack of a spiraldb worktree (`just dev up`). Every step except the
-export runs with the stack's environment:
-
-```bash
-eval "$(python3 <spiraldb-worktree>/tools/dev/stack.py env)"
-export AGENT_TRACES_PROJECT=<project>
-```
+You need [uv](https://docs.astral.sh/uv/), Node 20 or later, Docker, and the local stack of a
+spiraldb worktree (`just dev up`) with a Worker for the project. `spiral-sdk` 0.16.67 or later
+has `Table.ingest` and reads that outlive a storage grant.
 
 1. Copy a slice of the source. `export` reads hosted `agent-traces-560644`, so run it in a shell
    without the stack's environment, signed in with `spiral login`; it writes Parquet to `data/`,
-   which git ignores. `load` creates `observations_by_arrival` and `session_windows` in the local
-   project. 200,000 rows hold 379 sessions, about 76 minutes of replay a pass.
+   which git ignores. The other steps run with the stack's environment:
 
    ```bash
-   uv run replayer/copy_source.py export --rows 200000
+   uv run backend/copy_source.py export --rows 200000
    ```
 
    ```bash
-   uv run replayer/copy_source.py load
+   eval "$(python3 <spiraldb-worktree>/tools/dev/stack.py env)"
+   export AGENT_TRACES_PROJECT=<project>
+   uv run backend/copy_source.py load
    ```
 
-2. Create `observations_live` and its fold Automation:
+2. Create `observations_live` and its fold and maintenance Automations:
 
    ```bash
-   uv run replayer/create_tables.py
+   uv run backend/create_tables.py
    ```
 
-3. Start the replayer, and leave it running:
+3. Register the Application, give it a key and install it for the project. It writes
+   `data/backend.env` (with a new cookie-sealing key) and `data/app-key.json`. On a local stack
+   the API's token audience is its `127.0.0.1` address, and ScanDAL keeps the hosted audience:
 
    ```bash
-   replayer/run_replayer.sh
-   ```
-
-4. The app reads through a ScanDAL server, which must include #10575: an older one fails a
-   session page's reads about a minute after it opened them, on an expired storage grant. A local
-   stack's object store is plain-HTTP `localhost`, which the server refuses as a custom endpoint.
-   In a spiraldb worktree, set `refuse_custom_endpoints: false` in
-   `apps/spiral-scandal-server/src/main.rs` for a local build only,
-   `cargo build -p spiral-scandal-server`, and run it from `apps/spiral-scandal-server`, where it
-   serves `http://localhost:4281`:
-
-   ```bash
-   SPIRALDB__SPFS_ENDPOINT=$SPIRAL__SPFS__URL SPIRALDB__CAPABILITY_ISSUER=$SPIRAL_AUTH_URL ../../target/debug/scandal
-   ```
-
-5. Register the app as an Application and install it for the project. On a local stack the API's
-   token audience is its `127.0.0.1` address, and ScanDAL keeps the hosted audience:
-
-   ```bash
-   uv run replayer/register_app.py \
+   uv run backend/register_app.py \
      --api-url "http://127.0.0.1:${SPIRAL__SERVER__URL##*:}" --auth-url "$SPIRAL_AUTH_URL" \
-     --scandal-url http://localhost:4281 --scandal-audience https://scandal.spiraldb.dev
+     --spfs-url "$SPIRAL__SPFS__URL" --scandal-url http://localhost:4281 \
+     --scandal-audience https://scandal.spiraldb.dev
    ```
 
-   It writes `app/agent-traces-app.json` (ignored by git; `agent-traces-app.example.json` shows its
-   shape). The app is served at `--origin`, by default `http://127.0.0.1:3100`, the only origin
-   sign-in redirects to.
+4. Start PostgreSQL and the backend ([deploy/local](deploy/local/README.md)). Run the backend
+   without the stack's environment, so the Application's key is its only credential source:
 
-6. Run the app and open http://127.0.0.1:3100. Signing in shows the stack's consent page for the
-   Application.
+   ```bash
+   docker compose -f deploy/local/compose.yaml up -d
+   ```
+
+   ```bash
+   env -i HOME="$HOME" PATH="$PATH" bash -c 'set -a; source data/backend.env; exec uv run backend/server.py'
+   ```
+
+5. Run the app and open http://127.0.0.1:3100. The dev server forwards `/api/` and `/oauth/` to
+   the backend on 8081. Sign in, then start the replayer on the Live page.
 
    ```bash
    cd app && npm install && npm run dev
    ```
 
-### On a hosted stack
+The browser reaches ScanDAL only through the backend. The ScanDAL server it uses must include
+[spiraldb/spiraldb#10575](https://github.com/spiraldb/spiraldb/pull/10575). A local stack's
+object store is plain-HTTP `localhost`, which the server refuses as a custom endpoint: build it
+with `refuse_custom_endpoints: false` in `apps/spiral-scandal-server/src/main.rs` (local builds
+only), `cargo build --release -p spiral-scandal-server`, and run `../../target/release/scandal`
+from `apps/spiral-scandal-server` with `SPIRALDB__SPFS_ENDPOINT=$SPIRAL__SPFS__URL` and
+`SPIRALDB__CAPABILITY_ISSUER=$SPIRAL_AUTH_URL`. Leave `--scandal-url` out to scan in the backend
+instead.
 
-Hosted stacks have ingest and fold Tasks, and Spiral-managed Worker Pools run folds, since
-2026-11-17. The same steps work with the hosted defaults: skip `load` and pass
-`--source-project agent-traces-560644` (or set `AGENT_TRACES_SOURCE_PROJECT`), skip step 4, and run
-`register_app.py` without endpoint flags.
+## Deploy
+
+[deploy/gcp](deploy/gcp/README.md) describes the Cloud Run service, its first setup and the
+GitHub Actions release that ships `main`'s newest commit with green CI.
 
 ## Operating
 
-- `uv run replayer/status.py` prints the table's rows and fold Tasks, and checks that the folded
+- `uv run backend/status.py` prints the table's rows and fold Tasks, and checks that the folded
   batches run from 0 without a gap and that no observation is there twice.
-- Stop the replayer with SIGTERM; it finishes the current batch. A restart resumes the schedule
-  exactly where it stopped, shifted by the time it was stopped.
-- `uv run replayer/create_tables.py --reset` drops the table, its Automation and the resume
-  state, and creates the table again, for a fresh replay.
+- `uv run backend/create_tables.py --reset` drops the table and its Automations and creates them
+  again; the replayer then starts the replay afresh.
+- The backend stops its replayer after the current batch on SIGTERM.
 
 ## Known gaps
 
-- The app's first load aggregates the whole table, about 45 s for 220,000 rows in 158 files on a
-  local stack, and an aggregate keeps at most 100,000 sessions exactly; it drops the rest. That is fine for a local slice, but a hosted replay passes
-  100,000 sessions in about two weeks, and reading every prompt for titles grows with it. A
-  long-running deployment should bound the sessions list to a recent window.
-- A session's harness is the least `service_name` among its rows, and its model the greatest
-  `provided_model_name`: aggregates offer min and max, not the most common value. SWE-chat's
-  `unknown` sorts after every harness name, so the app shows a named one when a session has one.
-- Nothing compacts the table. Folds keep it to one sorted file a minute, but over hours reads slow
-  down until maintenance merges files. A maintenance Automation is not scheduled here.
+- The app's first load aggregates the whole table: 560 sessions from 220,000 rows in 4 files took
+  0.4–0.7 s on a local stack, but an aggregate keeps at most 100,000 sessions exactly, which a
+  hosted replay passes in about two weeks. A long-running deployment should bound the sessions
+  list to a recent window.
+- A session's harness is the least `service_name` among its rows and its model the greatest
+  `provided_model_name`: aggregates offer min and max, not the most common value.
+- Unlike o11y, tabs do not coordinate session renewal through Web Locks: two tabs renewing at
+  once can each redeem the same rotating refresh grant, and the loser signs in again.
+- The replayer needs CPU between requests and one instance that stays up (the Cloud Run service
+  disables CPU throttling and keeps one minimum instance).

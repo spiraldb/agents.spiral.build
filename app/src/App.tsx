@@ -1,48 +1,35 @@
-import { useAuth } from "@spiraldb/react/spiral";
 import { NavLink, Navigate, Route, Routes } from "react-router-dom";
 
 import { Icon, type IconName } from "./components/Icon.tsx";
 import { Lockup } from "./components/Lockup.tsx";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
-import { config, TABLES } from "./config.ts";
 import { LiveProvider, useLive, useNow } from "./data/live.tsx";
 import { ago } from "./format.ts";
 import { LivePage } from "./pages/LivePage.tsx";
 import { SessionPage } from "./pages/SessionPage.tsx";
 import { SessionsPage } from "./pages/SessionsPage.tsx";
-import { ConnectionProvider, useConnectionValue } from "./spiral/connection.tsx";
+import { session, useSession } from "./spiral/session.ts";
 
 const PRODUCT = "Agent Traces";
 
 export function App() {
-  const auth = useAuth();
-  if (window.location.origin !== config.origin) {
-    return (
-      <Gate>
-        <p>
-          Sign-in only works at <a className="app-link" href={`${config.origin}${window.location.pathname}`}>{config.origin}</a>, the origin registered for this app.
-        </p>
-      </Gate>
-    );
-  }
-  if (auth.status === "restoring") return <Gate><p>Restoring your session…</p></Gate>;
-  if (auth.status !== "signed-in") {
+  const state = useSession();
+  if (state.status === "restoring") return <Gate><p>Restoring your session…</p></Gate>;
+  if (state.status !== "signed-in") {
     return (
       <Gate>
         <p>Watch coding agents work as their traces arrive in Spiral, and replay any session.</p>
-        {auth.status === "error" && <p className="at-error">Sign-in failed: {String(auth.error)}</p>}
-        <button type="button" className="btn btn-primary btn-app spiral-ring" onClick={() => void auth.signIn()}>
+        {state.error && <p className="at-error">Sign-in failed: {state.error}</p>}
+        <button type="button" className="btn btn-primary btn-app spiral-ring" onClick={() => session.signIn()}>
           <span className="text-box-cap">Sign in with Spiral</span>
         </button>
       </Gate>
     );
   }
   return (
-    <ConnectionProvider>
-      <LiveProvider>
-        <Shell />
-      </LiveProvider>
-    </ConnectionProvider>
+    <LiveProvider>
+      <Shell project={state.project} />
+    </LiveProvider>
   );
 }
 
@@ -58,15 +45,14 @@ function Gate({ children }: { children: React.ReactNode }) {
   );
 }
 
-function Shell() {
-  const { signOut } = useAuth();
+function Shell({ project }: { project: string }) {
   return (
     <div className="app app-shell at-shell">
       <header className="app-topbar">
         <div className="app-topbar-brand"><Lockup product={PRODUCT} /></div>
         <div className="app-topbar-end">
           <ThemeSwitch />
-          <button type="button" className="btn btn-ghost btn-app" onClick={() => void signOut()}>
+          <button type="button" className="btn btn-ghost btn-app" onClick={() => void session.signOut()}>
             <span className="text-box-cap">Sign out</span>
           </button>
         </div>
@@ -74,7 +60,7 @@ function Shell() {
       <nav className="app-sidebar" aria-label="Main">
         <NavRow to="/live" icon="offline_bolt">Live</NavRow>
         <NavRow to="/sessions" icon="view_list">Sessions</NavRow>
-        <IngestStatus />
+        <IngestStatus project={project} />
       </nav>
       <main className="app-main">
         <Routes>
@@ -98,26 +84,23 @@ function NavRow({ to, icon, children }: { to: string; icon: IconName; children: 
   );
 }
 
-function IngestStatus() {
+function IngestStatus({ project }: { project: string }) {
   const live = useLive();
-  const { error } = useConnectionValue() as { error?: unknown };
   const now = useNow(1_000);
   // Each table folds about once a minute, so rows arrive in steps that far apart.
   const fresh = live.rowsSeenAt !== undefined && now - live.rowsSeenAt < 75_000;
   let line: string;
-  if (error) line = `Cannot reach Spiral: ${String(error)}`;
-  else if (live.status === "error") line = `Reading failed: ${live.error}`;
-  else if (live.status === "waiting") line = `Waiting for the replayer to create ${TABLES.observations}.`;
+  if (live.status === "error") line = `Reading failed: ${live.error}`;
   else if (live.status === "connecting") line = "Connecting to Spiral…";
   else if (live.rowsSeenAt === undefined) line = "Following main. Waiting for the next fold.";
   else line = `Rows folded ${ago(live.rowsSeenAt, now)}`;
-  const failed = Boolean(error) || live.status === "error";
+  const failed = live.status === "error";
   const tone = failed ? "is-error" : fresh ? "is-live" : "is-idle";
   return (
     <div className="at-ingest">
       <p className={`app-status ${tone}`} role="status">{line}</p>
       {live.replayPass !== undefined && <ReplayNote pass={live.replayPass} />}
-      <p className="at-ingest-project"><span>Project</span>{config.projectId}</p>
+      <p className="at-ingest-project"><span>Project</span>{project}</p>
     </div>
   );
 }

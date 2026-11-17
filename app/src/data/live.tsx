@@ -1,6 +1,5 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
-import { useConnectionValue } from "../spiral/connection.tsx";
 import { EMPTY, LiveStore, type LiveSnapshot } from "./liveStore.ts";
 
 const LiveContext = createContext<LiveStore | undefined>(undefined);
@@ -8,17 +7,15 @@ const LiveContext = createContext<LiveStore | undefined>(undefined);
 const noSubscription = () => () => {};
 const emptySnapshot = () => EMPTY;
 
-/** Starts one LiveStore per connection, for every page below it. */
+/** Starts one LiveStore for every page below it. */
 export function LiveProvider({ children }: { children: ReactNode }) {
-  const { client } = useConnectionValue();
   const [store, setStore] = useState<LiveStore>();
   useEffect(() => {
-    if (!client) return;
-    const live = new LiveStore(client);
+    const live = new LiveStore();
     live.start();
     setStore(live);
     return () => live.stop();
-  }, [client]);
+  }, []);
   return <LiveContext.Provider value={store}>{children}</LiveContext.Provider>;
 }
 

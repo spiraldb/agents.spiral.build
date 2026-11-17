@@ -1,0 +1,96 @@
+# Deploy Agent Traces to Cloud Run
+
+One Cloud Run service runs two containers: `web` (nginx, port 8080, the ingress) serves the built
+app and forwards `/api/` and `/oauth/` to `backend` (port 8081), a sidecar that signs users in,
+serves the app's reads, stores state in Cloud SQL for PostgreSQL and runs the replayer. Spiral
+owns sign-in, the Application, its installation and the Tables.
+
+Nothing here has been run. Every step below is for an operator.
+
+## What to create first
+
+1. **Spiral.** Decide the live project (a project with a Worker pool; Spiral-managed pools run
+   fold Tasks since 2026-11-17) and copy or point at the source
+   (`AGENT_TRACES_SOURCE_PROJECT=agent-traces-560644`). Then, signed in as an owner of the
+   project's Organization:
+
+   ```bash
+   uv run backend/create_tables.py --project <LIVE_PROJECT> --source-project agent-traces-560644
+   uv run backend/register_app.py --project <LIVE_PROJECT> --name "Agent Traces" \
+     --origin https://agent-traces.spiral.build --scandal-url https://scandal.spiraldb.dev
+   ```
+
+   This registers the callback `https://agent-traces.spiral.build/oauth/callback`, the scopes,
+   and the public half of a new Application key, and approves the installation. Keep its
+   `data/app-key.json` only long enough to store it in Secret Manager.
+2. **GCP project resources** in one project and region:
+   - an Artifact Registry Docker repository;
+   - a Cloud SQL for PostgreSQL instance, a database and a user, with the Cloud SQL Admin API on;
+   - a runtime service account with Cloud SQL Client and Secret Manager Secret Accessor on the
+     three secrets below;
+   - Secret Manager secrets `agent-traces-app-jwk` (the private JWK from `data/app-key.json`),
+     `agent-traces-cookie-key` (64 random bytes, standard base64: `openssl rand -base64 64 | tr -d '\n'`)
+     and `agent-traces-database-url`
+     (`host=/cloudsql/PROJECT:REGION:INSTANCE dbname=... user=... password=...`).
+3. **Database schema.** Apply `backend/migrations/` once, before the first revision: run the
+   backend once with `AGENT_TRACES_DATABASE_MIGRATIONS=apply` against the database (for example
+   from a machine with the Cloud SQL Auth Proxy). Revisions then start with `verify`, so a
+   release whose migrations differ fails before it takes traffic. Schema changes are a separate
+   operator step.
+4. **The first revision.** Build and push the images (`deploy/container/build-images.sh` and
+   `deploy/gcp/publish-image.sh`), fill in `deploy/gcp/service.yaml` with their digests and the
+   values above, and create the service:
+
+   ```bash
+   gcloud run services replace deploy/gcp/service.yaml --project=<PROJECT> --region=<REGION>
+   ```
+
+   The template disables CPU throttling and keeps one instance: the replayer works between
+   requests. Make the service public (`allUsers` as Cloud Run Invoker); the app enforces Spiral
+   sign-in and authorization. Check `/api/readiness`, sign in, and start the replayer from the
+   Live page.
+5. **DNS.** Map `agent-traces.spiral.build` to the service (a Cloud Run domain mapping or a load
+   balancer) and wait for its certificate. The origin must equal `AGENT_TRACES_PUBLIC_ORIGIN` and
+   the Application's registered callback exactly.
+
+## Enable releases from GitHub
+
+Create a `gcp` environment in the repository, restricted to `main`, with these variables:
+
+| Variable | Value |
+| --- | --- |
+| `GCP_PROJECT`, `GCP_REGION`, `GCP_CLOUD_RUN_SERVICE` | The service's coordinates |
+| `GCP_ARTIFACT_REGISTRY` | `REGION-docker.pkg.dev/PROJECT/REPOSITORY` |
+| `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER` |
+| `GCP_DEPLOY_SERVICE_ACCOUNT` | The deploy service account's email |
+| `AGENT_TRACES_PUBLIC_ORIGIN` | `https://agent-traces.spiral.build` |
+
+Federate GitHub's OIDC issuer `https://token.actions.githubusercontent.com`, mapping
+`google.subject=assertion.sub` and `attribute.repository_id=assertion.repository_id`, with a
+provider condition that admits only this repository's deploy workflow on `main`:
+
+```cel
+assertion.repository == 'spiraldb/agent-traces.spiral.build' &&
+assertion.ref == 'refs/heads/main' &&
+assertion.event_name in ['workflow_run', 'workflow_dispatch'] &&
+assertion.workflow_ref == 'spiraldb/agent-traces.spiral.build/.github/workflows/deploy.yml@refs/heads/main' &&
+assertion.environment == 'gcp'
+```
+
+Pin the repository by ID rather than name once it is known (`assertion.repository_id`). Grant the
+deploy service account Artifact Registry Writer on the repository, Cloud Run Developer on the
+service and Service Account User on the runtime account, and grant the federated principal set
+Workload Identity User on the deploy account.
+
+## How a release works
+
+`.github/workflows/deploy.yml` starts when CI passes on a push to `main`, or by hand. It pins
+`main`'s newest commit with a passing CI push run, by ancestry, and `release.py preflight` skips
+the release when the service already serves that commit or refuses a commit that does not
+descend from it. It builds both images, smoke-tests the pair, pushes them, and pins the digests
+the push reported. `release.py release` then reads the serving configuration, changes only the
+two images and the release label, and stages a revision with a `candidate-<sha>` tag and no
+traffic. It probes the candidate's `/api/readiness` and `/`, moves all traffic to it, probes the
+public origin, and moves traffic back to the previous revision if that fails. Finally it removes
+the tag, so the old revision scales to zero and its replayer gives up the PostgreSQL lease; the
+new revision's replayer, which waited for it, takes over and resumes after the last batch.

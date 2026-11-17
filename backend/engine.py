@@ -1,39 +1,28 @@
-"""Replay SWE-chat as a live, never-ending stream of coding-agent traces.
+"""The replay: SWE-chat as a live, never-ending stream of coding-agent traces.
 
 The replay reads the timed rows of `observations_by_arrival` in order, pass after pass, and only
 ever adds rows. Each pass replays every source session again as a new session: its IDs get a
 `~r<pass>` suffix, and the `replay_pass` and `source_session_id` columns name the pass and the
 original session. `observations_live` therefore holds each conversation once per pass.
 
-Every timestamp is moved to the moment the replay emits the row:
+Every timestamp is moved to the moment the replay emits the row: sessions start at a steady rate,
+in their original order, and each plays at its original pace for its first minutes, then keeps up
+with the replay. `observed_time` is when the row arrives. Every interval, the rows due by then
+form one batch, which `role.py` ingests into `observations_live` as one segment.
 
-- sessions start at a steady `--sessions-per-minute`, in their original order;
-- each session plays at its original pace for its first `--realtime`. After that it keeps up
-  with the replay, so a session that was left open for days finishes minutes later instead.
-
-`observed_time` is when the row arrives. Rows without any time are skipped. Every `--interval`,
-the rows due by then form one batch, which the replayer ingests into `observations_live` as one
-segment. Ingesting makes no version; the table's fold Automation (see `create_tables.py`)
-appends what was ingested, so a batch shows up at most a fold interval later, whole.
-
-Because a batch is one segment, it is in the table entirely or not at all. The schedule and
-position a restart resumes from are kept in `data/replayer-<project>.json`, written before each
-batch is ingested together with the state before it. A restart folds what earlier runs ingested
-and resumes from the state of the newest batch in the table, so no batch is skipped or there twice.
+A batch's state (the schedule, the end of the emitted rows and where reading resumes) is what a
+restart resumes from. The schedule is piecewise: a change of rate or pace starts a new segment at
+the position the replay has reached, so every row it placed before keeps its time, and a restart
+recomputes exactly which rows it already emitted.
 """
 
 from __future__ import annotations
 
-import argparse
-import fcntl
 import json
-import os
 import random
-import signal
 import time
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
-from pathlib import Path
-from typing import TextIO
 
 import numpy as np
 import pyarrow as pa
@@ -41,10 +30,8 @@ import pyarrow.compute as pc
 import spiral
 from spiral import SortKey, Table, TopK
 
-from folds import drain
-from schema import REPLAY_LINEAGE, TS
-from settings import BRANCH, LIVE, SOURCE, WINDOWS, add_project_arguments, client, log
-from slices import MAX_BYTES
+from schema import EXTRACTED_COLUMNS, REPLAY_LINEAGE, TS
+from settings import BRANCH, LIVE, SOURCE, WINDOWS, log
 
 VIRTUAL_ROW = "_virtual_row"
 SOURCE_ROW = "_source_row"
@@ -59,54 +46,92 @@ CATCH_UP_SPEED = 120
 # Rounding can place a row that is not read yet up to a few nanoseconds before its reach time.
 DUE_MARGIN_NS = 1_000_000
 INGEST_ATTEMPTS = 30
-DATA = Path(__file__).resolve().parent.parent / "data"
+
+
+@dataclass(frozen=True)
+class Segment:
+    """From `position` on, sessions start `ns_per_session` apart and each plays at its original
+    pace for its first `realtime_ns`; the replay reaches `position` at wall time `wall`."""
+
+    position: float
+    wall: int
+    ns_per_session: float
+    realtime_ns: int
 
 
 class Schedule:
     """When the replay emits each source row.
 
-    Sessions start one after another, `ns_per_session` apart, in their original order, and each
-    pass starts them all again after the one before. A position counts the sessions started
-    since the first pass began. The reader reaches a row's original time at the position
-    interpolated between the session starts around it, so quiet and busy stretches of the source
-    both start sessions at the same rate.
+    Sessions start one after another in their original order, and each pass starts them all again
+    after the one before. A position counts the sessions started since the first pass began. The
+    reader reaches a row's original time at the position interpolated between the session starts
+    around it, so quiet and busy stretches of the source both start sessions at the same rate.
 
     A session plays at its original pace for its first `realtime_ns`. Its later rows follow the
     reader, as far behind it as that window left them, but at most `CATCH_UP_SPEED` times their
-    original pace. Each placement depends only on the row and its pass, so a restart recomputes
-    exactly which rows it already emitted.
+    original pace. Each placement depends only on the row, its pass and the segments, so a restart
+    recomputes exactly which rows it already emitted.
     """
 
-    def __init__(
-        self, session_starts: np.ndarray, last_ns: int, ns_per_session: float, realtime_ns: int, wall_anchor: int
-    ) -> None:
+    def __init__(self, session_starts: np.ndarray, last_ns: int, segments: list[Segment]) -> None:
         starts, counts = np.unique(session_starts, return_counts=True)
         self.base = int(starts[0])
         # Knots: each distinct start with the number of sessions before it, then the pass's end.
         self.knot_times = np.append(starts - self.base, last_ns + 1 - self.base).astype(np.float64)
         self.knot_positions = np.append(np.cumsum(counts) - counts, counts.sum()).astype(np.float64)
         self.sessions = int(counts.sum())
-        self.ns_per_session, self.realtime_ns, self.wall_anchor = ns_per_session, realtime_ns, wall_anchor
+        self.session_starts, self.last_ns = session_starts, last_ns
+        self.segments = segments
+        self._positions = np.array([s.position for s in segments], np.float64)
+        self._walls = np.array([s.wall for s in segments], np.int64)
+        self._ns = np.array([s.ns_per_session for s in segments], np.float64)
+        self._realtime = np.array([s.realtime_ns for s in segments], np.int64)
+
+    def with_segments(self, segments: list[Segment]) -> Schedule:
+        return Schedule(self.session_starts, self.last_ns, segments)
+
+    def shifted(self, delta_ns: int) -> Schedule:
+        """This schedule `delta_ns` later, as after a stop of that long."""
+        return self.with_segments(
+            [Segment(s.position, s.wall + delta_ns, s.ns_per_session, s.realtime_ns) for s in self.segments]
+        )
+
+    def changed(self, at_ns: int, ns_per_session: float, realtime_ns: int) -> Schedule:
+        """This schedule with a new rate and pace for sessions that start after `at_ns`."""
+        last = self.segments[-1]
+        if (last.ns_per_session, last.realtime_ns) == (ns_per_session, realtime_ns):
+            return self
+        at_ns = max(at_ns, last.wall)
+        return self.with_segments(
+            [*self.segments, Segment(self.position_at(at_ns), at_ns, ns_per_session, realtime_ns)]
+        )
 
     def position(self, original: np.ndarray, replay_pass: int) -> np.ndarray:
         offset = (original - self.base).astype(np.float64)
         return (replay_pass - 1) * self.sessions + np.interp(offset, self.knot_times, self.knot_positions)
 
+    def _segment(self, position: np.ndarray) -> np.ndarray:
+        return np.maximum(np.searchsorted(self._positions, position, side="right") - 1, 0)
+
     def position_at(self, wall_ns: int) -> float:
-        return (wall_ns - self.wall_anchor) / self.ns_per_session
+        index = max(0, int(np.searchsorted(self._walls, wall_ns, side="right")) - 1)
+        return float(self._positions[index] + (wall_ns - self._walls[index]) / self._ns[index])
 
     def wall_of(self, position: np.ndarray) -> np.ndarray:
-        return self.wall_anchor + (position * self.ns_per_session).astype(np.int64)
+        index = self._segment(position)
+        return self._walls[index] + ((position - self._positions[index]) * self._ns[index]).astype(np.int64)
 
     def place(self, original: np.ndarray, session_start: np.ndarray, replay_pass: int) -> np.ndarray:
         """Wall times of `original` times in sessions that started at `session_start`."""
+        start_position = self.position(session_start, replay_pass)
+        realtime = self._realtime[self._segment(start_position)]
         since = original - session_start
-        started = self.wall_of(self.position(session_start, replay_pass))
+        started = self.wall_of(start_position)
         reached = self.wall_of(self.position(original, replay_pass))
-        window_end = self.wall_of(self.position(session_start + self.realtime_ns, replay_pass))
-        behind = np.maximum(started + self.realtime_ns - window_end, 0)
-        catching_up = started + self.realtime_ns + ((since - self.realtime_ns) / CATCH_UP_SPEED).astype(np.int64)
-        placed = np.where(since <= self.realtime_ns, started + since, np.maximum(reached + behind, catching_up))
+        window_end = self.wall_of(self.position(session_start + realtime, replay_pass))
+        behind = np.maximum(started + realtime - window_end, 0)
+        catching_up = started + realtime + ((since - realtime) / CATCH_UP_SPEED).astype(np.int64)
+        placed = np.where(since <= realtime, started + since, np.maximum(reached + behind, catching_up))
         # Never before the reader reaches the row, so every row due by a time has been read by then.
         return np.maximum(placed, reached)
 
@@ -223,13 +248,33 @@ def replay_rows(
     return rows.append_column(VIRTUAL_ROW, pa.array(virtual_rows))
 
 
-def with_typed_tokens(rows: pa.Table) -> pa.Table:
-    """`rows` with each token column filled, where it is null, from the count in `attributes`."""
+def live_rows(rows: pa.Table, batch_seq: int) -> pa.Table:
+    """A batch's rows as `observations_live` stores them.
+
+    Readers sum, filter and list values that SWE-chat keeps in JSON text, so they are copied into
+    plain columns here: token counts into the typed columns where those are null, and the repo,
+    the user's prompt and the AI title into `EXTRACTED_COLUMNS`. The JSON columns stay as they are.
+    """
+    rows = rows.drop_columns([VIRTUAL_ROW]).append_column(
+        "batch_seq", pa.array(np.full(rows.num_rows, batch_seq, np.int64))
+    )
     attributes = [_json(text) for text in rows["attributes"].to_pylist()]
     for name in TOKEN_COLUMNS:
         counts = pa.array([_count(a.get(name)) for a in attributes], pa.int64())
         index = rows.schema.get_field_index(name)
         rows = rows.set_column(index, rows.schema.field(index), pc.coalesce(rows[name], counts))
+    names = rows["name"].to_pylist()
+    inputs, outputs = rows["input"].to_pylist(), rows["output"].to_pylist()
+    extracted = {
+        "repo_id": [_text(a.get("repo_id")) for a in attributes],
+        "prompt_text": [_content(i) if n == "user_prompt" else None for n, i in zip(names, inputs, strict=True)],
+        "ai_title": [
+            _text(_json(_content(o)).get("aiTitle")) if n == "ai_title" else None
+            for n, o in zip(names, outputs, strict=True)
+        ],
+    }
+    for field in EXTRACTED_COLUMNS:
+        rows = rows.append_column(field, pa.array(extracted[field.name], field.type))
     return rows
 
 
@@ -239,6 +284,15 @@ def _json(text: str | None) -> dict:
     except ValueError:
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _content(text: str | None) -> str | None:
+    """The `content` string of a JSON payload."""
+    return _text(_json(text).get("content"))
 
 
 def _count(value: object) -> int | None:
@@ -297,38 +351,6 @@ class Pending:
         return min((first for bucket in self.buckets.values() for _, first in bucket), default=None)
 
 
-class ResumeStates:
-    """The replay's state after each of the last two batches, in a local file.
-
-    The state after a batch is written before the batch is ingested, beside the state before it,
-    so whichever of the two batches the table holds last, its state is here. A state holds the
-    schedule (`sessions_per_minute`, `realtime_ns`, `schedule_wall_anchor`), the end of the
-    emitted rows (`emitted_before`), where reading resumes (`resume_virtual_row`) and when the
-    batch was taken (`taken_at`), which a restart shifts the schedule by.
-    """
-
-    def __init__(self, project_id: str) -> None:
-        self.path = DATA / f"replayer-{project_id}.json"
-
-    def load(self) -> list[dict]:
-        try:
-            return json.loads(self.path.read_text())["states"]
-        except FileNotFoundError:
-            return []
-
-    def save(self, previous: dict | None, state: dict) -> None:
-        states = [s for s in (previous, state) if s is not None]
-        temporary = self.path.with_suffix(".tmp")
-        with temporary.open("w") as handle:
-            json.dump({"states": states}, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        temporary.replace(self.path)
-
-    def clear(self) -> None:
-        self.path.unlink(missing_ok=True)
-
-
 def ingest(table: Table, rows: pa.Table) -> spiral.IngestedSegment:
     """Ingest `rows` as one segment, retrying with the same rows after an error: the handle's
     writer then stores them once."""
@@ -350,33 +372,64 @@ def newest_batch(head: spiral.BranchHead) -> int | None:
     return batches[0].as_py() if len(batches) else None
 
 
-def recover(spiral_client: spiral.Client, project_id: str, states: ResumeStates) -> dict | None:
-    """Fold everything earlier runs ingested and return the state after the newest batch in the
-    table, or None when it holds none."""
-    log(f"folding what earlier runs ingested into {LIVE}")
-    drain(spiral_client, project_id, LIVE)
-    newest = newest_batch(spiral_client.project(project_id).branch(BRANCH))
-    if newest is None:
-        return None
-    for state in states.load():
-        if state["batch_seq"] == newest:
-            return state
-    raise SystemExit(
-        f"{LIVE} ends at batch {newest}, but {states.path} has no state for it; "
-        "run create_tables.py --reset to start the replay again"
-    )
+class Replay:
+    """The replay of the source into `observations_live`: which rows each batch holds.
 
+    `start` sets it up from a batch's state, or fresh; `take` returns the next due batch, as the
+    live table's rows, with the state after it.
+    """
 
-def hold_single_writer_lock(project_id: str) -> TextIO:
-    """Exit unless this is the only replayer of `project_id` on this machine."""
-    DATA.mkdir(exist_ok=True)
-    lock = DATA / f"replayer-{project_id}.lock"
-    handle = lock.open("w")
-    try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        raise SystemExit(f"another replayer holds {lock}; stop it first") from None
-    return handle
+    def __init__(self, client: spiral.Client, source_project: str, interval_ns: int, backfill_ns: int) -> None:
+        head = client.project(source_project).branch(BRANCH)
+        self.source = head.table(SOURCE)
+        total = sum(s.estimated_rows or (s.end - s.start) for s in self.source.scan(columns=["observed_time"]).splits())
+        self.timed_rows = first_row_at(self.source, total, np.iinfo(np.int64).max)
+        self.starts = session_starts(head)
+        self.last_ns = source_time(self.source, self.timed_rows - 1)
+        self.interval_ns, self.backfill_ns = interval_ns, backfill_ns
+        self.schedule: Schedule | None = None
+
+    def start(self, state: dict | None, ns_per_session: float, realtime_ns: int, now_ns: int, *, stopped: bool) -> None:
+        """Resume after `state`'s batch, or start fresh when it is None. `stopped` shifts the
+        schedule by the time since that batch, as after a stop; otherwise the replay continues
+        where it is. Either way a rate or pace that differs applies from now on."""
+        starts = np.fromiter(self.starts.values(), np.int64)
+        if state is None:
+            segment = Segment(0.0, now_ns - self.backfill_ns, ns_per_session, realtime_ns)
+            self.schedule = Schedule(starts, self.last_ns, [segment])
+            self.batch_seq, start, emitted_before = 0, 0, 0
+        else:
+            self.schedule = Schedule(starts, self.last_ns, [Segment(**s) for s in state["segments"]])
+            shift = now_ns - state["taken_at"] if stopped else 0
+            self.schedule = self.schedule.shifted(shift).changed(now_ns, ns_per_session, realtime_ns)
+            self.batch_seq, start = state["batch_seq"] + 1, state["resume_virtual_row"]
+            emitted_before = state["emitted_before"] + shift
+        self.reader = SourceReader(self.source, self.timed_rows, self.schedule, start)
+        self.pending = Pending(self.interval_ns, emitted_before)
+
+    def take(self, now_ns: int, max_rows: int, max_bytes: int) -> tuple[pa.Table, dict] | None:
+        """The next due batch as `observations_live` rows, and the state after it."""
+        assert self.schedule is not None, "start the replay first"
+        # Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
+        for replay_pass, first_row, rows in self.reader.take_until(self.schedule.position_at(now_ns)):
+            self.pending.add(replay_rows(rows, replay_pass, first_row, self.starts, self.schedule))
+        batch = self.pending.take_due(now_ns - DUE_MARGIN_NS, max_rows, max_bytes)
+        if batch is None:
+            return None
+        rows = live_rows(batch, self.batch_seq)
+        pending_row = self.pending.first_virtual_row()
+        reader_row = self.reader.next_virtual_row
+        state = {
+            "batch_seq": self.batch_seq,
+            "taken_at": time.time_ns(),
+            "segments": [asdict(s) for s in self.schedule.segments],
+            "emitted_before": self.pending.emitted_before,
+            "resume_virtual_row": reader_row if pending_row is None else min(pending_row, reader_row),
+            "replay_pass": self.reader.replay_pass,
+            "source_time": self.reader.read_through,
+        }
+        self.batch_seq += 1
+        return rows, state
 
 
 def parse_duration(text: str) -> int:
@@ -386,117 +439,3 @@ def parse_duration(text: str) -> int:
 
 def utc(at: int | None) -> str:
     return "nothing" if at is None else f"{datetime.fromtimestamp(at / 1e9, UTC):%Y-%m-%d %H:%M}"
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    add_project_arguments(parser, source=True)
-    parser.add_argument("--sessions-per-minute", type=float, default=5.0, help="how often sessions start (fresh start)")
-    parser.add_argument("--realtime", default="30m", help="how long each session keeps its original pace (fresh start)")
-    parser.add_argument("--interval", type=float, default=10.0, help="seconds between batches")
-    parser.add_argument(
-        "--backfill", default="15m", help="wall time of history a fresh start writes at once, e.g. 15m, 1h"
-    )
-    parser.add_argument("--max-batch-rows", type=int, default=20_000)
-    parser.add_argument("--batches", type=int, help="stop after this many batches")
-    args = parser.parse_args()
-
-    lock = hold_single_writer_lock(args.project)  # noqa: F841 - held for the life of the process
-    states = ResumeStates(args.project)
-    spiral_client = client()
-    source_project = args.source_project or args.project
-    source_head = spiral_client.project(source_project).branch(BRANCH)
-    source = source_head.table(SOURCE)
-    total = sum(s.estimated_rows or (s.end - s.start) for s in source.scan(columns=["observed_time"]).splits())
-    timed_rows = first_row_at(source, total, np.iinfo(np.int64).max)
-    starts = session_starts(source_head)
-    last_ns = source_time(source, timed_rows - 1)
-    interval_ns = int(args.interval * 1e9)
-
-    def schedule_for(sessions_per_minute: float, realtime_ns: int, wall_anchor: int) -> Schedule:
-        return Schedule(
-            np.fromiter(starts.values(), np.int64), last_ns, 60e9 / sessions_per_minute, realtime_ns, wall_anchor
-        )
-
-    state = recover(spiral_client, args.project, states)
-    if state is None:
-        # The first sessions started `--backfill` ago, so the live table opens with history.
-        schedule = schedule_for(
-            args.sessions_per_minute, parse_duration(args.realtime), time.time_ns() - parse_duration(args.backfill)
-        )
-        batch_seq = 0
-        reader = SourceReader(source, timed_rows, schedule, 0)
-        pending = Pending(interval_ns, emitted_before=0)
-        log(
-            f"fresh start: {schedule.sessions:,} sessions and {timed_rows:,} rows per pass, {args.backfill} of backfill"
-        )
-    else:
-        batch_seq = state["batch_seq"] + 1
-        # Shift the schedule by the time the replay was stopped, so it resumes where it was.
-        stopped_for = time.time_ns() - state["taken_at"]
-        schedule = schedule_for(
-            state["sessions_per_minute"], state["realtime_ns"], state["schedule_wall_anchor"] + stopped_for
-        )
-        reader = SourceReader(source, timed_rows, schedule, state["resume_virtual_row"])
-        pending = Pending(interval_ns, emitted_before=state["emitted_before"] + stopped_for)
-        log(f"resuming at batch {batch_seq} in pass {reader.replay_pass} after {stopped_for / 1e9:,.0f} s stopped")
-        # `state` stays the state before the next batch: a later restart that shifts it by its own
-        # `taken_at` lands on this run's shifted schedule.
-
-    stopping = False
-
-    def stop(*_: object) -> None:
-        nonlocal stopping
-        stopping = True
-        log("stopping after the current batch")
-
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-
-    # One handle for the whole run, so its segments come from one writer, numbered in order; the
-    # SDK moves to a new writer when one stops taking segments.
-    table = spiral_client.project(args.project).branch(BRANCH).table(LIVE)
-    live_schema = table.schema()
-    batches = 0
-    while not stopping:
-        tick = time.time()
-        now_ns = time.time_ns()
-        # Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
-        for replay_pass, first_row, rows in reader.take_until(schedule.position_at(now_ns)):
-            pending.add(replay_rows(rows, replay_pass, first_row, starts, schedule))
-        while (
-            not stopping
-            and (batch := pending.take_due(now_ns - DUE_MARGIN_NS, args.max_batch_rows, MAX_BYTES)) is not None
-        ):
-            n = batch.num_rows
-            batch_seq_column = pa.array(np.full(n, batch_seq, np.int64))
-            batch = with_typed_tokens(batch.drop_columns([VIRTUAL_ROW]).append_column("batch_seq", batch_seq_column))
-            pending_row = pending.first_virtual_row()
-            resume_row = reader.next_virtual_row if pending_row is None else min(pending_row, reader.next_virtual_row)
-            taken = {
-                "batch_seq": batch_seq,
-                "taken_at": time.time_ns(),
-                "sessions_per_minute": 60e9 / schedule.ns_per_session,
-                "realtime_ns": schedule.realtime_ns,
-                "schedule_wall_anchor": schedule.wall_anchor,
-                "emitted_before": pending.emitted_before,
-                "resume_virtual_row": resume_row,
-            }
-            states.save(state, taken)
-            started = time.time()
-            # Segments must match the table's schema, including which columns are required.
-            segment = ingest(table, batch.cast(live_schema))
-            log(
-                f"batch {batch_seq}: {n:,} rows, pass {reader.replay_pass} read to {utc(reader.read_through)}, "
-                f"{pending.rows:,} pending, ingested in {time.time() - started:.2f}s "
-                f"(segment {segment.sequence} of writer {segment.writer[:13]})"
-            )
-            state, batch_seq, batches = taken, batch_seq + 1, batches + 1
-            if args.batches and batches >= args.batches:
-                stopping = True
-        time.sleep(max(0.0, args.interval - (time.time() - tick)))
-    log("replay stopped")
-
-
-if __name__ == "__main__":
-    main()

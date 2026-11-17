@@ -3,7 +3,18 @@ name = "agent-traces"
 version = "0.1.0"
 description = "A live replay of SWE-chat coding-agent traces into Spiral, and the app that watches it."
 requires-python = ">=3.11"
-dependencies = ["numpy>=2", "pyarrow>=19", "spiral-sdk>=0.16.67"]
+dependencies = [
+    "cryptography>=50.0.2",
+    "fastapi>=0.163.2",
+    "httpx>=0.28.1",
+    "numpy>=2",
+    "psycopg-pool>=3.3.3",
+    "psycopg[binary]>=3.3.9",
+    "pyarrow>=19",
+    "python-multipart>=0.0.34",
+    "spiral-sdk>=0.16.67",
+    "uvicorn[standard]>=0.54.0",
+]
 
 [tool.uv]
 package = false
@@ -15,5 +26,5 @@ line-length = 120
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-# The scripts import their sibling modules from replayer/ by name.
-known-first-party = ["copy_source", "create_tables", "folds", "register_app", "replayer", "schema", "settings", "slices", "status"]
+# The backend and its scripts import their sibling modules from backend/ by name.
+known-first-party = ["auth", "config", "control", "db", "engine", "reads", "role", "server", "automations", "copy_source", "create_tables", "register_app", "schema", "settings", "slices", "status"]
