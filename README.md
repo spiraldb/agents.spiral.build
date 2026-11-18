@@ -112,6 +112,11 @@ time. The replayer reads its timed rows in order, pass after pass:
   `output_tokens` where those are null, and the others into `repo_id`, `prompt_text` and
   `ai_title`, so readers sum, filter and list plain columns. The JSON columns stay as they were.
 
+A session's first minutes play at their original pace, so the reader reaches a row up to that
+long before it is due. Rows wait as their row numbers only, and a batch reads its rows' columns
+from the source by row ID when it is due: memory stays flat as the rate rises, where holding
+the waiting rows took about 30 MB per session a minute of rate (3.5 GB at 120).
+
 Every 10 s the rows due by then form one batch. `observations_live` holds the source's columns
 plus `replay_pass`, `source_session_id`, the `batch_seq` that ingested the row, `repo_id`,
 `prompt_text` and `ai_title`. It is sorted by `session_id`, `observed_time`, and keeps a bloom

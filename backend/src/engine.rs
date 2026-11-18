@@ -16,6 +16,7 @@
 //! and a restart recomputes exactly which rows it already emitted.
 
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -58,8 +59,12 @@ const TIME_COLUMNS: [&str; 4] = [
 const TOKEN_COLUMNS: [&str; 2] = ["input_tokens", "output_tokens"];
 /// Rounding can place a row that is not read yet up to a few nanoseconds before its reach time.
 const DUE_MARGIN_NS: i64 = 1_000_000;
-/// Source rows read per scan.
+/// Source rows the reader scans at once, for the two columns that schedule them.
 const CHUNK_ROWS: u64 = 50_000;
+/// The source columns that say when a row is due: its original time and its session.
+const SCHEDULE_COLUMNS: [&str; 2] = ["observed_time", "session_id"];
+/// What the replay assumes a row takes before it has emitted one, to size the first batch.
+const ROW_BYTES_GUESS: usize = 8 << 10;
 
 /// The replay's state after a batch: what a restart resumes from. It is stored as JSON in
 /// `replayer_batches.state`, in the format the Python replayer wrote.
@@ -129,8 +134,8 @@ async fn session_starts(windows: &Table) -> Result<HashMap<String, i64>> {
         .collect())
 }
 
-/// Reads the source's timed rows in order, pass after pass. Virtual row
-/// `(pass - 1) * rows + row` is source row `row` in pass `pass`.
+/// Reads the source's timed rows in order, pass after pass, for the columns that schedule them.
+/// Virtual row `(pass - 1) * rows + row` is source row `row` in pass `pass`.
 struct SourceReader {
     source: Table,
     rows: u64,
@@ -146,7 +151,8 @@ struct SourceReader {
     read_through: Option<i64>,
 }
 
-/// Source rows the reader took: their pass, the virtual row of the first, and the rows.
+/// Source rows the reader took: their pass, the virtual row of the first, and their schedule
+/// columns.
 struct Taken {
     replay_pass: i64,
     first_virtual_row: i64,
@@ -187,6 +193,7 @@ impl SourceReader {
         let scan = self
             .source
             .scan(ScanOptions {
+                columns: Some(SCHEDULE_COLUMNS.map(str::to_owned).to_vec()),
                 row_ids: row_ids(row..end),
                 row_id_column: Some(SOURCE_ROW.to_owned()),
                 ..ScanOptions::default()
@@ -245,23 +252,18 @@ impl SourceReader {
     }
 }
 
-/// Source rows as this pass replays them: new IDs, lineage columns, and timestamps on the
-/// replay schedule, plus the `_virtual_row` that orders them and resumes the replay.
-fn replay_rows(
+/// Each row's original observed time and its session's original start. A row of a session
+/// without a window starts its own; no session starts after its rows.
+fn session_starts_of(
     rows: &RecordBatch,
-    replay_pass: i64,
-    first_virtual_row: i64,
     starts: &HashMap<String, i64>,
-    schedule: &Schedule,
-) -> Result<RecordBatch> {
-    let count = rows.num_rows();
+) -> Result<(Vec<i64>, Vec<i64>)> {
     let observed: Vec<i64> = i64_values(column(rows, "observed_time")?.as_ref())?
         .into_iter()
         .map(|time| time.ok_or_else(|| anyhow!("a timed source row has no observed_time")))
         .collect::<Result<_>>()?;
     let sessions = strings(column(rows, "session_id")?.as_ref())?;
-    // A row of a session without a window starts its own; no session starts after its rows.
-    let session_start: Vec<i64> = (0..count)
+    let session_start = (0..rows.num_rows())
         .map(|i| {
             let start = sessions
                 .is_valid(i)
@@ -271,6 +273,36 @@ fn replay_rows(
             start.min(observed[i])
         })
         .collect();
+    Ok((observed, session_start))
+}
+
+/// When the rows of `rows`, in `replay_pass`, arrive: their placed `observed_time`.
+fn arrival_times(
+    rows: &RecordBatch,
+    replay_pass: i64,
+    starts: &HashMap<String, i64>,
+    schedule: &Schedule,
+) -> Result<Vec<i64>> {
+    let (observed, session_start) = session_starts_of(rows, starts)?;
+    Ok(observed
+        .iter()
+        .zip(session_start)
+        .map(|(original, start)| schedule.place(*original, start, replay_pass))
+        .collect())
+}
+
+/// Source rows as this pass replays them: new IDs, lineage columns, and timestamps on the
+/// replay schedule, plus the `_virtual_row` of each, which orders them and resumes the replay.
+fn replay_rows(
+    rows: &RecordBatch,
+    replay_pass: i64,
+    virtual_rows: &[i64],
+    starts: &HashMap<String, i64>,
+    schedule: &Schedule,
+) -> Result<RecordBatch> {
+    let count = rows.num_rows();
+    let (_, session_start) = session_starts_of(rows, starts)?;
+    let sessions = strings(column(rows, "session_id")?.as_ref())?;
 
     let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
     let mut placed_times: HashMap<&str, Vec<Option<i64>>> = HashMap::new();
@@ -337,9 +369,7 @@ fn replay_rows(
     fields.push(Field::new("source_session_id", DataType::Utf8, true));
     columns.push(Arc::new(sessions));
     fields.push(Field::new(VIRTUAL_ROW, DataType::Int64, false));
-    columns.push(Arc::new(Int64Array::from_iter_values(
-        (0..count as i64).map(|i| first_virtual_row + i),
-    )));
+    columns.push(Arc::new(Int64Array::from(virtual_rows.to_vec())));
     Ok(RecordBatch::try_new(
         Arc::new(Schema::new(fields)),
         columns,
@@ -492,13 +522,17 @@ fn python_int(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// Rows read but not yet emitted, bucketed by the `interval_ns` of wall time they arrive in.
+/// Rows read but not yet emitted, bucketed by the `interval_ns` of wall time they arrive in, as
+/// their virtual rows. A row can wait for a session's whole realtime window, so the replay keeps
+/// only where it is and reads its columns once its bucket is due: at a high rate, the rows
+/// waiting would not fit in memory.
+///
 /// A bucket is emitted whole once it has ended, so `emitted_before` is a single wall time: every
 /// row that arrives before it has been emitted, and no row after it has.
 struct Pending {
     interval_ns: i64,
     emitted_before: i64,
-    buckets: BTreeMap<i64, Vec<(RecordBatch, i64)>>,
+    buckets: BTreeMap<i64, Vec<i64>>,
 }
 
 impl Pending {
@@ -510,103 +544,122 @@ impl Pending {
         }
     }
 
-    fn add(&mut self, rows: &RecordBatch) -> Result<()> {
-        let arrival: Vec<i64> = i64_values(column(rows, "observed_time")?.as_ref())?
-            .into_iter()
-            .map(|time| time.unwrap_or(i64::MIN))
-            .collect();
-        // Rows that arrive earlier were emitted before a restart.
-        let mut order: Vec<u32> = (0..arrival.len() as u32)
-            .filter(|i| arrival[*i as usize] >= self.emitted_before)
-            .collect();
-        order.sort_by_key(|i| arrival[*i as usize]);
-        if order.is_empty() {
-            return Ok(());
-        }
-        let keys: Vec<i64> = order
-            .iter()
-            .map(|i| arrival[*i as usize].div_euclid(self.interval_ns))
-            .collect();
-        let rows = take_record_batch(rows, &UInt32Array::from(order))?;
-        let virtual_rows = i64_values(column(&rows, VIRTUAL_ROW)?.as_ref())?;
-        let mut start = 0;
-        while start < keys.len() {
-            let mut end = start + 1;
-            while end < keys.len() && keys[end] == keys[start] {
-                end += 1;
+    /// Adds rows by their virtual rows and arrival times.
+    fn add(&mut self, virtual_rows: &[i64], arrivals: &[i64]) {
+        for (row, arrival) in virtual_rows.iter().zip(arrivals) {
+            // Rows that arrive earlier were emitted before a restart.
+            if *arrival >= self.emitted_before {
+                self.buckets
+                    .entry(arrival.div_euclid(self.interval_ns))
+                    .or_default()
+                    .push(*row);
             }
-            let first = virtual_rows[start..end]
-                .iter()
-                .flatten()
-                .min()
-                .copied()
-                .unwrap_or(i64::MAX);
-            self.buckets
-                .entry(keys[start])
-                .or_default()
-                .push((rows.slice(start, end - start), first));
-            start = end;
         }
-        Ok(())
     }
 
-    /// The oldest buckets that have ended by `now_ns`, at least one and up to `max_rows` rows and
-    /// `max_bytes`, in arrival order; None when no bucket has ended.
-    fn take_due(
-        &mut self,
-        now_ns: i64,
-        max_rows: usize,
-        max_bytes: usize,
-    ) -> Result<Option<RecordBatch>> {
+    /// The virtual rows of the oldest buckets that have ended by `now_ns`, at least one bucket and
+    /// up to `max_rows` rows; None when no bucket has ended.
+    fn take_due(&mut self, now_ns: i64, max_rows: usize) -> Option<Vec<i64>> {
         let due: Vec<i64> = self
             .buckets
             .keys()
             .copied()
             .filter(|key| key.wrapping_add(1).wrapping_mul(self.interval_ns) <= now_ns)
             .collect();
-        let mut parts: Vec<RecordBatch> = Vec::new();
-        let (mut rows, mut size) = (0, 0);
+        let mut rows: Vec<i64> = Vec::new();
         for key in due {
-            let bucket = &self.buckets[&key];
-            let bucket_rows: usize = bucket.iter().map(|(part, _)| part.num_rows()).sum();
-            let bucket_size: usize = bucket.iter().map(|(part, _)| batch_bytes(part)).sum();
-            if !parts.is_empty()
-                && (rows + bucket_rows > max_rows || size + bucket_size > max_bytes)
-            {
+            if !rows.is_empty() && rows.len() + self.buckets[&key].len() > max_rows {
                 break;
             }
-            let bucket = self.buckets.remove(&key).expect("a due bucket");
-            parts.extend(bucket.into_iter().map(|(part, _)| part));
-            rows += bucket_rows;
-            size += bucket_size;
+            rows.extend(self.buckets.remove(&key).expect("a due bucket"));
             self.emitted_before = (key + 1) * self.interval_ns;
         }
-        let Some(first) = parts.first() else {
-            return Ok(None);
-        };
-        let batch = concat_batches(&first.schema(), &parts)?;
-        let order = lexsort_to_indices(
-            &[
-                SortColumn {
-                    values: Arc::clone(column(&batch, "observed_time")?),
-                    options: None,
-                },
-                SortColumn {
-                    values: Arc::clone(column(&batch, VIRTUAL_ROW)?),
-                    options: None,
-                },
-            ],
-            None,
-        )?;
-        Ok(Some(take_record_batch(&batch, &order)?))
+        (!rows.is_empty()).then_some(rows)
     }
 
     fn first_virtual_row(&self) -> Option<i64> {
-        self.buckets
-            .values()
-            .flat_map(|bucket| bucket.iter().map(|(_, first)| *first))
-            .min()
+        self.buckets.values().flatten().min().copied()
     }
+}
+
+/// The source rows behind `virtual_rows`, read by row ID, as their passes replay them, in arrival
+/// order.
+async fn replayed(
+    source: &Table,
+    timed_rows: u64,
+    virtual_rows: &[i64],
+    starts: &HashMap<String, i64>,
+    schedule: &Schedule,
+) -> Result<RecordBatch> {
+    let source_row = |row: i64| row as u64 % timed_rows;
+    let mut wanted: Vec<u64> = virtual_rows.iter().map(|row| source_row(*row)).collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    for row in &wanted {
+        match ranges.last_mut() {
+            Some(range) if range.end == *row => range.end += 1,
+            _ => ranges.push(*row..*row + 1),
+        }
+    }
+    let scan = source
+        .scan(ScanOptions {
+            row_ids: Some(ranges),
+            row_id_column: Some(SOURCE_ROW.to_owned()),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let rows = read_all(scan).await?;
+    let ids = i64_values(column(&rows, SOURCE_ROW)?.as_ref())?;
+    if rows.num_rows() != wanted.len() {
+        bail!(
+            "{SOURCE} returned {} of {} rows",
+            rows.num_rows(),
+            wanted.len()
+        );
+    }
+    let index: HashMap<u64, u32> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.unwrap_or(-1) as u64, i as u32))
+        .collect();
+    let rows = without(&rows, SOURCE_ROW)?;
+    let mut by_pass: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for row in virtual_rows {
+        by_pass
+            .entry(*row / timed_rows as i64 + 1)
+            .or_default()
+            .push(*row);
+    }
+    let mut parts = Vec::with_capacity(by_pass.len());
+    for (pass, pass_rows) in by_pass {
+        let indices = pass_rows
+            .iter()
+            .map(|row| {
+                index
+                    .get(&source_row(*row))
+                    .copied()
+                    .ok_or_else(|| anyhow!("{SOURCE} did not return row {}", source_row(*row)))
+            })
+            .collect::<Result<Vec<u32>>>()?;
+        let part = take_record_batch(&rows, &UInt32Array::from(indices))?;
+        parts.push(replay_rows(&part, pass, &pass_rows, starts, schedule)?);
+    }
+    let batch = concat_batches(&parts[0].schema(), &parts)?;
+    let order = lexsort_to_indices(
+        &[
+            SortColumn {
+                values: Arc::clone(column(&batch, "observed_time")?),
+                options: None,
+            },
+            SortColumn {
+                values: Arc::clone(column(&batch, VIRTUAL_ROW)?),
+                options: None,
+            },
+        ],
+        None,
+    )?;
+    Ok(take_record_batch(&batch, &order)?)
 }
 
 /// A started replay: the schedule, the reader and the rows waiting to be emitted.
@@ -626,6 +679,8 @@ pub struct Replay {
     timed_rows: u64,
     starts: HashMap<String, i64>,
     spawns: Spawns,
+    /// The bytes a replayed row has taken, on average in the last batch.
+    row_bytes: usize,
     last_ns: i64,
     interval_ns: i64,
     backfill_ns: i64,
@@ -677,6 +732,7 @@ impl Replay {
             timed_rows,
             starts,
             spawns,
+            row_bytes: ROW_BYTES_GUESS,
             last_ns,
             interval_ns,
             backfill_ns,
@@ -747,21 +803,28 @@ impl Replay {
         // Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
         let reach = run.schedule.position_at(now_ns);
         for taken in run.reader.take_until(reach).await? {
-            let rows = replay_rows(
-                &taken.rows,
-                taken.replay_pass,
-                taken.first_virtual_row,
-                &self.starts,
-                &run.schedule,
-            )?;
-            run.pending.add(&rows)?;
+            let arrivals =
+                arrival_times(&taken.rows, taken.replay_pass, &self.starts, &run.schedule)?;
+            let virtual_rows: Vec<i64> = (0..arrivals.len() as i64)
+                .map(|i| taken.first_virtual_row + i)
+                .collect();
+            run.pending.add(&virtual_rows, &arrivals);
         }
-        let Some(batch) = run
-            .pending
-            .take_due(now_ns - DUE_MARGIN_NS, max_rows, max_bytes)?
-        else {
+        // Rows are read only now, so their size is known only after; the cap on rows follows the
+        // size rows have had.
+        let row_cap = max_rows.min(max_bytes / self.row_bytes.max(1)).max(1);
+        let Some(due) = run.pending.take_due(now_ns - DUE_MARGIN_NS, row_cap) else {
             return Ok(None);
         };
+        let batch = replayed(
+            &self.source,
+            self.timed_rows,
+            &due,
+            &self.starts,
+            &run.schedule,
+        )
+        .await?;
+        self.row_bytes = batch_bytes(&batch) / batch.num_rows().max(1);
         let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
         let reader_row = run.reader.next_virtual_row() as i64;
         let state = ReplayState {
@@ -831,33 +894,22 @@ mod tests {
 
     #[test]
     fn pending_emits_whole_buckets_in_arrival_order() {
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "observed_time",
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                false,
-            ),
-            Field::new(VIRTUAL_ROW, DataType::Int64, false),
-        ]));
-        let rows = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(TimestampNanosecondArray::from(vec![25, 5, 12, 3, 18])),
-                Arc::new(Int64Array::from(vec![0, 1, 2, 3, 4])),
-            ],
-        )
-        .unwrap();
         let mut pending = Pending::new(10, 4);
-        pending.add(&rows).unwrap();
+        pending.add(&[0, 1, 2, 3, 4], &[25, 5, 12, 3, 18]);
         assert_eq!(pending.first_virtual_row(), Some(0));
-        assert!(pending.take_due(9, 100, 1 << 20).unwrap().is_none());
-        let due = pending.take_due(20, 100, 1 << 20).unwrap().unwrap();
-        assert_eq!(
-            i64_values(due.column(1).as_ref()).unwrap(),
-            vec![Some(1), Some(2), Some(4)]
-        );
+        assert!(pending.take_due(9, 100).is_none());
+        assert_eq!(pending.take_due(20, 100), Some(vec![1, 2, 4]));
         assert_eq!(pending.emitted_before, 20);
         assert_eq!(pending.first_virtual_row(), Some(0));
+    }
+
+    #[test]
+    fn pending_caps_rows_but_emits_at_least_one_bucket() {
+        let mut pending = Pending::new(10, 0);
+        pending.add(&[7, 8, 9], &[1, 2, 11]);
+        assert_eq!(pending.take_due(30, 1), Some(vec![7, 8]));
+        assert_eq!(pending.emitted_before, 10);
+        assert_eq!(pending.take_due(30, 1), Some(vec![9]));
     }
 
     #[test]
