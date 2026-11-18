@@ -5,7 +5,7 @@ app and forwards `/api/` and `/oauth/` to `backend` (port 8081), a sidecar that 
 serves the app's reads, stores state in Cloud SQL for PostgreSQL and runs the replayer. Spiral
 owns sign-in, the Application, its installation and the Tables.
 
-Nothing here has been run. Every step below is for an operator.
+Every step below is for an operator.
 
 ## What to create first
 
@@ -19,19 +19,30 @@ Nothing here has been run. Every step below is for an operator.
      --name "Agent Traces" --origin https://agent-traces.spiral.build \
      --scandal-url https://scandal.spiraldb.dev
    cargo build --release
-   env -i HOME="$HOME" PATH="$PATH" AGENT_TRACES_SETUP_TOKEN="<the owner's access token>" \
+   auth="$(mktemp -d)/auth.json"
+   SPIRAL_AUTH_FILE="$auth" uv run spiral login --org <ORGANIZATION>
+   env -i HOME="$HOME" PATH="$PATH" AGENT_TRACES_SETUP_TOKEN="$(jq -r .tokens.access_token "$auth")" \
      bash -c 'set -a; source data/backend.env; exec target/release/agent-traces setup'
+   rm -r "${auth%/*}"
    ```
 
    This registers the callback `https://agent-traces.spiral.build/oauth/callback`, the scopes,
-   and the public half of a new Application key, and approves the installation. Keep its
-   `data/app-key.json` only long enough to store it in Secret Manager. `setup` creates
-   `observations_live` and its fold and maintenance Automations; Spiral runs an Automation as the
-   user or workload that created it, so it acts with a user's access token rather than as the
-   installation.
+   and the public half of a new Application key, and approves the installation. Run it in a
+   checkout without a local stack's `data/`: it writes `data/backend.env` and reuses an existing
+   `data/app-key.json`. Keep the key only long enough to store it in Secret Manager.
+
+   `setup` creates `observations_live` and its fold and maintenance Automations. Spiral runs an
+   Automation as the user or workload that created it, so `setup` acts with a user's access token
+   rather than as the installation. The token must be one `auth.spiraldb.com` issued, which the
+   current SDK's `spiral login` obtains: `setup` reads tables through ScanDAL, whose credential
+   exchange there rejects the WorkOS token that a login saved by an older SDK holds. A separate
+   `SPIRAL_AUTH_FILE` leaves your saved login alone.
 2. **GCP project resources** in one project and region:
    - an Artifact Registry Docker repository;
-   - a Cloud SQL for PostgreSQL instance, a database and a user, with the Cloud SQL Admin API on;
+   - a Cloud SQL for PostgreSQL instance and a user, with the Cloud SQL Admin API on, and a
+     database that user owns. From PostgreSQL 15 on, only a database's owner may create tables in
+     `public`, as the migrations do, so create it signed in as that user (`CREATE DATABASE`, for
+     example through the Cloud SQL Auth Proxy);
    - a runtime service account with Cloud SQL Client and Secret Manager Secret Accessor on the
      three secrets below;
    - Secret Manager secrets `agent-traces-app-jwk` (the private JWK from `data/app-key.json`),

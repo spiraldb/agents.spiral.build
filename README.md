@@ -223,7 +223,8 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
   run from 0 without a gap and that no observation is there twice; it exits non-zero when they
   have a gap or a repeat. It runs as the installation.
 - `agent-traces setup --reset` drops the table and its Automations and creates them again, with
-  `AGENT_TRACES_SETUP_TOKEN`; the replayer then starts the replay afresh.
+  `AGENT_TRACES_SETUP_TOKEN`; the replayer then starts the replay afresh. In production the token
+  comes from the current SDK's `spiral login` ([deploy/gcp](deploy/gcp/README.md)).
 - The backend stops its replayer after the current batch on SIGTERM.
 
 ## Known gaps
