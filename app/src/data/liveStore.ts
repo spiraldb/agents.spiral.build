@@ -1,5 +1,6 @@
 import { isBoilerplate } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
+import { Playhead } from "./playhead.ts";
 import { pollLoop } from "./poll.ts";
 
 export const EVENT_WINDOW_MS = 15 * 60_000;
@@ -68,6 +69,18 @@ export const EMPTY: LiveSnapshot = {
 
 type Columns = Record<string, unknown[]>;
 
+/** How many of `events`, sorted by time, happened at or before `at`. */
+export function countThrough(events: readonly LiveEvent[], at: number): number {
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (events[mid].at <= at) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
 /** What `observations_live` gained since a row ID, as the backend reads it for this user. */
 type LiveRows =
   | { version: string; unchanged: true }
@@ -87,6 +100,8 @@ const num = (value: unknown): number => (typeof value === "number" ? value : 0);
  * from the last row ID seen never misses a row.
  */
 export class LiveStore {
+  /** The time the Live page shows, trailing the newest folded row. */
+  readonly playhead = new Playhead();
   private snapshot = EMPTY;
   private readonly listeners = new Set<() => void>();
   private readonly sessions = new Map<string, Session>();
@@ -117,8 +132,10 @@ export class LiveStore {
   }
 
   private async read(): Promise<void> {
+    const started = Date.now();
     try {
       await this.poll();
+      if (this.foldedThrough !== undefined) this.playhead.observe(this.foldedThrough, started, Date.now());
     } catch (error) {
       this.publish({ status: "error", error: error instanceof Error ? error.message : String(error) });
       throw error;

@@ -94,10 +94,9 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-ribbon-head { letter-spacing: 0.36px; text-transform: uppercase; }
 .at-ribbon-grid, .at-ribbon-baseline { stroke: var(--line-raised); stroke-width: 1; }
 .at-ribbon-now { stroke: var(--ink-muted); stroke-width: 1; stroke-dasharray: 2 3; }
-/* Lanes glide to their new rows when a fold reorders them; ticks slide with the clock (LiveRibbon's
-   useDrift) and fade in as a fold brings them. */
+/* A lane fades in when its session starts and glides when the lanes above it change; ticks slide
+   with the playhead (LiveRibbon's useDrift) and emerge at the plot's right edge. */
 .at-ribbon-lane { cursor: pointer; transition: transform 450ms var(--ease-out); animation: at-arrive 400ms var(--ease-out) both; }
-.at-ribbon-drift > * { animation: at-arrive 700ms var(--ease-out) both; }
 @keyframes at-arrive { from { opacity: 0; } }
 .at-ribbon-hit { fill: transparent; transition: fill 150ms var(--ease-out); }
 .at-ribbon-lane:hover .at-ribbon-hit { fill: var(--surface-hover); }
@@ -191,7 +190,7 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   .at-disclosure, .at-ribbon-hit, .at-ribbon-lane, .at-feed-session, .at-back, .at-sessions tbody tr,
   .at-rate input[type="range"]::-webkit-slider-thumb { transition: none; }
-  .at-ribbon-lane, .at-ribbon-drift > *, .at-feed li { animation: none; }
+  .at-ribbon-lane, .at-feed li { animation: none; }
 }
 
 /* ---------- Live: the replayer strip ---------- */

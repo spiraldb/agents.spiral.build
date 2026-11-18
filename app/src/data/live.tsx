@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
 
 import { EMPTY, LiveStore, type LiveSnapshot } from "./liveStore.ts";
+import type { Playhead } from "./playhead.ts";
 
 const LiveContext = createContext<LiveStore | undefined>(undefined);
 
@@ -17,6 +18,11 @@ export function LiveProvider({ children }: { children: ReactNode }) {
     return () => live.stop();
   }, []);
   return <LiveContext.Provider value={store}>{children}</LiveContext.Provider>;
+}
+
+/** The time the Live page shows; undefined until the store starts. */
+export function usePlayhead(): Playhead | undefined {
+  return useContext(LiveContext)?.playhead;
 }
 
 export function useLive(): LiveSnapshot {

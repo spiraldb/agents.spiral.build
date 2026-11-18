@@ -1,7 +1,7 @@
 import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useNavigate } from "react-router-dom";
 
-import type { LiveEvent, Session } from "../data/liveStore.ts";
+import { countThrough, type LiveEvent, type Session } from "../data/liveStore.ts";
 import { harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { useWidth } from "./useWidth.ts";
@@ -16,10 +16,33 @@ const COUNT_GAP = 20;
 const COUNT_WIDTH = 28;
 /** The least space between axis labels. */
 const MIN_LABEL_GAP = 64;
+/** How long a session may go without an event before another session takes its row. */
+const QUIET_MS = 60_000;
 
-/** A session's events in the ribbon's reach, in time order. */
-type Group = { events: LiveEvent[]; lastAt: number };
-type Lane = { session: Session; group: Group };
+/** A session's events in the ribbon's reach, in time order, including rows the playhead has not reached. */
+type Group = { events: LiveEvent[] };
+/** A session active in the window, with its newest event the playhead has reached. */
+type Lane = { session: Session; group: Group; lastAt: number; tools: number };
+
+/**
+ * The sessions in each row, top first, given the rows before and the active lanes, most recently
+ * active first. A session keeps its row while it works; once it has been quiet for QUIET_MS, the
+ * most recently active session not shown takes the row. Rows then hold still, and a session that
+ * starts appears in the next row to free up, rather than every lane trading places whenever a
+ * session reports an event.
+ */
+function nextRows(previous: readonly string[], lanes: readonly Lane[], now: number): string[] {
+  const active = new Map(lanes.map((lane) => [lane.session.id, lane]));
+  const kept = previous.map((id) => {
+    const lane = active.get(id);
+    return lane && now - lane.lastAt < QUIET_MS ? id : undefined;
+  });
+  const shown = new Set(kept);
+  const waiting = lanes.filter((lane) => !shown.has(lane.session.id)).map((lane) => lane.session.id);
+  const rows = kept.map((id) => id ?? waiting.shift()).filter((id) => id !== undefined);
+  while (rows.length < MAX_LANES && waiting.length > 0) rows.push(waiting.shift()!);
+  return rows;
+}
 
 /** The label column narrows on a phone so the plot keeps most of the width. */
 function labelColumn(width: number): { isWide: boolean; width: number; chars: number } {
@@ -27,13 +50,21 @@ function labelColumn(width: number): { isWide: boolean; width: number; chars: nu
 }
 
 /**
- * Each lane is a session active in the last ten minutes; events drift left as time passes.
+ * Each lane is a session active in the ten minutes before `now`, the playhead; events drift left as
+ * it moves. Rows a fold brought that the playhead has not reached wait right of the plot, and
+ * emerge at its edge as it reaches them.
  *
- * Ticks are placed once, against a fixed origin, and re-rendered only when a fold brings rows; the
- * clock moves them by translating each lane's tick group, every frame (useDrift). The ribbon holds
- * thousands of ticks, and placing them all again each second stalls the page.
+ * Ticks are placed once, against a fixed origin, and re-rendered only when a fold brings rows;
+ * `clock`, the playhead read each frame, moves them by translating each lane's tick group
+ * (useDrift). The ribbon holds thousands of ticks, and placing them all again each second stalls
+ * the page.
  */
-export function LiveRibbon({ events, byId, now }: { events: LiveEvent[]; byId: ReadonlyMap<string, Session>; now: number }) {
+export function LiveRibbon({ events, byId, now, clock }: {
+  events: LiveEvent[];
+  byId: ReadonlyMap<string, Session>;
+  now: number;
+  clock: () => number;
+}) {
   const navigate = useNavigate();
   const box = useRef<HTMLDivElement>(null);
   const svg = useRef<SVGSVGElement>(null);
@@ -50,10 +81,8 @@ export function LiveRibbon({ events, byId, now }: { events: LiveEvent[]; byId: R
     for (const e of events) {
       if (e.at < cutoff) continue;
       const group = result.get(e.sessionId);
-      if (group) {
-        group.events.push(e);
-        group.lastAt = Math.max(group.lastAt, e.at);
-      } else result.set(e.sessionId, { events: [e], lastAt: e.at });
+      if (group) group.events.push(e);
+      else result.set(e.sessionId, { events: [e] });
     }
     return result;
   }, [events, minute]);
@@ -62,24 +91,31 @@ export function LiveRibbon({ events, byId, now }: { events: LiveEvent[]; byId: R
     const result: Lane[] = [];
     for (const [id, group] of groups) {
       const session = byId.get(id);
-      if (session && group.lastAt >= from) result.push({ session, group });
+      const shown = countThrough(group.events, now);
+      if (!session || shown === 0 || group.events[shown - 1].at < from) continue;
+      result.push({ session, group, lastAt: group.events[shown - 1].at, tools: toolCalls(group.events, from, shown) });
     }
-    // Most recent activity first, so the busiest edge of the stream stays on top.
-    return result.sort((a, b) => b.group.lastAt - a.group.lastAt);
-  }, [groups, byId, from]);
+    return result.sort((a, b) => b.lastAt - a.lastAt);
+  }, [groups, byId, from, now]);
 
-  const shown = lanes.slice(0, MAX_LANES);
-  // Lanes keep one DOM order and take their rows by transform: a fold that reorders them then
-  // glides them, where moving their nodes would jump them and restart every tick's fade-in.
-  const rows = new Map(shown.map((lane, row) => [lane.session.id, row]));
-  const placed = [...shown].sort((a, b) => (a.session.id < b.session.id ? -1 : 1));
+  const rowsBefore = useRef<string[]>([]);
+  const rowIds = useMemo(() => nextRows(rowsBefore.current, lanes, now), [lanes, now]);
+  useEffect(() => {
+    rowsBefore.current = rowIds;
+  }, [rowIds]);
+
+  const rows = new Map(rowIds.map((id, row) => [id, row]));
+  const shown = lanes.filter((lane) => rows.has(lane.session.id));
+  // Lanes keep one DOM order and take their rows by transform: moving their nodes would restart
+  // their fade-in and skip the glide.
+  const placed = shown.sort((a, b) => (a.session.id < b.session.id ? -1 : 1));
   const label = labelColumn(width);
   const plot = Math.max(0, width - label.width - 16);
   const pxPerMs = plot / WINDOW_MS;
   const height = AXIS + Math.max(1, shown.length) * LANE + 6;
   const everyMinutes = [1, 2, 5].find((m) => (plot * m) / 10 >= MIN_LABEL_GAP) ?? 10;
   const ticks = Array.from({ length: 10 / everyMinutes + 1 }, (_, i) => i * everyMinutes);
-  useDrift(svg, { origin, pxPerMs, left: label.width, now });
+  useDrift(svg, { origin, pxPerMs, left: label.width, now, clock });
 
   return (
     <div className="at-ribbon" ref={box}>
@@ -107,7 +143,7 @@ export function LiveRibbon({ events, byId, now }: { events: LiveEvent[]; byId: R
               </g>
             );
           })}
-          {placed.map(({ session, group }) => (
+          {placed.map(({ session, group, tools }) => (
             <g
               key={session.id}
               className={`at-ribbon-lane at-harness-${harnessKey(session.harness)}`}
@@ -121,7 +157,7 @@ export function LiveRibbon({ events, byId, now }: { events: LiveEvent[]; byId: R
                 {truncate(sessionTitle(session), label.chars)}
               </text>
               <text className="at-ribbon-count" x={label.width - COUNT_GAP} y={LANE / 2 + 4} textAnchor="end">
-                {toolCalls(group.events, from)}
+                {tools}
               </text>
               <g clipPath={`url(#${uid}-plot)`}>
                 <LaneTicks events={group.events} origin={origin} pxPerMs={pxPerMs} />
@@ -149,16 +185,19 @@ const LaneTicks = memo(function LaneTicks({ events, origin, pxPerMs }: { events:
 });
 
 /**
- * Translates every lane's tick group so the window's left edge, `WINDOW_MS` before the clock, sits
- * at `left`. Each frame it reads the clock; when the reader prefers less motion it uses `now`,
+ * Translates every lane's tick group so the window's left edge, `WINDOW_MS` before the playhead,
+ * sits at `left`. Each frame it reads `clock`; when the reader prefers less motion it uses `now`,
  * so the ticks step once a second.
  */
-function useDrift(svg: RefObject<SVGSVGElement | null>, place: { origin: number; pxPerMs: number; left: number; now: number }) {
+function useDrift(
+  svg: RefObject<SVGSVGElement | null>,
+  place: { origin: number; pxPerMs: number; left: number; now: number; clock: () => number },
+) {
   const placed = useRef(place);
   const reduced = useRef(false);
   const apply = () => {
-    const { origin, pxPerMs, left, now } = placed.current;
-    const windowStart = (reduced.current ? now : Date.now()) - WINDOW_MS;
+    const { origin, pxPerMs, left, now, clock } = placed.current;
+    const windowStart = (reduced.current ? now : clock()) - WINDOW_MS;
     const shift = `translateX(${(left + (origin - windowStart) * pxPerMs).toFixed(2)}px)`;
     for (const group of svg.current?.querySelectorAll<SVGGElement>(".at-ribbon-drift") ?? []) group.style.transform = shift;
   };
@@ -179,9 +218,10 @@ function useDrift(svg: RefObject<SVGSVGElement | null>, place: { origin: number;
   }, []);
 }
 
-function toolCalls(events: LiveEvent[], from: number): number {
+/** Tool calls among the first `shown` of `events` at or after `from`. */
+function toolCalls(events: LiveEvent[], from: number, shown: number): number {
   let count = 0;
-  for (const e of events) if (e.type === "TOOL" && e.at >= from) count++;
+  for (let i = 0; i < shown; i++) if (events[i].type === "TOOL" && events[i].at >= from) count++;
   return count;
 }
 

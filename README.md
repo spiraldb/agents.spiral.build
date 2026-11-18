@@ -115,9 +115,10 @@ That shapes the design in four places.
 the app derives sessions from the observations rather than from rollup tables that would fold
 out of step with them.
 
-**Rows arrive a fold later.** The Live page measures "working now" and "the last full minute"
-from the newest folded event rather than the clock, and its activity ribbon shows the fold lag as
-the empty strip at its right edge.
+**Rows arrive a fold at a time.** A fold appends about a minute of rows at once. The Live page
+shows a playhead instead of the clock: it trails the clock by about one fold interval, learned
+from how late each fold lands, so each fold's rows play in at the times they happened rather than
+appearing together. The ribbon keeps a session in its row until it has been quiet for a minute.
 
 **Row IDs come from the fold.** A row has no ID until a fold appends it, and a fold numbers its
 rows in the table's sort order, by session. Every fold numbers its rows above all earlier rows,
