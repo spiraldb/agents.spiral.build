@@ -19,7 +19,7 @@ and lets its operators start, stop and pace the replay.
  browser ──HTTPS──▶ [ web: nginx :8080 ] ──/api/, /oauth/──▶ [ backend :8081 ] ──▶ PostgreSQL
                                                              │  user's credential: reads, checks
                                                              └─ installation credential: replayer
- observations_by_arrival ──replayer──ingest──▶ segments ──fold Task, every 60 s──▶ observations_live
+ observations_by_arrival ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ observations_live
 ```
 
 ## The backend
@@ -102,9 +102,10 @@ filter on `session_id`.
 
 The replayer does not commit. `Table::ingest` stores a batch as one numbered segment of the
 handle's writer and returns once it is durable: 0.04–0.1 s per batch on a local stack, where
-committing similar batches took 1.7–2.9 s. It makes no version, so no read sees the rows yet. An
-Automation runs the `spiral.table.fold@1` Task every 60 s (the shortest interval an Automation
-takes). A fold appends the segments waiting on `main` as one version, in the table's sort order.
+committing similar batches took 1.7–2.9 s. It makes no version, so no read sees the rows yet.
+Once the segment is stored, the SDK requests the `spiral.table.fold@1` Task itself, at most every
+10 s per writer; an Automation that runs it every 60 s catches a request that fails. A fold
+appends the segments waiting on `main` as one version, in the table's sort order.
 Every scan pays a request per file, so a second Automation runs `spiral.table.maintenance@2`
 every 15 minutes to merge them. A batch goes to ScanDAL as record batches of at most 16 MiB, cut
 by each row's size, because ScanDAL refuses a record batch over 64 MiB.
@@ -115,7 +116,8 @@ That shapes the design in four places.
 the app derives sessions from the observations rather than from rollup tables that would fold
 out of step with them.
 
-**Rows arrive a fold at a time.** A fold appends about a minute of rows at once. The Live page
+**Rows arrive a fold at a time.** A fold appends the batches since the last one at once, about
+10 s of rows, or a minute's when the Automation does the folding. The Live page
 shows a playhead instead of the clock: it trails the clock by about one fold interval, learned
 from how late each fold lands, so each fold's rows play in at the times they happened rather than
 appearing together. The ribbon keeps a session in its row until it has been quiet for a minute.
