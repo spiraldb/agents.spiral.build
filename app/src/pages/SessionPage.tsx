@@ -1,18 +1,37 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type Ref } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { Icon } from "../components/Icon.tsx";
 import { SubagentTag, SubagentTimeline, subagentWork } from "../components/Subagents.tsx";
 import { useLive, useNow } from "../data/live.tsx";
 import type { Session } from "../data/liveStore.ts";
-import { isConversation, loadSessionEvents, subagentOf, type TraceEvent } from "../data/sessionEvents.ts";
+import {
+  isConversation,
+  isFailure,
+  markerText,
+  loadSessionEvents,
+  steps,
+  subagentOf,
+  type SessionOutcome,
+  type Step,
+  type TraceEvent,
+} from "../data/sessionEvents.ts";
+import { OutcomeCard } from "../components/Outcome.tsx";
 import { ago, compact, duration, harnessKey, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 
-type Loaded = { events: TraceEvent[]; through: number | undefined; firstReadMs: number };
+type Loaded = { events: TraceEvent[]; through: number | undefined; firstReadMs: number; outcome?: SessionOutcome };
 
 export function SessionPage() {
   const { id = "" } = useParams();
+  return <SessionView id={id} />;
+}
+
+/**
+ * A session: its facts, outcome, subagents and transcript, kept current while it runs. A panel
+ * beside the Live page shows it without the way back to the list.
+ */
+export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boolean }) {
   const live = useLive();
   const now = useNow(5_000);
   const session = live.byId.get(id);
@@ -30,7 +49,7 @@ export function SessionPage() {
     const controller = new AbortController();
     const started = performance.now();
     loadSessionEvents(id, undefined, controller.signal).then(
-      ({ events, through }) => setLoaded({ events: bySeq(events), through, firstReadMs: performance.now() - started }),
+      ({ events, through, outcome }) => setLoaded({ events: bySeq(events), through, firstReadMs: performance.now() - started, outcome }),
       (e: unknown) => !controller.signal.aborted && setError(String(e)),
     );
     return () => controller.abort();
@@ -45,23 +64,34 @@ export function SessionPage() {
     if (loaded.through !== undefined && newestRow <= loaded.through) return;
     tailing.current = true;
     loadSessionEvents(id, loaded.through)
-      .then(({ events: added, through }) =>
-        setLoaded((prev) => prev && { ...prev, events: bySeq(prev.events.concat(added)), through: through ?? prev.through }),
+      .then(({ events: added, through, outcome }) =>
+        setLoaded(
+          (prev) =>
+            prev && { ...prev, events: bySeq(prev.events.concat(added)), through: through ?? prev.through, outcome: outcome ?? prev.outcome },
+        ),
       )
       .catch((e: unknown) => setError(String(e)))
       .finally(() => (tailing.current = false));
   }, [id, newestRow, loaded]);
 
-  const shown = useMemo(() => (loaded ? (showAll ? loaded.events : loaded.events.filter(isConversation)) : []), [loaded, showAll]);
+  const shown = useMemo(() => (loaded ? steps(loaded.events, showAll ? () => true : isConversation) : []), [loaded, showAll]);
   const parent = session?.parentId ? live.byId.get(session.parentId) : undefined;
   const subagents = live.subagents.get(id) ?? [];
   const origin = useMemo(() => loaded?.events.reduce<number | undefined>((min, e) => (e.at !== undefined && (min === undefined || e.at < min) ? e.at : min), undefined), [loaded]);
+  const end = useMemo(() => loaded?.events.reduce((max, e) => (e.at !== undefined && e.at > max ? e.at : max), origin ?? 0) ?? 0, [loaded, origin]);
+  const replay = useReplay(origin === undefined ? 0 : end - origin);
+  // While replaying, the transcript holds the steps up to the replay's position.
+  const visible = replay.at === undefined || origin === undefined ? shown : shown.filter((step) => step.event.at !== undefined && step.event.at - origin <= replay.at!);
+  const last = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (replay.isPlaying) last.current?.scrollIntoView({ block: "nearest" });
+  }, [visible.length, replay.isPlaying]);
 
   if (!session) {
     return (
       <div className="at-page">
         <header className="at-page-head">
-          <Link to="/sessions" className="at-back">← All sessions</Link>
+          {!isPanel && <Link to="/sessions" className="at-back">← All sessions</Link>}
           <p className="at-note">{live.status === "live" ? "This session has not been replayed yet." : "Loading sessions…"}</p>
         </header>
       </div>
@@ -71,7 +101,7 @@ export function SessionPage() {
   return (
     <div className="at-page">
       <header className="at-page-head">
-        <Link to="/sessions" className="at-back">← All sessions</Link>
+        {!isPanel && <Link to="/sessions" className="at-back">← All sessions</Link>}
         <h1 className="a-title at-session-title">{sessionTitle(session)}</h1>
         <dl className="at-facts">
           {session.parentId && (
@@ -96,6 +126,8 @@ export function SessionPage() {
         </dl>
       </header>
 
+      {loaded?.outcome && <OutcomeCard outcome={loaded.outcome} />}
+
       {subagents.length > 0 && <SubagentTimeline parent={session} subagents={subagents} />}
 
       {error && <p className="at-error">Cannot read this session: {error}</p>}
@@ -112,16 +144,33 @@ export function SessionPage() {
               First read: {compact(loaded.events.length)} events in {(loaded.firstReadMs / 1000).toFixed(1)} s, found by
               session ID in <span className="at-mono">observations_live</span>.
             </p>
-            <label className="app-check at-check">
-              <input type="checkbox" className="sr-only" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
-              <span className="app-box" aria-hidden="true"><Icon name="done" className="app-icon-sm" /></span>
-              Show harness events
-            </label>
+            <div className="at-transcript-tools">
+              {replay.at === undefined && origin !== undefined && end > origin && (
+                <button type="button" className="btn btn-ghost btn-app btn-sm" onClick={replay.start}>
+                  <Icon name="play_arrow" className="app-icon-sm" />
+                  <span className="text-box-cap">Replay</span>
+                </button>
+              )}
+              <label className="app-check at-check">
+                <input type="checkbox" className="sr-only" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
+                <span className="app-box" aria-hidden="true"><Icon name="done" className="app-icon-sm" /></span>
+                Show harness events
+              </label>
+            </div>
           </div>
+          {replay.at !== undefined && <ReplayBar replay={replay} span={end - (origin ?? end)} steps={visible.length} />}
           <ol className="at-list">
-            {shown.map((e) => {
-              const child = subagentOf(id, e);
-              return <TranscriptRow key={e.seq} event={e} origin={origin} subagent={child ? live.byId.get(child) : undefined} />;
+            {visible.map((step, i) => {
+              const child = subagentOf(id, step.event);
+              return (
+                <TranscriptRow
+                  key={step.event.seq}
+                  step={step}
+                  origin={origin}
+                  subagent={child ? live.byId.get(child) : undefined}
+                  rowRef={i === visible.length - 1 ? last : undefined}
+                />
+              );
             })}
           </ol>
         </section>
@@ -131,30 +180,64 @@ export function SessionPage() {
 }
 
 /**
- * One event of a transcript; a `Task` call also shows the subagent it started, and can list its
- * steps. Prompts and model turns start open, except in a subagent's steps, which list under its
- * `Task` call.
+ * One row of a transcript. A tool call shows its input and its result, how long the tool took and
+ * whether it failed; a `Task` call also shows the subagent it started, and can list its steps.
+ * Prompts and model turns start open, except in a subagent's steps, which list under its `Task`
+ * call.
  */
-function TranscriptRow({ event, origin, subagent, isNested = false }: {
-  event: TraceEvent;
+function TranscriptRow({ step: { event, result }, origin, subagent, isNested = false, rowRef }: {
+  step: Step;
   origin: number | undefined;
   subagent?: Session;
   isNested?: boolean;
+  rowRef?: Ref<HTMLLIElement>;
 }) {
   const body = event.input ?? event.output;
+  const marker = markerText(event);
+  if (marker) {
+    return (
+      <li ref={rowRef} className="at-t-row is-marker">
+        <time>{event.at !== undefined && origin !== undefined ? offset(event.at - origin) : ""}</time>
+        <span className="at-event-name">{marker.label}</span>
+        <p className="at-marker-text">{marker.text}</p>
+      </li>
+    );
+  }
   const kind = event.type === "TOOL" ? "tool" : event.name === "user_prompt" ? "prompt" : event.name === "assistant_response" ? "turn" : "other";
+  const output = result?.output ?? result?.input;
+  const failed = isFailure(result);
+  const took = result?.at !== undefined && event.at !== undefined ? result.at - event.at : undefined;
   return (
-    <li className={`at-t-row is-${kind}`}>
+    <li ref={rowRef} className={`at-t-row is-${kind}${failed ? " is-failed" : ""}`}>
       <time>{event.at !== undefined && origin !== undefined ? offset(event.at - origin) : ""}</time>
       <span className="at-event-name">{event.type === "TOOL" ? event.name : event.name.replace(/_/g, " ")}</span>
       <div className="at-t-body">
-        {body && (
+        {(body || output) && (
           <details open={!isNested && (kind === "prompt" || kind === "turn")}>
             <summary>
               <Icon name="expand_more" className="app-icon-sm at-disclosure" />
-              <span className="at-preview">{preview(body)}</span>
+              <span className="at-preview">{preview(body ?? output ?? "")}</span>
+              {kind === "tool" && (
+                <span className="at-tool-meta">
+                  {failed && <span className="at-failed">Failed</span>}
+                  {result ? took !== undefined && <span>{seconds(took)}</span> : <span>no result yet</span>}
+                </span>
+              )}
             </summary>
-            <pre>{body}</pre>
+            {kind === "tool" ? (
+              <div className="at-io">
+                <p className="at-io-label">Input</p>
+                <pre>{body ?? ""}</pre>
+                {output !== undefined && (
+                  <>
+                    <p className="at-io-label">{failed ? "Error" : "Result"}</p>
+                    <pre>{output}</pre>
+                  </>
+                )}
+              </div>
+            ) : (
+              <pre>{body}</pre>
+            )}
           </details>
         )}
         {subagent && <SubagentRun session={subagent} origin={origin} />}
@@ -183,18 +266,18 @@ function SubagentRun({ session, origin }: { session: Session; origin: number | u
 
 /** A subagent's prompt and tool calls, read when first shown, timed from the parent's start. */
 function SubagentSteps({ session, origin }: { session: Session; origin: number | undefined }) {
-  const [events, setEvents] = useState<TraceEvent[]>();
+  const [rows, setRows] = useState<Step[]>();
   const [error, setError] = useState<string>();
   useEffect(() => {
     const controller = new AbortController();
     loadSessionEvents(session.id, undefined, controller.signal).then(
-      ({ events }) => setEvents(bySeq(events).filter(isConversation)),
+      ({ events }) => setRows(steps(bySeq(events), isConversation)),
       (e: unknown) => !controller.signal.aborted && setError(String(e)),
     );
     return () => controller.abort();
   }, [session.id]);
   if (error) return <p className="at-error">Cannot read this subagent: {error}</p>;
-  if (!events) {
+  if (!rows) {
     return (
       <p className="at-note at-loading">
         <span className="app-spinner" aria-hidden="true" />
@@ -204,10 +287,100 @@ function SubagentSteps({ session, origin }: { session: Session; origin: number |
   }
   return (
     <ol className="at-list at-nested">
-      {events.map((e) => (
-        <TranscriptRow key={e.seq} event={e} origin={origin} isNested />
+      {rows.map((step) => (
+        <TranscriptRow key={step.event.seq} step={step} origin={origin} isNested />
       ))}
     </ol>
+  );
+}
+
+/** How fast a replay plays a session's time. */
+const SPEEDS = [10, 60] as const;
+const TICK_MS = 250;
+
+interface Replay {
+  /** The position, as time since the session's start; undefined shows the whole session. */
+  at: number | undefined;
+  isPlaying: boolean;
+  speed: number;
+  start: () => void;
+  stop: () => void;
+  seek: (at: number) => void;
+  toggle: () => void;
+  setSpeed: (speed: number) => void;
+}
+
+/** A replay of a session that lasted `span`: a position that plays forward at `speed` times. */
+function useReplay(span: number): Replay {
+  const [at, setAt] = useState<number>();
+  const [isPlaying, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState<number>(SPEEDS[0]);
+  useEffect(() => {
+    if (!isPlaying) return;
+    const timer = setInterval(() => {
+      setAt((position) => {
+        const next = (position ?? 0) + speed * TICK_MS;
+        if (next >= span) setPlaying(false);
+        return Math.min(next, span);
+      });
+    }, TICK_MS);
+    return () => clearInterval(timer);
+  }, [isPlaying, speed, span]);
+  return {
+    at,
+    isPlaying,
+    speed,
+    start: () => {
+      setAt(0);
+      setPlaying(true);
+    },
+    stop: () => {
+      setAt(undefined);
+      setPlaying(false);
+    },
+    seek: (position) => setAt(Math.max(0, Math.min(span, position))),
+    toggle: () => {
+      if (!isPlaying && (at ?? 0) >= span) setAt(0);
+      setPlaying(!isPlaying);
+    },
+    setSpeed,
+  };
+}
+
+/** The replay's controls: play or pause, the position on the session's timeline, and the speed. */
+function ReplayBar({ replay, span, steps }: { replay: Replay; span: number; steps: number }) {
+  return (
+    <div className="at-replay" role="group" aria-label="Replay">
+      <button type="button" className="btn btn-ghost btn-app btn-sm" onClick={replay.toggle} aria-label={replay.isPlaying ? "Pause" : "Play"}>
+        <Icon name={replay.isPlaying ? "pause" : "play_arrow"} className="app-icon-sm" />
+      </button>
+      <input
+        type="range"
+        min={0}
+        max={Math.max(1, span)}
+        step={1000}
+        value={replay.at ?? 0}
+        aria-label="Position in the session"
+        aria-valuetext={offset(replay.at ?? 0)}
+        style={{ "--fill": `${((replay.at ?? 0) / Math.max(1, span)) * 100}%` } as CSSProperties}
+        onChange={(e) => replay.seek(Number(e.target.value))}
+      />
+      <span className="at-replay-time">
+        {offset(replay.at ?? 0)} of {offset(span)}, {compact(steps)} steps
+      </span>
+      <label className="app-select at-filter">
+        <span className="sr-only">Speed</span>
+        <select className="app-input" value={replay.speed} onChange={(e) => replay.setSpeed(Number(e.target.value))}>
+          {SPEEDS.map((speed) => (
+            <option key={speed} value={speed}>{speed}× speed</option>
+          ))}
+        </select>
+        <Icon name="expand_more" className="app-icon-sm" />
+      </label>
+      <button type="button" className="btn btn-ghost btn-app btn-sm" onClick={replay.stop}>
+        <span className="text-box-cap">Show the whole session</span>
+      </button>
+    </div>
   );
 }
 
@@ -228,6 +401,12 @@ function offset(ms: number): string {
   const m = Math.floor((s % 3600) / 60);
   const sec = String(s % 60).padStart(2, "0");
   return h ? `+${h}:${String(m).padStart(2, "0")}:${sec}` : `+${m}:${sec}`;
+}
+
+/** How long a tool took: tenths of a second under ten seconds. */
+function seconds(ms: number): string {
+  const s = Math.max(0, ms) / 1000;
+  return s < 10 ? `${s.toFixed(1)} s` : duration(ms);
 }
 
 function preview(body: string): string {

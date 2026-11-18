@@ -1,0 +1,432 @@
+//! Questions across sessions: what agents do, where they fail, what users ask, which files they
+//! touch, and where a phrase was used.
+//!
+//! Each route reads one window of `observations_live` (rows observed since `since_ms`) with the
+//! user's credential, and lets the scan do the work: filters skip rows, `spql.json.get` reads a
+//! field of SWE-chat's JSON `attributes` or a tool's input inside the scan, and aggregates count
+//! groups, so only counts and matches leave ScanDAL.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+use arrow_array::Array;
+use axum::Json;
+use axum::extract::{Query, State};
+use axum::http::HeaderMap;
+use serde_json::{Value, json};
+use spiral::emit::{Aggregate, Emit, SortKey, TopK};
+use spiral::expr::{self, Expr};
+use spiral::{ScanOptions, Table};
+
+use crate::arrow_util::{column, i64_values, read_all, strings};
+use crate::engine::content;
+use crate::reads::{expression, live_table, named, timestamp_literal};
+use crate::server::{ApiError, AppState, query_int};
+
+/// Groups an insight keeps; a window has far fewer distinct tools, categories or files.
+const MAX_GROUPS: u32 = 50_000;
+/// Files the files insight returns, most touched first.
+const TOP_FILES: usize = 40;
+/// Matches a search returns, newest first.
+const MAX_MATCHES: u32 = 60;
+/// Characters of context a match shows on each side.
+const SNIPPET_CONTEXT: usize = 90;
+
+fn since(since_ms: i64) -> Result<Expr> {
+    Ok(expr::gt_eq(
+        expr::col("observed_time"),
+        timestamp_literal(since_ms.wrapping_mul(1_000_000))?,
+    ))
+}
+
+/// A top-level member of the JSON text in `column`, as text; null when the text is not JSON.
+fn json_member(json: Expr, key: &str) -> Expr {
+    expr::call(
+        "spql.json.get",
+        vec![json, expr::lit(key), expr::lit("coerce")],
+    )
+}
+
+/// The JSON text SWE-chat wraps a payload in, `{"content": ...}`, unwrapped.
+fn payload(column: &str) -> Expr {
+    json_member(expr::col(column), "content")
+}
+
+fn all(terms: impl IntoIterator<Item = Expr>) -> Expr {
+    expr::and_collect(terms).expect("at least one term")
+}
+
+/// Counts the rows `filter` keeps per distinct value of each `(name, expression)` group.
+async fn count_by(
+    table: &Table,
+    filter: Expr,
+    groups: Vec<(&str, Expr)>,
+) -> Result<arrow_array::RecordBatch> {
+    let projection = groups
+        .iter()
+        .map(|(name, tree)| named(name, tree.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    let scan = table
+        .scan(ScanOptions {
+            projection: Some(projection),
+            filter: Some(expression(filter)?),
+            emit: Some(Emit::Aggregate(Aggregate {
+                aggregates: Vec::new(),
+                groups: groups.iter().map(|(name, _)| (*name).to_owned()).collect(),
+                max_groups: Some(MAX_GROUPS),
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    read_all(scan).await
+}
+
+/// The text values and counts of a `count_by` result, one entry per group.
+fn counted(
+    batch: &arrow_array::RecordBatch,
+    names: &[&str],
+) -> Result<Vec<(Vec<Option<String>>, i64)>> {
+    let columns = names
+        .iter()
+        .map(|name| strings(column(batch, name)?.as_ref()))
+        .collect::<Result<Vec<_>>>()?;
+    let counts = i64_values(column(batch, "scandal.rows")?.as_ref())?;
+    Ok((0..batch.num_rows())
+        .map(|i| {
+            let values = columns
+                .iter()
+                .map(|c| c.is_valid(i).then(|| c.value(i).to_owned()))
+                .collect();
+            (values, counts[i].unwrap_or(0))
+        })
+        .collect())
+}
+
+/// Whether a tool result reports a failure: a tool error, or a command's nonzero exit code.
+fn is_failure() -> Expr {
+    let output = payload("output");
+    expr::or(
+        expr::call(
+            "spql.str.starts_with",
+            vec![output.clone(), expr::lit("<tool_use_error>")],
+        ),
+        expr::call(
+            "spql.str.contains",
+            vec![output, expr::lit("^Exit code [1-9]"), expr::lit(true)],
+        ),
+    )
+}
+
+/// What agents did in a window: tool calls and failures per tool, Bash commands by category,
+/// prompts by intent and pushback, and the files tools read and changed most.
+pub async fn insights(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let since_ms = query_int(&query, "since_ms", 0)?;
+    let table = live_table(&state, &headers).await?;
+    let read = async {
+        let window = since(since_ms)?;
+        let is_tool = expr::eq(expr::col("type"), expr::lit("TOOL"));
+        let (tools, failures, bash, prompts, files) = tokio::try_join!(
+            count_by(
+                &table,
+                all([window.clone(), is_tool.clone()]),
+                vec![("name", expr::col("name"))],
+            ),
+            count_by(
+                &table,
+                all([
+                    window.clone(),
+                    expr::eq(expr::col("event_name"), expr::lit("tool_result")),
+                    is_failure(),
+                ]),
+                vec![("name", expr::col("name"))],
+            ),
+            count_by(
+                &table,
+                all([
+                    window.clone(),
+                    is_tool.clone(),
+                    expr::eq(expr::col("name"), expr::lit("Bash")),
+                ]),
+                vec![(
+                    "category",
+                    json_member(expr::col("attributes"), "bash_category")
+                )],
+            ),
+            count_by(
+                &table,
+                all([
+                    window.clone(),
+                    expr::eq(expr::col("name"), expr::lit("user_prompt")),
+                    expr::is_null(expr::col("parent_session_id")),
+                ]),
+                vec![
+                    (
+                        "intent",
+                        json_member(expr::col("attributes"), "prompt_intent")
+                    ),
+                    (
+                        "pushback",
+                        json_member(expr::col("attributes"), "prompt_pushback")
+                    ),
+                ],
+            ),
+            count_by(
+                &table,
+                all([
+                    window,
+                    is_tool,
+                    expr::or(
+                        expr::or(
+                            expr::eq(expr::col("name"), expr::lit("Read")),
+                            expr::eq(expr::col("name"), expr::lit("Edit")),
+                        ),
+                        expr::eq(expr::col("name"), expr::lit("Write")),
+                    ),
+                ]),
+                vec![
+                    ("repo", expr::col("repo_id")),
+                    ("file", json_member(payload("input"), "file_path")),
+                    ("tool", expr::col("name")),
+                ],
+            ),
+        )?;
+        let failed: HashMap<Option<String>, i64> = counted(&failures, &["name"])?
+            .into_iter()
+            .map(|(mut values, count)| (values.remove(0), count))
+            .collect();
+        let tools: Vec<Value> = counted(&tools, &["name"])?
+            .into_iter()
+            .map(|(values, calls)| {
+                let name = values.into_iter().next().flatten();
+                // A subagent's results are `tool_result` rows; their failures count apart.
+                let failures = failed.get(&name).copied().unwrap_or(0);
+                json!({ "name": name, "calls": calls, "failures": failures })
+            })
+            .collect();
+        let bash: Vec<Value> = counted(&bash, &["category"])?
+            .into_iter()
+            .map(|(values, count)| json!({ "category": values[0], "count": count }))
+            .collect();
+        let prompts: Vec<Value> = counted(&prompts, &["intent", "pushback"])?
+            .into_iter()
+            .map(|(values, count)| json!({ "intent": values[0], "pushback": values[1], "count": count }))
+            .collect();
+        Ok::<_, anyhow::Error>(json!({
+            "tools": tools,
+            "subagentFailures": failed.get(&Some("tool_result".to_owned())).copied().unwrap_or(0),
+            "bash": bash,
+            "prompts": prompts,
+            "files": top_files(counted(&files, &["repo", "file", "tool"])?),
+        }))
+    };
+    Ok(Json(read.await.map_err(ApiError::internal)?))
+}
+
+/// The files touched most, with how often tools read and changed each.
+fn top_files(groups: Vec<(Vec<Option<String>>, i64)>) -> Vec<Value> {
+    let mut files: HashMap<(Option<String>, String), (i64, i64)> = HashMap::new();
+    for (values, count) in groups {
+        let [repo, file, tool] = <[Option<String>; 3]>::try_from(values).unwrap_or_default();
+        let Some(file) = file else { continue };
+        let touches = files.entry((repo, file)).or_default();
+        if tool.as_deref() == Some("Read") {
+            touches.0 += count;
+        } else {
+            touches.1 += count;
+        }
+    }
+    let mut files: Vec<_> = files.into_iter().collect();
+    files.sort_by_key(|(_, (reads, changes))| std::cmp::Reverse(reads + changes));
+    files
+        .into_iter()
+        .take(TOP_FILES)
+        .map(|((repo, file), (reads, changes))| json!({ "repo": repo, "file": file, "reads": reads, "changes": changes }))
+        .collect()
+}
+
+/// `text` as a regular expression that matches it literally.
+fn literal_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern
+}
+
+/// A tool's input as a reader would write it: a JSON object's members as `name: value`, with
+/// string values unescaped; other text as it is.
+fn readable(text: &str) -> String {
+    match serde_json::from_str::<Value>(text) {
+        Ok(Value::Object(members)) => members
+            .iter()
+            .map(|(name, value)| match value {
+                Value::String(value) => format!("{name}: {value}"),
+                other => format!("{name}: {other}"),
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+        _ => text.to_owned(),
+    }
+}
+
+/// The part of `text` around the first case-insensitive match of `needle`, on one line.
+fn snippet(text: &str, needle: &str) -> String {
+    let lower = text.to_lowercase();
+    let at = lower
+        .find(&needle.to_lowercase())
+        .filter(|_| lower.len() == text.len())
+        .unwrap_or(0);
+    let start = text[..at]
+        .char_indices()
+        .rev()
+        .nth(SNIPPET_CONTEXT)
+        .map_or(0, |(i, _)| i);
+    let end = text[at..]
+        .char_indices()
+        .nth(needle.chars().count() + SNIPPET_CONTEXT)
+        .map_or(text.len(), |(i, _)| at + i);
+    let line = text[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < text.len() { "…" } else { "" };
+    format!("{prefix}{line}{suffix}")
+}
+
+/// Prompts and tool calls observed since `since_ms` whose text contains `q`, ignoring case,
+/// newest first: what a prompt said, or a tool's input such as a command or a file path.
+pub async fn search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Result<Json<Value>, ApiError> {
+    let since_ms = query_int(&query, "since_ms", 0)?;
+    let q = query
+        .get("q")
+        .map(|q| q.trim().to_owned())
+        .unwrap_or_default();
+    if q.chars().count() < 2 {
+        return Err(ApiError::new(422, "Search for at least two characters."));
+    }
+    let table = live_table(&state, &headers).await?;
+    let read = async {
+        let pattern = format!("(?i){}", literal_pattern(&q));
+        let contains = |column: &str| {
+            expr::call(
+                "spql.str.contains",
+                vec![
+                    expr::col(column),
+                    expr::lit(pattern.as_str()),
+                    expr::lit(true),
+                ],
+            )
+        };
+        let filter = all([
+            since(since_ms)?,
+            expr::or(
+                all([
+                    expr::eq(expr::col("name"), expr::lit("user_prompt")),
+                    contains("prompt_text"),
+                ]),
+                all([
+                    expr::eq(expr::col("type"), expr::lit("TOOL")),
+                    contains("input"),
+                ]),
+            ),
+        ]);
+        let scan = table
+            .scan(ScanOptions {
+                columns: Some(
+                    [
+                        "session_id",
+                        "observed_time",
+                        "type",
+                        "name",
+                        "prompt_text",
+                        "input",
+                    ]
+                    .map(str::to_owned)
+                    .to_vec(),
+                ),
+                filter: Some(expression(filter)?),
+                emit: Some(Emit::TopK(TopK {
+                    k: MAX_MATCHES,
+                    keys: vec![SortKey {
+                        column: "observed_time".to_owned(),
+                        descending: Some(true),
+                        nulls_first: None,
+                    }],
+                })),
+                ..ScanOptions::default()
+            })
+            .await?;
+        let rows = read_all(scan).await?;
+        let sessions = strings(column(&rows, "session_id")?.as_ref())?;
+        let times = i64_values(column(&rows, "observed_time")?.as_ref())?;
+        let names = strings(column(&rows, "name")?.as_ref())?;
+        let prompts = strings(column(&rows, "prompt_text")?.as_ref())?;
+        let inputs = strings(column(&rows, "input")?.as_ref())?;
+        let mut matches: Vec<(i64, Value)> = (0..rows.num_rows())
+            .map(|i| {
+                let text = if prompts.is_valid(i) {
+                    prompts.value(i).to_owned()
+                } else {
+                    readable(
+                        &content(inputs.is_valid(i).then(|| inputs.value(i)))
+                            .unwrap_or_else(|| inputs.value(i).to_owned()),
+                    )
+                };
+                let at = times[i].map_or(0, |ns| ns / 1_000_000);
+                let found = json!({
+                    "sessionId": sessions.is_valid(i).then(|| sessions.value(i)),
+                    "at": at,
+                    "name": names.is_valid(i).then(|| names.value(i)),
+                    "snippet": snippet(&text, &q),
+                });
+                (at, found)
+            })
+            .collect();
+        matches.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        Ok::<_, anyhow::Error>(
+            json!({ "matches": matches.into_iter().map(|(_, m)| m).collect::<Vec<_>>() }),
+        )
+    };
+    Ok(Json(read.await.map_err(ApiError::internal)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns_match_text_literally() {
+        assert_eq!(literal_pattern("a.b(c)"), r"a\.b\(c\)");
+        assert_eq!(literal_pattern("git push -f"), r"git push \-f");
+    }
+
+    #[test]
+    fn tool_inputs_read_as_members() {
+        assert_eq!(
+            readable(r#"{"command": "git push\n--force", "timeout": 5}"#),
+            "command: git push\n--force; timeout: 5"
+        );
+        assert_eq!(readable("not json"), "not json");
+    }
+
+    #[test]
+    fn snippets_center_the_match() {
+        let text = format!("{} needle {}", "x ".repeat(200), "y ".repeat(200));
+        let cut = snippet(&text, "NEEDLE");
+        assert!(cut.starts_with('…') && cut.ends_with('…'));
+        assert!(cut.contains("needle"));
+        assert_eq!(snippet("short text", "text"), "short text");
+    }
+}

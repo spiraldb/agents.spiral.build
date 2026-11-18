@@ -2,13 +2,14 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { LiveFeed } from "../components/LiveFeed.tsx";
+import { SessionPanel } from "../components/SessionPanel.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
 import { Sparkline } from "../components/Sparkline.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
 import { BUCKET_MS, type Bucket } from "../data/liveStore.ts";
-import { clock, compact, duration } from "../format.ts";
+import { clock, compact, duration, harnessKey } from "../format.ts";
 
 /** Points in each throughput line, whatever the range. */
 const SERIES_POINTS = 30;
@@ -22,6 +23,8 @@ export function LivePage() {
   const [params, setParams] = useSearchParams();
   const range = rangeByKey(params.get("range"));
   const [pausedAt, setPausedAt] = useState<number>();
+  const [panel, setPanel] = useState<string>();
+  const closePanel = useCallback(() => setPanel(undefined), []);
 
   // A fold brings a minute of rows at once; the page shows the playhead's time, which trails the
   // clock so that each fold's rows play in at the times they happened. It keeps moving while the
@@ -87,7 +90,7 @@ export function LivePage() {
               {trail > 0 && <>, {duration(trail)} behind the clock</>}.
             </p>
           </div>
-          <RibbonLegend />
+          <RibbonLegend kinds={new Set(active.map((s) => harnessKey(s.harness)))} />
         </div>
         <LiveRibbon
           events={live.events}
@@ -97,10 +100,12 @@ export function LivePage() {
           windowMs={range.ms}
           span={range.span}
           nowLabel={nowLabel}
+          onOpen={setPanel}
         />
       </section>
 
-      <LiveFeed events={live.events} byId={live.byId} asOf={asOf} clock={playheadNow} />
+      <LiveFeed events={live.events} byId={live.byId} asOf={asOf} clock={playheadNow} onOpen={setPanel} />
+      {panel && <SessionPanel id={panel} onClose={closePanel} />}
     </div>
   );
 }

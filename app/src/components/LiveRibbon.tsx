@@ -2,7 +2,7 @@ import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, typ
 import { useNavigate } from "react-router-dom";
 
 import { countThrough, type LiveEvent, type Session } from "../data/liveStore.ts";
-import { duration, harnessKey } from "../format.ts";
+import { duration, harnessKey, type HarnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { useWidth } from "./useWidth.ts";
 
@@ -31,6 +31,9 @@ type Group = { events: LiveEvent[]; subagents: Map<string, LiveEvent[]>; bands: 
 type Lane = { session: Session; group: Group; lastAt: number; tools: number };
 /** The rows subagent bars take under a lane's baseline; more overlapping runs share them. */
 const BAND_TRACKS = 2;
+/** Turns the ribbon does not mark: a tool's result follows its call's tick, and progress rows
+    stream a running command's output. They still keep a session's lane active. */
+const UNMARKED_TURNS = new Set(["tool_result", "progress"]);
 
 /**
  * The sessions in each row, top first, given the rows before and the active lanes, most recently
@@ -67,7 +70,7 @@ function labelColumn(width: number): { isWide: boolean; width: number; chars: nu
  * (useDrift). The ribbon holds thousands of ticks, and placing them all again each second stalls
  * the page.
  */
-export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel }: {
+export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel, onOpen }: {
   events: LiveEvent[];
   byId: ReadonlyMap<string, Session>;
   now: number;
@@ -77,6 +80,8 @@ export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel 
   span: string;
   /** The axis label at the playhead. */
   nowLabel: string;
+  /** Opens a session beside the ribbon; without it, a click goes to the session's page. */
+  onOpen?: (sessionId: string) => void;
 }) {
   const navigate = useNavigate();
   const box = useRef<HTMLDivElement>(null);
@@ -181,7 +186,7 @@ export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel 
               key={session.id}
               className={`at-ribbon-lane at-harness-${harnessKey(session.harness)}`}
               style={{ transform: `translateY(${AXIS + (rows.get(session.id) ?? 0) * LANE}px)` }}
-              onClick={() => navigate(`/sessions/${encodeURIComponent(session.id)}`)}
+              onClick={() => (onOpen ? onOpen(session.id) : navigate(`/sessions/${encodeURIComponent(session.id)}`))}
             >
               <rect className="at-ribbon-hit" x={0} y={0} width={width} height={LANE} />
               <line className="at-ribbon-baseline" x1={label.width} x2={label.width + plot} y1={LANE / 2} y2={LANE / 2} />
@@ -233,9 +238,11 @@ const LaneTicks = memo(function LaneTicks({ events, bands, origin, pxPerMs }: {
           <title>{band.label}</title>
         </rect>
       ))}
-      {events.map((e) => (
-        <Tick key={String(e.rowId)} event={e} x={(e.at - origin) * pxPerMs} mid={LANE / 2} />
-      ))}
+      {events.map((e) =>
+        e.turn && UNMARKED_TURNS.has(e.turn) ? null : (
+          <Tick key={String(e.rowId)} event={e} x={(e.at - origin) * pxPerMs} mid={LANE / 2} />
+        ),
+      )}
     </g>
   );
 });
@@ -293,12 +300,14 @@ function toolCalls(events: LiveEvent[], from: number, shown: number): number {
 }
 
 /** What the ribbon's colors and marks stand for, drawn with the same classes as the ribbon. */
-export function RibbonLegend() {
-  const harnesses = [
-    ["claude", "Claude Code"],
-    ["codex", "Codex"],
-    ["other", "Other agents"],
-  ] as const;
+export function RibbonLegend({ kinds }: { kinds: ReadonlySet<HarnessKey> }) {
+  const harnesses = (
+    [
+      ["claude", "Claude Code"],
+      ["codex", "Codex"],
+      ["other", "Other agents"],
+    ] as const
+  ).filter(([kind]) => kinds.has(kind));
   return (
     <ul className="at-legend" aria-label="Legend">
       {harnesses.map(([kind, name]) => (
@@ -329,11 +338,16 @@ export function RibbonLegend() {
         <svg width={14} height={16} aria-hidden="true"><rect className="at-subagent-band" x={0} y={7} width={14} height={2} rx={1} /></svg>
         Subagent run
       </li>
+      <li>
+        <svg width={4} height={16} aria-hidden="true"><rect className="at-tick-end" x={0.5} y={0} width={3} height={16} rx={1} /></svg>
+        Session end
+      </li>
     </ul>
   );
 }
 
 function Tick({ event, x, mid }: { event: LiveEvent; x: number; mid: number }) {
+  if (event.type === "SPAN" && event.name === "session") return <rect className="at-tick-end" x={x - 1.5} y={mid - 10} width={3} height={20} rx={1} />;
   if (event.type === "TOOL") return <rect className="at-tick-tool" x={x - 1} y={mid - 8} width={2} height={16} />;
   if (event.name === "user_prompt") return <circle className="at-tick-prompt" cx={x} cy={mid} r={3.5} />;
   if (event.name === "assistant_response") return <rect className="at-tick-turn" x={x - 1} y={mid - 4} width={2} height={8} />;

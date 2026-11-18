@@ -24,6 +24,7 @@ use crate::auth::{self, Auth};
 use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::db::Store;
+use crate::insights;
 use crate::log;
 use crate::reads;
 use crate::role::ReplayerRole;
@@ -130,6 +131,8 @@ pub fn router(state: AppState) -> Router {
             get(auth::session).delete(auth::logout),
         )
         .route("/api/live/rows", get(reads::live_rows))
+        .route("/api/insights", get(insights::insights))
+        .route("/api/search", get(insights::search))
         .route(
             "/api/sessions/{session_id}/events",
             get(reads::session_events),

@@ -32,6 +32,15 @@ export function clock(at: number): string {
   return new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 }
 
+/**
+ * A model's short name: without its provider, the `claude-` prefix and a release date, so
+ * `claude-opus-4-5-20251101` reads `opus-4-5`. Claude Code's `<synthetic>` placeholder names none.
+ */
+export function modelName(model: string | undefined): string | undefined {
+  if (!model || model === "<synthetic>") return undefined;
+  return model.replace(/^.*\//, "").replace(/^claude-/, "").replace(/-\d{8}$/, "");
+}
+
 export function repoName(repo: string | undefined): string | undefined {
   return repo?.replace(/^https?:\/\/github\.com\//, "");
 }

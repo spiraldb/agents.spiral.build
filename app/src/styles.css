@@ -135,6 +135,7 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-feed time { font: 400 13px/1 var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .at-feed-session { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-body); text-decoration: none; text-underline-offset: 0.18em; transition: color 150ms var(--ease-out); }
 .at-feed-session:hover { color: var(--accent-ink); text-decoration: underline; }
+.at-feed-session .at-success { margin-right: 8px; }
 
 /* ---------- Subagents ---------- */
 /* A subagent's type before its title, wherever a subagent is named. */
@@ -162,18 +163,73 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-subagent-run a { min-width: 0; color: var(--ink); font-weight: 500; text-underline-offset: 0.18em; }
 .at-nested { background: var(--surface); }
 
+/* ---------- Outcomes ---------- */
+/* SWE-chat's success score: neutral when it is fine, the error ink when it is low. */
+.at-success { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; height: 20px; padding: 0 6px; border-radius: var(--radius-xs); background: var(--surface-shade); color: var(--ink); font: 500 13px/1 var(--font-sans); font-variant-numeric: tabular-nums; }
+.at-success.is-middle { color: var(--ink-body); }
+.at-success.is-low { background: color-mix(in srgb, var(--error-ink) 12%, transparent); color: var(--error-ink); }
+.at-outcome { display: grid; gap: 16px; padding: 16px 20px; border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.at-outcome .at-facts { margin-top: 0; }
+.at-lines-bar { display: block; width: 180px; height: 4px; margin-top: 6px; border-radius: var(--radius-full); background: linear-gradient(to right, var(--ink-body) var(--agent), var(--track) var(--agent)); }
+.at-summary { display: grid; gap: 8px; max-width: 80ch; font-size: 14px; line-height: 1.5; color: var(--ink-body); }
+.at-summary strong { font-weight: 500; color: var(--ink); }
+.at-summary ul { margin: 4px 0 0; padding-left: 20px; }
+.at-files summary { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink-body); list-style: none; cursor: pointer; }
+.at-files summary::-webkit-details-marker { display: none; }
+.at-files[open] > summary .at-disclosure { transform: none; }
+.at-files ul { margin: 8px 0 0; padding-left: 22px; columns: 2 280px; column-gap: 32px; font-size: 13px; color: var(--ink-body); }
+.at-source-link { font-size: 13px; color: var(--ink-body); text-underline-offset: 0.18em; }
+.at-tick-end { fill: var(--ink); }
+
+/* ---------- Live: a session beside the page ---------- */
+.at-panel-drawer { position: fixed; top: var(--app-topbar); right: 0; bottom: 0; z-index: 5; display: flex; flex-direction: column; width: min(760px, 100vw); border-left: 1px solid var(--edge); background: var(--surface); box-shadow: var(--shadow-big); outline: none; animation: at-slide 200ms var(--ease-out); }
+@keyframes at-slide { from { transform: translateX(24px); opacity: 0; } }
+.at-panel-drawer:focus, .at-panel-drawer:focus-visible { outline: none; }
+.at-panel-bar { display: flex; flex: none; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 16px 8px 24px; border-bottom: 1px solid var(--line); }
+.at-panel-body { flex: 1; overflow: auto; padding: 20px 24px 48px; }
+
+/* ---------- Insights: meter lists (one hue: the rows compare magnitude) ---------- */
+.at-insight-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 16px; }
+.at-panel { display: grid; align-content: start; gap: 12px; margin: 0; padding: 16px 20px; border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.at-panel figcaption { font-size: 14px; font-weight: 500; color: var(--ink); }
+.at-meters { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.at-meters li { display: grid; grid-template-columns: minmax(124px, 1.3fr) minmax(56px, 1fr) auto; align-items: center; gap: 12px; min-height: 24px; font-size: 13px; }
+.at-meter-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-body); }
+.at-meter-track { height: 8px; }
+/* A bar grows from the baseline, square there and rounded at its value. */
+.at-meter-bar { display: block; width: var(--share); min-width: 2px; height: 100%; border-radius: 0 4px 4px 0; background: var(--ink-body); }
+.at-meter-figure { min-width: 7.5em; color: var(--ink); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.at-window { display: flex; flex-direction: column; gap: 32px; transition: opacity 150ms var(--ease-out); }
+.at-window.is-stale { opacity: 0.55; }
+.at-insights-range { align-self: flex-end; }
+.at-files-table { width: 100%; }
+.at-file { max-width: 0; width: 55%; overflow: hidden; text-overflow: ellipsis; }
+.at-files-table a { color: var(--ink-body); text-underline-offset: 0.18em; }
+
+/* ---------- Search ---------- */
+.at-matches li { display: grid; grid-template-columns: 72px 120px minmax(0, 1fr); gap: 12px; align-items: baseline; padding: 10px 16px; font-size: 13px; }
+.at-matches time { font: 400 13px/1.45 var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+.at-match-body { display: grid; gap: 4px; min-width: 0; }
+.at-match-snippet { color: var(--ink); overflow-wrap: anywhere; }
+.at-match-snippet mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--ink) 14%, transparent); color: var(--ink); }
+
 /* ---------- Sessions (Toolbar, Pill, DataTable) ---------- */
 .at-search { width: min(420px, 100%); }
 .at-search:focus-within { border-color: var(--ink); }
 .at-search input { flex: 1; min-width: 0; height: 100%; padding: 0 6px 0 0; border: 0; background: transparent; color: var(--ink); font: inherit; outline: none; }
 .at-search input::placeholder { color: var(--ink-muted); }
 .at-pills { display: inline-flex; flex-wrap: wrap; gap: 8px; }
+.at-filters { display: grid; gap: 12px; }
+.at-filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.at-filter .app-input { height: var(--control-sm); max-width: 220px; font-size: 13px; cursor: pointer; -webkit-appearance: none; appearance: none; }
+.at-filter-count { margin-left: auto; }
 
 .at-table-scroll { overflow-x: auto; }
 .at-sessions { width: 100%; }
 /* A width with max-width 0 lets the title cell take its share and ellipsize, rather than widen the
    table past the page. */
-.at-sessions td.is-name { width: 42%; max-width: 0; }
+.at-sessions td.is-name { width: 36%; min-width: 300px; max-width: 0; }
+.at-sessions .at-title-line { overflow: hidden; }
 .at-sessions th { position: sticky; top: 0; z-index: 1; border-bottom: 0; background: var(--surface); box-shadow: inset 0 -1px 0 var(--line); }
 .at-sessions tbody tr { cursor: pointer; transition: background-color 150ms var(--ease-out); }
 .at-sessions tbody tr:focus-visible { outline-offset: -2px; }
@@ -194,6 +250,16 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-loading { display: inline-flex; align-items: center; gap: 8px; }
 
 .at-transcript-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 24px; }
+.at-transcript-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+/* A replay's controls: the slider takes the room, styled as the replayer's rate slider. */
+.at-replay { position: sticky; top: 0; z-index: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 8px 12px; border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.at-replay input[type="range"] { --fill-ink: var(--control-inverted); --track: color-mix(in srgb, var(--ink) 14%, transparent); flex: 1 1 200px; height: 20px; margin: 0; background: transparent; cursor: pointer; -webkit-appearance: none; appearance: none; }
+.at-replay input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: var(--radius-full); background: linear-gradient(to right, var(--fill-ink) var(--fill), var(--track) var(--fill)); }
+.at-replay input[type="range"]::-webkit-slider-thumb { width: 14px; height: 14px; margin-top: -5px; border: 2px solid var(--surface-raised); border-radius: 50%; background: var(--fill-ink); -webkit-appearance: none; appearance: none; }
+.at-replay input[type="range"]::-moz-range-track { height: 4px; border-radius: var(--radius-full); background: var(--track); }
+.at-replay input[type="range"]::-moz-range-progress { height: 4px; border-radius: var(--radius-full); background: var(--fill-ink); }
+.at-replay input[type="range"]:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 4px; }
+.at-replay-time { font-size: 13px; color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .at-check { font-size: 13px; color: var(--ink-body); }
 .at-check:has(input:checked) .app-box { border-color: var(--control-inverted); background: var(--control-inverted); }
 .at-check:has(input:checked) .app-box svg { opacity: 1; }
@@ -203,6 +269,9 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-t-row time { font: 400 13px/1.45 var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .at-t-row.is-other .at-event-name { font-weight: 400; color: var(--ink-muted); }
 .at-t-row.is-prompt { background: var(--at-row-wash); }
+/* Marks in the conversation: a compaction's summary, or a prompt queued while the agent worked. */
+.at-t-row.is-marker .at-event-name { font-weight: 400; color: var(--ink-muted); }
+.at-marker-text { min-width: 0; color: var(--ink-body); font-style: italic; overflow-wrap: anywhere; }
 .at-t-row.is-prompt summary { font-weight: 500; color: var(--ink); }
 .at-t-row details { min-width: 0; }
 .at-t-row summary { display: flex; align-items: baseline; gap: 6px; border-radius: var(--radius-xs); color: var(--ink-body); list-style: none; cursor: pointer; }
@@ -211,6 +280,12 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-t-row details[open] > summary .at-disclosure { transform: none; }
 .at-preview { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .at-t-row details[open] .at-preview { white-space: normal; overflow-wrap: anywhere; }
+/* A tool call's row: how long the tool took and whether it failed, then its input and result. */
+.at-tool-meta { display: inline-flex; flex: none; align-items: baseline; gap: 8px; margin-left: auto; padding-left: 12px; font-size: 12px; color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.at-failed { font-weight: 500; color: var(--error-ink); }
+.at-t-row.is-failed .at-event-name { color: var(--error-ink); }
+.at-io-label { margin: 10px 0 0; font-size: 12px; font-weight: 500; color: var(--ink-muted); }
+.at-io .at-io-label + pre { margin-top: 4px; }
 .at-t-row pre { max-height: 360px; margin: 8px 0 2px; padding: 10px 12px; overflow: auto; border-radius: var(--radius-xs); background: var(--surface-shade); color: var(--ink-body); font: 400 13px/1.6 var(--font-mono); white-space: pre-wrap; word-break: break-word; }
 [data-theme="dark"] .at-t-row pre { background: color-mix(in srgb, var(--ink) 5%, var(--surface-raised)); }
 
@@ -235,6 +310,9 @@ h1, h2, p, dl, dd, figure { margin: 0; }
   .at-feed-session { grid-column: 2; }
   .at-t-row { grid-template-columns: 64px minmax(0, 1fr); padding: 8px 12px; }
   .at-t-row details, .at-t-body { grid-column: 1 / -1; }
+  .at-matches li { grid-template-columns: 64px minmax(0, 1fr); }
+  .at-match-body { grid-column: 1 / -1; }
+  .at-insight-grid { grid-template-columns: minmax(0, 1fr); }
   .at-subagents li { grid-template-columns: minmax(0, 1fr) auto; }
   .at-subagent-track { grid-column: 1 / -1; grid-row: 2; }
 }
@@ -242,8 +320,9 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   .at-disclosure, .at-ribbon-hit, .at-ribbon-lane, .at-feed-session, .at-back, .at-sessions tbody tr,
   .at-subagent-name, .at-subagent-toggle, .at-subagent-toggle .app-icon-sm,
+  .at-window,
   .at-rate input[type="range"]::-webkit-slider-thumb { transition: none; }
-  .at-ribbon-lane { animation: none; }
+  .at-ribbon-lane, .at-panel-drawer { animation: none; }
   .at-time-live { transition: none; }
 }
 

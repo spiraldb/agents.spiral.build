@@ -15,6 +15,8 @@ mod config;
 mod control;
 mod db;
 mod engine;
+mod insights;
+mod outcomes;
 mod platform;
 mod reads;
 mod role;

@@ -15,6 +15,28 @@ export interface TraceEvent {
 
 type Columns = Record<string, unknown[]>;
 
+/** A session's whole outcome, from the span SWE-chat writes when it ends. */
+export interface SessionOutcome {
+  endedAt: number | null;
+  success: number | null;
+  persona: string | null;
+  agentShare: number | null;
+  agentLines: number | null;
+  humanLines: number | null;
+  committedLines: number | null;
+  files: string[];
+  branch: string | null;
+  prompts: number | null;
+  toolCalls: number | null;
+  checkpoints: number | null;
+  intent: string | null;
+  summary: string | null;
+  friction: string[];
+  openItems: string[];
+  /** The session's transcript on Hugging Face. */
+  source: string | null;
+}
+
 const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
 
 /**
@@ -26,9 +48,9 @@ export async function loadSessionEvents(
   sessionId: string,
   after: number | undefined,
   signal?: AbortSignal,
-): Promise<{ events: TraceEvent[]; through: number | undefined }> {
+): Promise<{ events: TraceEvent[]; through: number | undefined; outcome?: SessionOutcome }> {
   const query = after === undefined ? "" : `?after=${after}`;
-  const result = await api<{ events: Columns; through: number | null }>(
+  const result = await api<{ events: Columns; through: number | null; outcome: SessionOutcome | null }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/events${query}`,
     { signal },
   );
@@ -43,7 +65,7 @@ export async function loadSessionEvents(
     input: content(text(c.input[i])),
     output: content(text(c.output[i])),
   }));
-  return { events, through: result.through ?? after };
+  return { events, through: result.through ?? after, outcome: result.outcome ?? undefined };
 }
 
 /** The session of the subagent a `Task` call started, in session `sessionId`. */
@@ -51,9 +73,56 @@ export function subagentOf(sessionId: string, event: TraceEvent): string | undef
   return event.type === "TOOL" && event.name === "Task" && event.correlationId ? `${sessionId}:${event.correlationId}` : undefined;
 }
 
-/** Prompts, model turns and tool calls; everything else is harness bookkeeping. */
+/** A transcript row: an event, and for a tool call, its result once it has arrived. */
+export interface Step {
+  event: TraceEvent;
+  result?: TraceEvent;
+}
+
+/**
+ * `events` as transcript rows: each tool call with its result, which `correlationId` pairs with
+ * it, and every other event `keep` selects. A paired result shows with its call, not on its own.
+ */
+export function steps(events: readonly TraceEvent[], keep: (event: TraceEvent) => boolean): Step[] {
+  const calls = new Set(events.filter((e) => e.type === "TOOL" && e.correlationId).map((e) => e.correlationId));
+  const results = new Map<string, TraceEvent>();
+  for (const e of events) if (e.type !== "TOOL" && e.correlationId && calls.has(e.correlationId)) results.set(e.correlationId, e);
+  const rows: Step[] = [];
+  for (const e of events) {
+    if (e.type !== "TOOL" && e.correlationId && calls.has(e.correlationId)) continue;
+    if (!keep(e)) continue;
+    rows.push({ event: e, result: e.type === "TOOL" && e.correlationId ? results.get(e.correlationId) : undefined });
+  }
+  return rows;
+}
+
+/** Whether a tool's result reports a failure: a tool error, or a command's nonzero exit code. */
+export function isFailure(result: TraceEvent | undefined): boolean {
+  const output = result?.output ?? result?.input;
+  return output !== undefined && (output.startsWith("<tool_use_error>") || /^Exit code [1-9]/.test(output));
+}
+
+/**
+ * What a marker event says, for the two kinds of harness event a transcript marks: Claude Code's
+ * summary of a compacted stretch of the conversation, and a prompt the user queued while the agent
+ * was working.
+ */
+export function markerText(event: TraceEvent): { label: string; text: string } | undefined {
+  if (event.name !== "summary" && event.name !== "queue_operation") return undefined;
+  let entry: { summary?: unknown; operation?: unknown; content?: unknown } = {};
+  try {
+    entry = JSON.parse(event.output ?? "{}") as typeof entry;
+  } catch {
+    return undefined;
+  }
+  if (event.name === "summary" && typeof entry.summary === "string") return { label: "context summary", text: entry.summary };
+  if (entry.operation === "enqueue" && typeof entry.content === "string") return { label: "queued prompt", text: entry.content };
+  return undefined;
+}
+
+/** Prompts, model turns, tool calls and marked harness events; the rest is harness bookkeeping. */
 export function isConversation(event: TraceEvent): boolean {
-  return event.type === "TOOL" || event.name === "user_prompt" || event.name === "assistant_response";
+  return event.type === "TOOL" || event.name === "user_prompt" || event.name === "assistant_response" || markerText(event) !== undefined;
 }
 
 /** The `content` of a payload's JSON text, or the text itself when it is not that shape. */

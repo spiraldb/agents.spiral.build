@@ -47,7 +47,18 @@ and return JSON columns:
 - `GET /api/live/rows?after=&version=&since_ms=`: what `observations_live` gained after a row ID,
   unless its version is unchanged: one aggregate per session, the prompt and title rows, and the
   rows of a recent window;
-- `GET /api/sessions/{id}/events?after=`: one session's rows, found through the bloom filter.
+- `GET /api/sessions/{id}/events?after=`: one session's rows, found through the bloom filter, and
+  the session's outcome once it has ended;
+- `GET /api/insights?since_ms=`: tool calls and failures per tool, Bash commands by kind, prompts
+  by intent and pushback, and the most-touched files, for the rows observed since a time. The
+  scan reads SWE-chat's JSON fields with `spql.json.get` and counts groups, so only counts leave
+  ScanDAL;
+- `GET /api/search?q=&since_ms=`: the newest prompts and tool calls whose text contains `q`,
+  matched by `spql.str.contains` in the scan.
+
+`/api/live/rows` also returns the outcome of each session that ended: SWE-chat writes a
+`session` span when a session ends, with its success score, the user's persona and the agent's
+share of the committed lines in `attributes`.
 
 **Controls.** `GET /api/replayer` returns the settings and status: running or stopped, whether a
 backend holds the replay, the last batch and the rows ingested in the last minute. `PUT

@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { countThrough, type LiveEvent, type Session } from "../data/liveStore.ts";
 import { clock as clockTime, compact, harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
+import { SuccessScore } from "./Outcome.tsx";
 import { SubagentTag } from "./Subagents.tsx";
 import { useWidth } from "./useWidth.ts";
 
@@ -18,9 +19,10 @@ const GLIDE_MS = 160;
     readable pace. */
 const SLOT_MS = 250;
 
-/** How much an event says about the work: a prompt most, then a tool call, which names what the
-    agent did, then a model turn. Harness bookkeeping is not shown. */
+/** How much an event says about the work: a session's end most, then a prompt, then a tool call,
+    which names what the agent did, then a model turn. Harness bookkeeping is not shown. */
 function interest(e: LiveEvent): number {
+  if (e.type === "SPAN" && e.name === "session") return 4;
   if (e.name === "user_prompt") return 3;
   if (e.type === "TOOL") return 2;
   return e.name === "assistant_response" ? 1 : 0;
@@ -50,12 +52,14 @@ function sample(events: readonly LiveEvent[]): LiveEvent[] {
  * the rows below glide down to make room. The list holds still while the pointer or the focus is
  * on it, so a row can be clicked.
  */
-export function LiveFeed({ events, byId, asOf, clock }: {
+export function LiveFeed({ events, byId, asOf, clock, onOpen }: {
   events: LiveEvent[];
   byId: ReadonlyMap<string, Session>;
   /** The playhead at this render. */
   asOf: number;
   clock: () => number;
+  /** Opens a session beside the list; a modified click still follows the link. */
+  onOpen?: (sessionId: string) => void;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLOListElement>(null);
@@ -88,8 +92,8 @@ export function LiveFeed({ events, byId, asOf, clock }: {
         <div>
           <h2 className="a-section">Latest events</h2>
           <p className="at-section-copy">
-            Prompts, tool calls and model turns, newest first, at most four a second: when more arrive, it shows a sample,
-            prompts first, then tool calls. The list holds still while you point at it.
+            Sessions ending, prompts, tool calls and model turns, newest first, at most four a second: when more arrive, it
+            shows a sample, in that order of preference. The list holds still while you point at it.
           </p>
         </div>
         {heldAt !== undefined && (
@@ -130,10 +134,19 @@ export function LiveFeed({ events, byId, asOf, clock }: {
                 <time>{clockTime(e.at)}</time>
                 <span className="at-event-name">
                   <span className="at-swatch" aria-hidden="true" />
-                  {e.type === "TOOL" ? e.name : e.name.replace(/_/g, " ")}
+                  {e.type === "TOOL" ? e.name : e.type === "SPAN" ? "session ended" : e.name.replace(/_/g, " ")}
                 </span>
-                <Link to={`/sessions/${encodeURIComponent(e.sessionId)}`} className="at-feed-session">
+                <Link
+                  to={`/sessions/${encodeURIComponent(e.sessionId)}`}
+                  className="at-feed-session"
+                  onClick={(click) => {
+                    if (!onOpen || click.metaKey || click.ctrlKey || click.shiftKey || click.button !== 0) return;
+                    click.preventDefault();
+                    onOpen(e.sessionId);
+                  }}
+                >
                   {session?.parentId && <SubagentTag session={session} />}
+                  {e.type === "SPAN" && session?.outcome?.success !== undefined && <SuccessScore score={session.outcome.success} />}
                   {session ? sessionTitle(session) : e.sessionId}
                 </Link>
               </li>

@@ -20,6 +20,10 @@ export interface Session {
   harness?: string;
   model?: string;
   repo?: string;
+  /** The SWE-chat user who ran the session. */
+  user?: string;
+  /** SWE-chat's verdict, once the session has ended. */
+  outcome?: Outcome;
   aiTitle?: string;
   firstPrompt?: string;
   firstSeen: number;
@@ -29,6 +33,16 @@ export interface Session {
   llmTurns: number;
   tokensIn: number;
   tokensOut: number;
+}
+
+/** What SWE-chat says a session came to, from the span it writes when the session ends. */
+export interface Outcome {
+  endedAt?: number;
+  /** SWE-chat's success score, 0 to 100. */
+  success?: number;
+  persona?: string;
+  /** The share of the session's committed lines the agent wrote, 0 to 100. */
+  agentShare?: number;
 }
 
 export interface Bucket {
@@ -45,6 +59,8 @@ export interface LiveEvent {
   at: number;
   type: string;
   name: string;
+  /** SWE-chat's turn type, such as `tool_use`, `tool_result` or `progress`. */
+  turn?: string;
 }
 
 export interface LiveSnapshot {
@@ -96,7 +112,7 @@ export function countThrough(events: readonly LiveEvent[], at: number): number {
 type LiveRows =
   | { version: string; unchanged: true }
   | { version: string; newestRow: null }
-  | { version: string; newestRow: number; sessions: Columns; texts: Columns; events: Columns };
+  | { version: string; newestRow: number; sessions: Columns; texts: Columns; events: Columns; outcomes: Columns };
 
 const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
 const num = (value: unknown): number => (typeof value === "number" ? value : 0);
@@ -198,6 +214,7 @@ export class LiveStore {
       added = this.addSessions(rows.sessions);
       this.addTexts(rows.texts);
       this.addEvents(rows.events);
+      this.addOutcomes(rows.outcomes);
       this.nextRow = rows.newestRow + 1;
     }
     const firstRead = this.firstRead;
@@ -231,6 +248,7 @@ export class LiveStore {
       const named = text(c.harness[i]);
       if (named !== "unknown") s.harness ??= named;
       s.repo ??= text(c.repo_id[i]);
+      s.user ??= text(c.user_id?.[i]);
       s.model = text(c.model[i]) ?? s.model;
       s.firstSeen = Math.min(s.firstSeen, seenFirst);
       s.lastSeen = Math.max(s.lastSeen, seenLast);
@@ -264,6 +282,17 @@ export class LiveStore {
     }
   }
 
+  /** Gives sessions that ended their outcome. */
+  private addOutcomes(c: Columns | undefined): void {
+    const ids = c?.session_id ?? [];
+    for (let i = 0; i < ids.length; i++) {
+      const s = this.sessions.get(text(ids[i]) ?? "");
+      if (!s || !c) continue;
+      const value = (column: string) => (typeof c[column][i] === "number" ? (c[column][i] as number) : undefined);
+      s.outcome = { endedAt: value("ended_at"), success: value("success"), persona: text(c.persona[i]), agentShare: value("agent_share") };
+    }
+  }
+
   /** Adds the new rows the store keeps to the throughput buckets and the events. */
   private addEvents(c: Columns): void {
     const cutoff = this.cutoff();
@@ -282,7 +311,7 @@ export class LiveStore {
       bucket.toolCalls += c.type[i] === "TOOL" ? 1 : 0;
       bucket.tokens += num(c.input_tokens[i]) + num(c.output_tokens[i]);
       this.buckets.set(start, bucket);
-      added.push({ rowId, sessionId: id, at: when, type: text(c.type[i]) ?? "", name: text(c.name[i]) ?? "" });
+      added.push({ rowId, sessionId: id, at: when, type: text(c.type[i]) ?? "", name: text(c.name[i]) ?? "", turn: text(c.event_name?.[i]) });
     }
     // In time order: a fold numbers its rows in the table's sort order, by session.
     this.events = this.events.concat(added).filter((e) => e.at >= cutoff).sort((a, b) => a.at - b.at);

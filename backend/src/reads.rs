@@ -29,6 +29,7 @@ use spiral::expr::{self, Expr};
 use spiral::{Expression, NamedExpression, ScanOptions, Table};
 
 use crate::arrow_util::{column, read_all, row_ids, without};
+use crate::outcomes::{outcomes, session_outcome};
 use crate::platform::{BRANCH, LIVE};
 use crate::server::{ApiError, AppState, query_int};
 
@@ -110,15 +111,15 @@ fn json_values(array: &dyn Array) -> Result<Vec<Value>> {
     })
 }
 
-fn expression(tree: Expr) -> Result<Expression> {
+pub(crate) fn expression(tree: Expr) -> Result<Expression> {
     Expression::try_from(tree).map_err(|error| anyhow!("{error}"))
 }
 
-fn named(name: &str, tree: Expr) -> Result<NamedExpression> {
+pub(crate) fn named(name: &str, tree: Expr) -> Result<NamedExpression> {
     Ok(NamedExpression::new(name, expression(tree)?))
 }
 
-fn top_by(column: &str, descending: bool) -> Emit {
+pub(crate) fn top_by(column: &str, descending: bool) -> Emit {
     Emit::TopK(TopK {
         k: 1,
         keys: vec![SortKey {
@@ -131,7 +132,7 @@ fn top_by(column: &str, descending: bool) -> Emit {
 
 /// A non-null nanosecond timestamp literal, which `spiral::expr` has no builder for: the Vortex
 /// `vortex.timestamp` extension over `i64`, with no time zone.
-fn timestamp_literal(nanos: i64) -> Result<Expr> {
+pub(crate) fn timestamp_literal(nanos: i64) -> Result<Expr> {
     #[derive(Clone, PartialEq, prost::Message)]
     struct ExprProto {
         #[prost(string, tag = "1")]
@@ -240,6 +241,7 @@ async fn sessions(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
         named("service_name", expr::col("service_name"))?,
         named("provided_model_name", expr::col("provided_model_name"))?,
         named("repo_id", expr::col("repo_id"))?,
+        named("user_id", expr::col("user_id"))?,
         named("observed_time", expr::col("observed_time"))?,
         named("is_tool", expr::eq(expr::col("type"), expr::lit("TOOL")))?,
         named(
@@ -276,6 +278,7 @@ async fn sessions(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
         aggregate("harness", AggregateFunction::Min, "service_name"),
         aggregate("model", AggregateFunction::Max, "provided_model_name"),
         aggregate("repo_id", AggregateFunction::Max, "repo_id"),
+        aggregate("user_id", AggregateFunction::Max, "user_id"),
         aggregate(
             "first_observed_time",
             AggregateFunction::Min,
@@ -352,6 +355,7 @@ async fn recent(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<Record
                     "observed_time",
                     "type",
                     "name",
+                    "event_name",
                     "input_tokens",
                     "output_tokens",
                 ]
@@ -367,7 +371,7 @@ async fn recent(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<Record
     read_all(scan).await
 }
 
-async fn live_table(state: &AppState, headers: &HeaderMap) -> Result<Table, ApiError> {
+pub(crate) async fn live_table(state: &AppState, headers: &HeaderMap) -> Result<Table, ApiError> {
     let caller = state.auth.caller(headers)?;
     let client = state.auth.client(&caller)?;
     let project = client
@@ -400,10 +404,11 @@ pub async fn live_rows(
         return Ok(Json(json!({"version": version_id, "newestRow": null})));
     };
     let rows = after..newest + 1;
-    let (sessions, texts, events) = tokio::try_join!(
+    let (sessions, texts, events, outcomes) = tokio::try_join!(
         sessions(&table, rows.clone()),
         texts(&table, rows.clone()),
-        recent(&table, rows, since_ms),
+        recent(&table, rows.clone(), since_ms),
+        outcomes(&table, rows),
     )
     .map_err(ApiError::internal)?;
     Ok(Json(json!({
@@ -412,6 +417,7 @@ pub async fn live_rows(
         "sessions": json_columns(&sessions).map_err(ApiError::internal)?,
         "texts": json_columns(&texts).map_err(ApiError::internal)?,
         "events": json_columns(&events).map_err(ApiError::internal)?,
+        "outcomes": outcomes,
     })))
 }
 
@@ -451,12 +457,16 @@ pub async fn session_events(
                 ..ScanOptions::default()
             })
             .await?;
-        let rows = read_all(scan).await?;
+        let (rows, outcome) = tokio::try_join!(
+            read_all(scan),
+            session_outcome(&table, &session_id, (after + 1).max(0) as u64..u64::MAX),
+        )?;
         let ids = arrow_cast::cast(column(&rows, ROW_ID)?, &DataType::UInt64)?;
         let through = arrow_arith_max(ids.as_primitive::<UInt64Type>());
         Ok::<_, anyhow::Error>(json!({
             "events": json_columns(&without(&rows, ROW_ID)?)?,
             "through": through,
+            "outcome": outcome,
         }))
     };
     Ok(Json(read.await.map_err(ApiError::internal)?))

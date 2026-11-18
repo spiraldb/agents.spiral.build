@@ -5,7 +5,9 @@ import { Lockup } from "./components/Lockup.tsx";
 import { ThemeSwitch } from "./components/ThemeSwitch.tsx";
 import { LiveProvider, useLive, useNow } from "./data/live.tsx";
 import { ago } from "./format.ts";
+import { InsightsPage } from "./pages/InsightsPage.tsx";
 import { LivePage } from "./pages/LivePage.tsx";
+import { SearchPage } from "./pages/SearchPage.tsx";
 import { SessionPage } from "./pages/SessionPage.tsx";
 import { SessionsPage } from "./pages/SessionsPage.tsx";
 import { session, useSession } from "./spiral/session.ts";
@@ -60,6 +62,8 @@ function Shell({ project }: { project: string }) {
       <nav className="app-sidebar" aria-label="Main">
         <NavRow to="/live" icon="offline_bolt">Live</NavRow>
         <NavRow to="/sessions" icon="view_list">Sessions</NavRow>
+        <NavRow to="/insights" icon="bar_chart">Insights</NavRow>
+        <NavRow to="/search" icon="search">Search</NavRow>
         <IngestStatus project={project} />
       </nav>
       <main className="app-main">
@@ -68,6 +72,8 @@ function Shell({ project }: { project: string }) {
           <Route path="/live" element={<LivePage />} />
           <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/sessions/:id" element={<SessionPage />} />
+          <Route path="/insights" element={<InsightsPage />} />
+          <Route path="/search" element={<SearchPage />} />
         </Routes>
       </main>
     </div>
