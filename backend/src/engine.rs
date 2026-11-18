@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use spiral::{Client, ScanOptions, Table};
 
-use crate::arrow_util::{batch_bytes, column, i64_values, read_all, strings, without};
+use crate::arrow_util::{batch_bytes, column, i64_values, read_compact, strings, without};
 use crate::platform::{BRANCH, REPLAY};
 use crate::subagents::{Children, Spawns, as_child_sessions};
 
@@ -75,7 +75,10 @@ const ROW_BYTES_GUESS: usize = 8 << 10;
 /// The most a batch may hold: ScanDAL takes at most 128 MiB in one segment.
 const SEGMENT_BYTES: usize = 100 << 20;
 /// Splits a batch's read takes at once; its row ranges spread over the whole table.
-const READ_STREAMS: usize = 16;
+const READ_STREAMS: usize = 4;
+/// What the scans that open the replay buffer ahead of the batch they deliver, not the SDK's
+/// default gibibyte: they read the whole table, and the replayer's memory is small.
+const OPEN_READ_AHEAD: u64 = 64 << 20;
 /// How long a lane that stops starting sessions plays those it started: 84% of sessions last less
 /// in all. Its reads end with it, so a lower count soon reads less.
 const DRAIN_NS: i64 = 3_600_000_000_000;
@@ -370,6 +373,11 @@ impl Replay {
         })
     }
 
+    /// How many rows the replay table holds.
+    pub fn rows(&self) -> usize {
+        self.layout.times.len()
+    }
+
     /// Where the last batch's time went.
     pub fn timings(&self) -> BatchTimings {
         self.timings
@@ -538,7 +546,7 @@ impl Replay {
                 ..ScanOptions::default()
             })
             .await?;
-        let batch = read_all(scan).await?;
+        let batch = read_compact(scan).await?;
         if batch.num_rows() as u64 != wanted {
             bail!("{REPLAY} returned {} of {wanted} rows", batch.num_rows());
         }
@@ -625,11 +633,17 @@ async fn read_layout(table: &Table) -> Result<Layout> {
         .scan(ScanOptions {
             columns: Some(vec!["observed_time".to_owned(), SESSION_START.to_owned()]),
             row_id_column: Some(ROW_ID.to_owned()),
+            read_ahead_bytes: Some(OPEN_READ_AHEAD),
             ..ScanOptions::default()
         })
         .await?;
+    let rows: u64 = scan
+        .splits()
+        .iter()
+        .map(|split| split.rows.end - split.rows.start)
+        .sum();
     let mut stream = scan.into_stream();
-    let mut times: Vec<i64> = Vec::new();
+    let mut times: Vec<i64> = Vec::with_capacity(rows as usize);
     let mut sessions: HashMap<i64, i64> = HashMap::new();
     while let Some(batch) = stream.try_next().await? {
         let ids = i64_values(column(&batch, ROW_ID)?.as_ref())?;

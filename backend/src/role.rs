@@ -30,7 +30,8 @@ use crate::db::{Lease, Store};
 use crate::engine::{FoldStatus, Replay, ReplayState, now_ns};
 use crate::log;
 use crate::platform::{
-    BRANCH, LIVE, drain, embedded_installation_client, folded_since, main_head, newest_batch,
+    BRANCH, LIVE, REPLAY, drain, embedded_installation_client, folded_since, main_head,
+    newest_batch,
 };
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 
@@ -42,6 +43,17 @@ const FOLD_CHECK: Duration = Duration::from_secs(15);
 pub struct ReplayerRole {
     config: Arc<Config>,
     store: Store,
+}
+
+/// The process's resident memory in MB, where Linux reports it: what Cloud Run's limit counts.
+fn resident_mb() -> String {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|statm| statm.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or_else(
+            || "?".to_owned(),
+            |pages| (pages * 4096 / 1_000_000).to_string(),
+        )
 }
 
 /// Waits `duration` unless the role is stopping; returns whether it is.
@@ -179,6 +191,11 @@ impl ReplayerRole {
             config.backfill_ns,
         )
         .await?;
+        log!(
+            "replayer: opened {REPLAY}: {} rows; {} MB resident",
+            replay.rows(),
+            resident_mb()
+        );
         // One handle for the whole run, so its segments come from one writer, numbered in order.
         let table = client.project(project)?.table(BRANCH, LIVE).await?;
         let schema = table.schema().await?;
@@ -261,7 +278,8 @@ impl ReplayerRole {
                 let took = replay.timings();
                 log!(
                     "replayer: batch {}: {} rows ({:.1} MB) from {} lanes, ingested in {:.2}s \
-                     (segment {} of writer {writer}); plan {:.2}s, read {:.2}s, shape {:.2}s; {:.1}s behind",
+                     (segment {} of writer {writer}); plan {:.2}s, read {:.2}s, shape {:.2}s; {:.1}s behind; \
+                     {} MB resident",
                     next.batch_seq,
                     rows.num_rows(),
                     took.bytes as f64 / 1e6,
@@ -272,6 +290,7 @@ impl ReplayerRole {
                     took.read.as_secs_f64(),
                     took.shape.as_secs_f64(),
                     took.behind.as_secs_f64(),
+                    resident_mb(),
                 );
                 *state = Some(next);
             }

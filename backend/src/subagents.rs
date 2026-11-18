@@ -53,6 +53,8 @@ impl Spawns {
                         .to_vec(),
                 ),
                 filter: Some(Expression::try_from(filter).map_err(|error| anyhow!("{error}"))?),
+                // It reads the whole source; the default gibibyte ahead would outgrow the replayer.
+                read_ahead_bytes: Some(64 << 20),
                 ..ScanOptions::default()
             })
             .await?;
