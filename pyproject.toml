@@ -1,10 +1,11 @@
 [project]
 name = "agent-traces"
 version = "0.1.0"
-description = "Operator scripts of Agent Traces: copy the replay source and register the Application."
+description = "Operator scripts of Agent Traces: copy the replay source, lay it out in replay order and register the Application."
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=50.0.2",
+    "duckdb>=1.3",
     "pyarrow>=19",
     "spiral-sdk>=0.16.67",
 ]
@@ -20,4 +21,4 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
 # The scripts import their sibling modules from backend/ by name.
-known-first-party = ["copy_source", "register_app", "settings", "slices"]
+known-first-party = ["build_replay", "copy_source", "register_app", "settings", "slices"]

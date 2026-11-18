@@ -274,11 +274,10 @@ pub fn as_child_sessions(rows: &RecordBatch, spawns: &Spawns) -> Result<Children
     let sessions = strings(column(rows, "session_id")?.as_ref())?;
     let sources = strings(column(rows, "source_session_id")?.as_ref())?;
     let attributes = strings(column(rows, "attributes")?.as_ref())?;
-    let passes = i64_values(column(rows, "replay_pass")?.as_ref())?;
 
     let mut titles = vec![None; count];
     let mut children: Vec<Option<Child>> = Vec::with_capacity(count);
-    for i in 0..count {
+    for (i, title) in titles.iter_mut().enumerate() {
         let is_progress = names.is_valid(i) && names.value(i) == "progress";
         let output = (is_progress && outputs.is_valid(i)).then(|| outputs.value(i));
         // Most progress rows stream a command's output; only parse the subagents'.
@@ -290,8 +289,11 @@ pub fn as_child_sessions(rows: &RecordBatch, spawns: &Spawns) -> Result<Children
             continue;
         };
         let parent = sessions.value(i);
-        let suffix = passes[i]
-            .map(|pass| format!("~r{pass}"))
+        // What the replay appended to the source's IDs for this row's lane and loop.
+        let suffix = sources
+            .is_valid(i)
+            .then(|| parent.strip_prefix(sources.value(i)))
+            .flatten()
             .unwrap_or_default();
         let replayed = |id: &str| format!("{id}{suffix}");
         let spawn = sources
@@ -299,7 +301,7 @@ pub fn as_child_sessions(rows: &RecordBatch, spawns: &Spawns) -> Result<Children
             .then(|| spawns.get(sources.value(i), &message.call))
             .flatten();
         if matches!(message.step, Step::Prompt { .. }) {
-            titles[i] = spawn.and_then(|spawn| spawn.description.clone());
+            *title = spawn.and_then(|spawn| spawn.description.clone());
         }
         let agent_type = spawn.and_then(|spawn| spawn.agent_type.clone());
         let step = StepRow::of(message.step, &message.call, replayed);

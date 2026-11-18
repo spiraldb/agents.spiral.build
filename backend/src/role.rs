@@ -224,8 +224,8 @@ impl ReplayerRole {
         let config = &self.config;
         let project = &config.platform.project;
         let interval = Duration::from_secs_f64(config.interval_seconds);
-        // The schedule settings the replay runs with; None until it (re)starts.
-        let mut applied: Option<(f64, f64)> = None;
+        // The rate the replay runs at; None until it (re)starts.
+        let mut applied: Option<f64> = None;
         while !*stopping.borrow() {
             let tick = Instant::now();
             lease.check().await?;
@@ -235,15 +235,14 @@ impl ReplayerRole {
                 wait(stopping, interval).await;
                 continue;
             }
-            if applied != Some(settings.schedule()) {
+            if applied != Some(settings.sessions_per_minute) {
                 replay.start(
                     state.as_ref(),
-                    60e9 / settings.sessions_per_minute,
-                    (settings.realtime_minutes * 60e9) as i64,
+                    settings.sessions_per_minute,
                     now_ns(),
                     applied.is_none(),
                 );
-                applied = Some(settings.schedule());
+                applied = Some(settings.sessions_per_minute);
             }
             while !*stopping.borrow() {
                 let Some((rows, mut next)) = replay
@@ -261,18 +260,18 @@ impl ReplayerRole {
                 let writer: String = segment.writer.to_string().chars().take(13).collect();
                 let took = replay.timings();
                 log!(
-                    "replayer: batch {}: {} rows ({:.1} MB) in pass {}, ingested in {:.2}s \
-                     (segment {} of writer {writer}); reach {:.2}s, read {:.2}s, shape {:.2}s; {} rows wait",
+                    "replayer: batch {}: {} rows ({:.1} MB) from {} lanes, ingested in {:.2}s \
+                     (segment {} of writer {writer}); plan {:.2}s, read {:.2}s, shape {:.2}s; {:.1}s behind",
                     next.batch_seq,
                     rows.num_rows(),
                     took.bytes as f64 / 1e6,
-                    next.replay_pass,
+                    took.lanes,
                     started.elapsed().as_secs_f64(),
                     segment.sequence.0,
-                    took.reach.as_secs_f64(),
+                    took.plan.as_secs_f64(),
                     took.read.as_secs_f64(),
                     took.shape.as_secs_f64(),
-                    took.waiting,
+                    took.behind.as_secs_f64(),
                 );
                 *state = Some(next);
             }

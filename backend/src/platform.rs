@@ -23,9 +23,10 @@ use crate::arrow_util::{column, read_all, row_ids};
 use crate::config::Platform;
 use crate::log;
 
-/// The replay source: SWE-chat's sessions in arrival order, and each session's first and last time.
+/// SWE-chat's sessions in arrival order, whose columns the live table takes.
 pub const SOURCE: &str = "observations_by_arrival";
-pub const WINDOWS: &str = "session_windows";
+/// The source in the order the replay plays it, which `build_replay.py` builds from `SOURCE`.
+pub const REPLAY: &str = "observations_replay";
 /// The table the replayer ingests into.
 pub const LIVE: &str = "observations_live";
 /// Folds append only to `main`.

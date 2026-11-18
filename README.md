@@ -7,8 +7,9 @@ and lets its operators start, stop and pace the replay.
   serves the app's reads with each user's own credential, stores the replayer's settings and
   state in PostgreSQL, and runs the replayer, which turns the
   [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code and Codex sessions
-  into a stream that never stops. Two Python scripts beside it prepare a stack: `copy_source.py`
-  copies the replay source and `register_app.py` registers the Application.
+  into a stream that never stops. Python scripts beside it prepare a stack: `copy_source.py`
+  copies the replay source, `build_replay.py` lays it out in replay order, and `register_app.py`
+  registers the Application.
 - `app/` is a React app with no Spiral credentials of its own. It calls the backend on its own
   origin.
 - `deploy/` holds the container images, the Cloud Run service and its release script, and a
@@ -19,7 +20,7 @@ and lets its operators start, stop and pace the replay.
  browser ──HTTPS──▶ [ web: nginx :8080 ] ──/api/, /oauth/──▶ [ backend :8081 ] ──▶ PostgreSQL
                                                              │  user's credential: reads, checks
                                                              └─ installation credential: replayer
- observations_by_arrival ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ observations_live
+ observations_replay ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ observations_live
 ```
 
 ## The backend
@@ -81,7 +82,7 @@ and sets how many sessions replay at once with a slider.
 it signs in with the Application's private key and never uses a user's token. It needs
 `tables:write` to ingest and `compute:read` and `compute:run` to find and run fold Tasks. Every
 interval it reads its settings: stopped, it ingests nothing; started again, it resumes with its
-schedule shifted by the stop; a new rate or pace applies from the next batch.
+lanes shifted by the stop; a new number of sessions applies to the sessions that start from then.
 
 Only one replayer may run per project, across instances and across the old and new revisions
 during a deploy: each replayer ingests through a writer of its own, so two would store every
@@ -90,24 +91,30 @@ requests while its replayer waits for the lock, and takes over when the first st
 
 ## How the replay works
 
-The source is `observations_by_arrival`: SWE-chat's observations in the order they arrived,
-with `observed_time` as the arrival time, and `session_windows`, each session's first and last
-time. The replayer reads its timed rows in order, pass after pass:
+The source is `observations_by_arrival`: SWE-chat's observations in the order they arrived, with
+`observed_time` as the arrival time. `build_replay.py` lays it out as `observations_replay`, the
+replay as one lane plays it:
 
-- **Sessions repeat.** Each pass replays every source session again as a new session: every ID
-  gets a `~r<pass>` suffix, and `replay_pass` and `source_session_id` name the pass and the
-  original session.
-- **Times are the replay's.** Sessions start at a steady rate (5 a minute by default) in their
-  original order. Each plays at its original pace, except that a pause between two of its events
-  lasts at most a minute: half the gaps are under a second, while the few over a minute, when
-  the user was away, held about 92% of the time sessions lasted. A replayed session lasts 27.5
-  minutes on average, so sessions replaying at once come to the rate times that. Every
-  timestamp is moved onto that schedule, and `observed_time` is when the row arrived. Sessions
-  SWE-chat has no timestamps for are skipped. Sessions that started before the cap keep the
-  earlier rule: their first 30 minutes at their original pace, then up to 120× faster.
-- **The schedule is piecewise.** A change of rate or of the timing rule starts a new segment at the position
-  the replay has reached, so every row placed before keeps its time and a restart recomputes
-  exactly which rows were emitted.
+- **Sessions start a spacing apart,** in their original order, and each plays at its original pace,
+  except that a pause between two of its events lasts at most a minute: half the gaps are under a
+  second, while the few over a minute, when the user was away, held about 92% of the time sessions
+  lasted. A replayed session lasts 27.5 minutes on average on the local sample and 40.5 on the
+  hosted source; the spacing keeps 25 of them going at once. Rows without a time are left out.
+- **Rows are stored in replay order,** every timestamp holding when the lane reaches it, from the
+  Unix epoch on, and `replay_session_start` when the row's session starts.
+
+The replayer plays that table in lanes, each at its own point of it, starting over at its end. The
+rows the lanes reach in a stretch of time are one range of row IDs per lane, so a batch reads a
+few contiguous ranges with one scan; reading each row where the original order put it took about
+a millisecond a row. The number of lanes follows the sessions asked for, 25 a lane. Lane `j`
+starts at a fraction `j` × 0.618… of the table, wrapped, so any number of lanes is spread evenly
+over it. A lane that a lower number leaves out starts no sessions, and plays those it started for
+at most an hour more (84% of sessions last less in all), so the reads soon shrink too.
+
+- **Sessions repeat.** Each loop of each lane replays every source session as a new session: every
+  ID gets a `~l<lane>r<loop>` suffix, and `replay_pass` and `source_session_id` name the loop and
+  the original session. Every timestamp moves by when the lane reached the table's start, and
+  `observed_time` is when the row arrived.
 - **A fresh start opens with history**: the first sessions started 15 minutes ago
   (`AGENT_TRACES_BACKFILL`).
 - **Subagents become sessions.** Claude Code logs a subagent's messages into its parent's
@@ -123,13 +130,10 @@ time. The replayer reads its timed rows in order, pass after pass:
   `output_tokens` where those are null, and the others into `repo_id`, `prompt_text` and
   `ai_title`, so readers sum, filter and list plain columns. The JSON columns stay as they were.
 
-A session plays at its original pace while the reader runs through the source by original time,
-so the reader reaches a row long before it is due. Rows wait as their row numbers only, and a batch reads its rows' columns
-from the source by row ID when it is due: memory stays flat as the rate rises, where holding
-the waiting rows took about 30 MB per session a minute of rate (3.5 GB at 120).
-
-Every 10 s the rows due by then form one batch. `observations_live` holds the source's columns
-plus `replay_pass`, `source_session_id`, the `batch_seq` that ingested the row, `repo_id`,
+Every 10 s the rows due by then form one batch, of at most `AGENT_TRACES_MAX_BATCH_ROWS` rows
+(20,000) and 100 MiB; a replay that has fallen behind takes batch after batch until it is
+caught up, and logs how far behind it is. `observations_live` holds the source's columns plus
+`replay_pass`, `source_session_id`, the `batch_seq` that ingested the row, `repo_id`,
 `prompt_text` and `ai_title`. It is sorted by `session_id`, `observed_time`, and keeps a bloom
 filter on `session_id`.
 
@@ -167,8 +171,8 @@ That is how `/api/live/rows` tails the table. A session page finds its rows by `
 every fold file spans the whole range of session IDs, so min/max statistics cannot skip files
 for one session, but the bloom filter can.
 
-**Resuming.** The replay's state after a batch (its schedule segments, the end of the emitted
-rows, and where reading resumes) cannot be read back from the observations. The backend keeps it
+**Resuming.** The replay's state after a batch (when its lanes started, how many ran from when,
+and the end of the emitted rows) cannot be read back from the observations. The backend keeps it
 in PostgreSQL, one row per batch:
 
 1. Before it ingests batch N, the replayer stores the state after N.
@@ -200,6 +204,13 @@ outlive a storage grant; the scripts use the Python `spiral-sdk` 0.16.67 or late
    eval "$(python3 <spiraldb-worktree>/tools/dev/stack.py env)"
    export AGENT_TRACES_PROJECT=<project>
    uv run backend/copy_source.py load
+   ```
+
+   Then lay it out in replay order, sorting on disk with DuckDB, and load that:
+
+   ```bash
+   uv run backend/build_replay.py build
+   uv run backend/build_replay.py load
    ```
 
 2. Register the Application, give it a key and install it for the project. It writes

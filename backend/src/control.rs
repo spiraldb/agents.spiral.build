@@ -23,7 +23,7 @@ use crate::server::{ApiError, AppState};
 
 const PERMISSION: &str = "table:write";
 /// How long a replayed session lasts on average, in minutes, before the replay has reported it:
-/// what SWE-chat's sessions come to with their pauses capped at a minute (see `gaps`).
+/// what SWE-chat's sessions come to with their pauses capped at a minute (see `build_replay.py`).
 const DEFAULT_SESSION_MINUTES: f64 = 27.5;
 /// The most sessions the app may ask to replay at once.
 const MAX_ACTIVE_SESSIONS: f64 = 100_000.0;

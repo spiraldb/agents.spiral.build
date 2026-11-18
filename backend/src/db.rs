@@ -105,11 +105,6 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// The values the replay's schedule depends on.
-    pub fn schedule(&self) -> (f64, f64) {
-        (self.sessions_per_minute, self.realtime_minutes)
-    }
-
     fn from_row(row: &tokio_postgres::Row) -> Self {
         Self {
             running: row.get(0),

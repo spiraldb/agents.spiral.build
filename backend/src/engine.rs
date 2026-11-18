@@ -1,46 +1,53 @@
 //! The replay: SWE-chat as a live, never-ending stream of coding-agent traces.
 //!
-//! The replay reads the timed rows of `observations_by_arrival` in order, pass after pass, and
-//! only ever adds rows. Each pass replays every source session again as a new session: its IDs
-//! get a `~r<pass>` suffix, and the `replay_pass` and `source_session_id` columns name the pass
-//! and the original session. `observations_live` therefore holds each conversation once per pass.
+//! `observations_replay` holds the source as one lane plays it from the Unix epoch: sessions start
+//! one after another, a spacing apart, each with its pauses capped, and its rows are stored in the
+//! order the lane reaches them (see `build_replay.py`). The replay plays that table in lanes, each
+//! at its own point of it and starting over at its end, so the rows the replay emits in a stretch
+//! of wall time are one range of row IDs per lane. A lane keeps the table's sessions going at
+//! once; the number of lanes follows the number of sessions the replay is asked for.
 //!
-//! Every timestamp is moved to the moment the replay emits the row: sessions start at a steady
-//! rate, in their original order, and each plays at its original pace for its first minutes, then
-//! keeps up with the replay. `observed_time` is when the row arrives. Every interval, the rows due
-//! by then form one batch, which the replayer ingests into `observations_live` as one segment.
+//! Lane `j` reaches table time `t` of loop `m` at wall time `start(j) + m * loop + t`, where
+//! `start(j)` is the replay's origin less the lane's offset into the table: the fractional part of
+//! `j` times the golden ratio, of one loop, so any first `n` lanes are spread evenly over it. While
+//! the replay runs `n` lanes, lanes `0..n` start sessions; a lane a smaller count leaves out starts
+//! none, and plays those it started for at most `DRAIN_NS` more. Each loop of each lane replays a source
+//! session as a new session: its IDs get a `~l<lane>r<loop>` suffix, and `replay_pass` and
+//! `source_session_id` name the loop and the original session. `observed_time` is when the row
+//! arrives.
 //!
-//! A batch's state (the schedule, the end of the emitted rows and where reading resumes) is what
-//! a restart resumes from. The schedule is piecewise: a change of rate or pace starts a new
-//! segment at the position the replay has reached, so every row it placed before keeps its time,
-//! and a restart recomputes exactly which rows it already emitted.
+//! A batch holds the rows the lanes reach in a stretch of wall time `(emitted_before, until]`. Its
+//! state (the origin, how many lanes ran from when, and `until`) is what a restart resumes from:
+//! which rows the replay emitted follows from it alone.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::{
-    Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray, UInt32Array,
+    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
+    UInt64Array,
 };
 use arrow_ord::sort::{SortColumn, lexsort_to_indices, sort_to_indices};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::concat::concat_batches;
+use arrow_select::filter::filter_record_batch;
 use arrow_select::take::take_record_batch;
+use futures::TryStreamExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use spiral::{Client, ScanOptions, Table};
 
-use crate::arrow_util::{batch_bytes, column, i64_values, read_all, row_ids, strings, without};
-use crate::gaps::{GapClock, MAX_GAP_NS};
-use crate::platform::{BRANCH, SOURCE, WINDOWS};
-use crate::schedule::{Schedule, Segment, search_right};
+use crate::arrow_util::{batch_bytes, column, i64_values, read_all, strings, without};
+use crate::platform::{BRANCH, REPLAY};
 use crate::subagents::{Children, Spawns, as_child_sessions};
 
-pub const VIRTUAL_ROW: &str = "_virtual_row";
-const SOURCE_ROW: &str = "_source_row";
-/// Columns that identify a session's rows; each pass gives them new values.
+const ROW_ID: &str = "_row_id";
+/// When the row's session starts, in table time.
+const SESSION_START: &str = "replay_session_start";
+/// Columns that identify a session's rows; each loop of each lane gives them new values.
 const ID_COLUMNS: [&str; 7] = [
     "id",
     "trace_id",
@@ -58,33 +65,52 @@ const TIME_COLUMNS: [&str; 4] = [
 ];
 /// Token counts SWE-chat keeps in `attributes`, copied into the typed columns that readers sum.
 const TOKEN_COLUMNS: [&str; 2] = ["input_tokens", "output_tokens"];
-/// Rounding can place a row that is not read yet up to a few nanoseconds before its reach time.
+/// A batch stops this long before the interval boundary it reaches, so that a row placed exactly
+/// on it is never emitted by a clock that has barely passed it.
 const DUE_MARGIN_NS: i64 = 1_000_000;
-/// Source rows the reader scans at once, for the two columns that schedule them.
-const CHUNK_ROWS: u64 = 50_000;
-/// The source columns that say when a row is due: its original time and its session.
-const SCHEDULE_COLUMNS: [&str; 2] = ["observed_time", "session_id"];
+/// The shortest stretch of wall time a batch narrows to when its rows exceed a cap.
+const MIN_STRETCH_NS: i64 = 1_000_000;
 /// What the replay assumes a row takes before it has emitted one, to size the first batch.
 const ROW_BYTES_GUESS: usize = 8 << 10;
+/// The most a batch may hold: ScanDAL takes at most 128 MiB in one segment.
+const SEGMENT_BYTES: usize = 100 << 20;
+/// Splits a batch's read takes at once; its row ranges spread over the whole table.
+const READ_STREAMS: usize = 16;
+/// How long a lane that stops starting sessions plays those it started: 84% of sessions last less
+/// in all. Its reads end with it, so a lower count soon reads less.
+const DRAIN_NS: i64 = 3_600_000_000_000;
+/// Lane offsets step by this fraction of a loop: any first `n` lanes are evenly spread.
+const GOLDEN: f64 = 0.618_033_988_749_894_9;
 
 /// The replay's state after a batch: what a restart resumes from. It is stored as JSON in
-/// `replayer_batches.state`, in the format the Python replayer wrote.
+/// `replayer_batches.state`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplayState {
     pub batch_seq: i64,
     pub taken_at: i64,
-    pub segments: Vec<Segment>,
+    /// Every row the lanes reach by this wall time has been emitted, and none after it.
     pub emitted_before: i64,
-    pub resume_virtual_row: i64,
-    pub replay_pass: i64,
-    pub source_time: Option<i64>,
-    /// How long a replayed session lasts on average with its pauses capped. The app turns a number
-    /// of sessions replaying at once into a rate of starting them with it.
+    /// The wall time the lanes count their positions from; absent in the states of the replay
+    /// before lanes, which a new replay continues after.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<i64>,
+    /// How many lanes start sessions, from each wall time on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lanes: Vec<LaneCount>,
+    /// How long a replayed session lasts on average. The app turns a number of sessions
+    /// replaying at once into a rate of starting them with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ns: Option<i64>,
     /// How far folds had reached when the batch was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold: Option<FoldStatus>,
+}
+
+/// From wall time `wall` on, lanes `0..lanes` start sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LaneCount {
+    pub wall: i64,
+    pub lanes: u32,
 }
 
 /// How far folds have reached: the newest batch in `observations_live`, and the batches ingested
@@ -98,17 +124,20 @@ pub struct FoldStatus {
     pub measured_at_ms: i64,
 }
 
-/// Where the last batch's time went, and how many rows wait for later batches.
+/// Where the last batch's time went, and how far the replay trails the clock after it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BatchTimings {
-    /// Reading the schedule columns of the rows the reader reached.
-    pub reach: Duration,
-    /// Reading the batch's rows from the source by row ID.
+    /// Finding the lanes' row ranges.
+    pub plan: Duration,
+    /// Reading them.
     pub read: Duration,
     /// Replaying them into the live table's rows.
     pub shape: Duration,
     pub bytes: usize,
-    pub waiting: usize,
+    pub lanes: u32,
+    /// How far behind the last interval boundary the batch ends: rows due that it left for the
+    /// next batch.
+    pub behind: Duration,
 }
 
 pub fn now_ns() -> i64 {
@@ -118,285 +147,547 @@ pub fn now_ns() -> i64 {
         .unwrap_or_default()
 }
 
-/// The original observed time of source row `row`, or None when it has none.
-async fn source_time(source: &Table, row: u64) -> Result<Option<i64>> {
-    let scan = source
-        .scan(ScanOptions {
-            columns: Some(vec!["observed_time".to_owned()]),
-            row_ids: row_ids(row..row + 1),
-            ..ScanOptions::default()
-        })
-        .await?;
-    let rows = read_all(scan).await?;
-    let values = i64_values(column(&rows, "observed_time")?.as_ref())?;
-    Ok(values.first().copied().flatten())
+/// What the replay knows of `observations_replay`: each row's table time and its sessions' shape.
+#[derive(Debug)]
+struct Layout {
+    /// Each row's `observed_time`, in row ID order, which is the time order.
+    times: Vec<i64>,
+    /// How long one loop of a lane lasts: its sessions, a spacing apart.
+    loop_ns: i64,
+    /// How far apart sessions start in a lane.
+    spacing_ns: i64,
+    /// How long the longest session lasts, so the latest a lane plays a session after its start.
+    longest_ns: i64,
+    mean_session_ns: i64,
 }
 
-/// The first source row whose original time is at or after `at_ns`; untimed rows sort last.
-async fn first_row_at(source: &Table, total: u64, at_ns: i64) -> Result<u64> {
-    let (mut low, mut high) = (0, total);
-    while low < high {
-        let mid = (low + high) / 2;
-        match source_time(source, mid).await? {
-            Some(time) if time < at_ns => low = mid + 1,
-            _ => high = mid,
+/// One lane's rows in a stretch of wall time: rows `rows` of loop `pass`, whose table time 0 the
+/// lane reaches at wall time `base`.
+#[derive(Clone, Debug, PartialEq)]
+struct Run {
+    lane: u32,
+    pass: i64,
+    base: i64,
+    rows: Range<u64>,
+}
+
+impl Layout {
+    /// The layout of rows with these times, in row order, and these session starts and times.
+    fn new(times: Vec<i64>, sessions: &HashMap<i64, i64>) -> Result<Self> {
+        if times.windows(2).any(|pair| pair[1] < pair[0]) {
+            bail!("{REPLAY} is not in replay order; rebuild it with backend/build_replay.py");
+        }
+        let count = sessions.len() as i64;
+        if count == 0 {
+            bail!("{REPLAY} has no sessions");
+        }
+        let (first, last) = sessions
+            .keys()
+            .fold((i64::MAX, i64::MIN), |(lo, hi), start| {
+                (lo.min(*start), hi.max(*start))
+            });
+        let spacing_ns = if count > 1 {
+            (last - first) / (count - 1)
+        } else {
+            1
+        }
+        .max(1);
+        let lengths = sessions.iter().map(|(start, end)| end - start);
+        Ok(Self {
+            times,
+            loop_ns: spacing_ns * count,
+            spacing_ns,
+            longest_ns: lengths.clone().max().unwrap_or(0),
+            mean_session_ns: lengths.sum::<i64>() / count,
+        })
+    }
+
+    /// How far into a loop lane `lane` is at the replay's origin.
+    fn offset(&self, lane: u32) -> i64 {
+        ((f64::from(lane) * GOLDEN).fract() * self.loop_ns as f64) as i64
+    }
+
+    /// The lanes that keep `sessions_per_minute` sessions starting: each starts one a spacing.
+    fn lanes_for(&self, sessions_per_minute: f64) -> u32 {
+        (sessions_per_minute * self.spacing_ns as f64 / 60e9)
+            .round()
+            .clamp(1.0, f64::from(u32::MAX)) as u32
+    }
+
+    /// The rows each lane reaches in wall times `(from, until]`, some of which may be of
+    /// sessions the lane does not play.
+    fn runs(&self, lanes: &Lanes, from: i64, until: i64) -> Vec<Run> {
+        let mut runs = Vec::new();
+        // A lane plays rows for `DRAIN_NS` after it stops starting sessions.
+        for lane in 0..lanes.most_since(from - DRAIN_NS) {
+            let start = lanes.origin - self.offset(lane);
+            let first = ((from - start - self.longest_ns).div_euclid(self.loop_ns) - 1).max(0);
+            let last = (until - start).div_euclid(self.loop_ns);
+            for loop_index in first..=last {
+                let base = start + loop_index * self.loop_ns;
+                let rows = self.rows_between(from - base, until - base);
+                if !rows.is_empty() {
+                    runs.push(Run {
+                        lane,
+                        pass: loop_index + 1,
+                        base,
+                        rows,
+                    });
+                }
+            }
+        }
+        runs
+    }
+
+    /// The rows with table times in `(from, until]`.
+    fn rows_between(&self, from: i64, until: i64) -> Range<u64> {
+        let lo = self.times.partition_point(|time| *time <= from);
+        let hi = self.times.partition_point(|time| *time <= until);
+        lo as u64..hi.max(lo) as u64
+    }
+}
+
+/// When the lanes count their positions from, and how many start sessions from when.
+#[derive(Clone, Debug, PartialEq)]
+struct Lanes {
+    origin: i64,
+    counts: Vec<LaneCount>,
+}
+
+impl Lanes {
+    /// How many lanes start sessions at `wall`; none before the first count.
+    fn at(&self, wall: i64) -> u32 {
+        let after = self.counts.partition_point(|count| count.wall <= wall);
+        after.checked_sub(1).map_or(0, |i| self.counts[i].lanes)
+    }
+
+    /// The most lanes that start sessions at any time from `wall` on.
+    fn most_since(&self, wall: i64) -> u32 {
+        let after = self.counts.partition_point(|count| count.wall <= wall);
+        self.counts[after.saturating_sub(1)..]
+            .iter()
+            .map(|count| count.lanes)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Whether lane `lane` plays a row at wall time `wall` of a session that started at
+    /// `session_start`: the lane started sessions then, and has kept starting them until at most
+    /// `DRAIN_NS` before the row.
+    fn plays(&self, lane: u32, session_start: i64, wall: i64) -> bool {
+        self.at(session_start) > lane && self.fewest_between(session_start, wall - DRAIN_NS) > lane
+    }
+
+    /// The fewest lanes that start sessions at any time in `[from, until]`; no limit when the
+    /// stretch is empty.
+    fn fewest_between(&self, from: i64, until: i64) -> u32 {
+        if until < from {
+            return u32::MAX;
+        }
+        let first = self.counts.partition_point(|count| count.wall <= from);
+        let last = self.counts.partition_point(|count| count.wall <= until);
+        let within = self.counts[first..last].iter().map(|count| count.lanes);
+        within.fold(self.at(from), u32::min)
+    }
+
+    /// These lanes with `lanes` starting sessions from `wall` on, unless they already do.
+    fn changed(mut self, wall: i64, lanes: u32) -> Self {
+        if self.counts.last().map(|count| count.lanes) != Some(lanes) {
+            let wall = self
+                .counts
+                .last()
+                .map_or(wall, |count| count.wall.max(wall));
+            self.counts.push(LaneCount { wall, lanes });
+        }
+        self
+    }
+
+    /// These lanes `delta_ns` later, as after a stop of that long.
+    fn shifted(mut self, delta_ns: i64) -> Self {
+        self.origin += delta_ns;
+        for count in &mut self.counts {
+            count.wall += delta_ns;
+        }
+        self
+    }
+
+    /// These lanes without the counts that ended before `wall`.
+    fn since(mut self, wall: i64) -> Self {
+        let after = self.counts.partition_point(|count| count.wall <= wall);
+        self.counts.drain(..after.saturating_sub(1));
+        self
+    }
+}
+
+/// A started replay: its lanes, what it has emitted, and the next batch's number.
+struct Started {
+    lanes: Lanes,
+    emitted_before: i64,
+    batch_seq: i64,
+}
+
+/// The replay of `observations_replay` into `observations_live`: which rows each batch holds.
+///
+/// `start` sets it up from a batch's state, or fresh; `take` returns the next due batch, as the
+/// live table's rows, with the state after it.
+pub struct Replay {
+    table: Table,
+    layout: Layout,
+    spawns: Spawns,
+    /// The bytes a replayed row has taken, on average in the last batch.
+    row_bytes: usize,
+    timings: BatchTimings,
+    interval_ns: i64,
+    backfill_ns: i64,
+    run: Option<Started>,
+}
+
+impl Replay {
+    pub async fn open(
+        client: &Client,
+        source_project: &str,
+        interval_ns: i64,
+        backfill_ns: i64,
+    ) -> Result<Self> {
+        let head = client.project(source_project)?.branch(BRANCH).await?;
+        let table = head
+            .table(REPLAY)
+            .await
+            .with_context(|| format!("{REPLAY}; build it with backend/build_replay.py"))?;
+        let layout = read_layout(&table).await?;
+        let spawns = Spawns::read(&table)
+            .await
+            .context("the Task calls of the source")?;
+        Ok(Self {
+            table,
+            layout,
+            spawns,
+            row_bytes: ROW_BYTES_GUESS,
+            timings: BatchTimings::default(),
+            interval_ns,
+            backfill_ns,
+            run: None,
+        })
+    }
+
+    /// Where the last batch's time went.
+    pub fn timings(&self) -> BatchTimings {
+        self.timings
+    }
+
+    /// Resume after `state`'s batch, or start fresh when it is None. `stopped` shifts the replay
+    /// by the time since that batch, as after a stop; otherwise it continues where it is. Either
+    /// way the lanes for `sessions_per_minute` start sessions from now on.
+    pub fn start(
+        &mut self,
+        state: Option<&ReplayState>,
+        sessions_per_minute: f64,
+        now_ns: i64,
+        stopped: bool,
+    ) {
+        let count = self.layout.lanes_for(sessions_per_minute);
+        let (lanes, emitted_before, batch_seq) = match state {
+            Some(
+                state @ ReplayState {
+                    origin: Some(origin),
+                    ..
+                },
+            ) => {
+                let shift = if stopped { now_ns - state.taken_at } else { 0 };
+                let lanes = Lanes {
+                    origin: *origin,
+                    counts: state.lanes.clone(),
+                };
+                (
+                    lanes.shifted(shift).changed(now_ns, count),
+                    state.emitted_before + shift,
+                    state.batch_seq + 1,
+                )
+            }
+            // Afresh, and after the replay before lanes, whose sessions keep their own IDs, the
+            // backfill already has sessions.
+            _ => {
+                let origin = now_ns - self.backfill_ns;
+                let batch_seq = state.map_or(0, |state| state.batch_seq + 1);
+                (
+                    Lanes::empty(origin).changed(origin, count),
+                    origin,
+                    batch_seq,
+                )
+            }
+        };
+        self.run = Some(Started {
+            lanes,
+            emitted_before,
+            batch_seq,
+        });
+    }
+
+    /// The next due batch as `observations_live` rows, and the state after it. A stretch of time
+    /// without rows only moves the replay on.
+    pub async fn take(
+        &mut self,
+        now_ns: i64,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<Option<(RecordBatch, ReplayState)>> {
+        // Batches come once an interval: they take the rows due by the last interval boundary.
+        let due_by = (now_ns - DUE_MARGIN_NS).div_euclid(self.interval_ns) * self.interval_ns;
+        loop {
+            let run = self
+                .run
+                .as_ref()
+                .ok_or_else(|| anyhow!("start the replay first"))?;
+            let (lanes, from) = (run.lanes.clone(), run.emitted_before);
+            if due_by <= from {
+                return Ok(None);
+            }
+            let started = Instant::now();
+            let row_cap = max_rows.min(max_bytes / self.row_bytes.max(1)).max(1);
+            let (mut until, mut runs) = self.within_cap(&lanes, from, due_by, row_cap);
+            let mut plan = started.elapsed();
+            // The cap follows the size rows have had; a batch of larger rows narrows until it fits.
+            let (batch, read, shape) = loop {
+                let reading = Instant::now();
+                let rows = self.read(&runs).await?;
+                let read = reading.elapsed();
+                let shaping = Instant::now();
+                let batch = self.replayed(&rows, &runs, &lanes)?;
+                let fits = batch
+                    .as_ref()
+                    .is_none_or(|batch| batch_bytes(batch) <= SEGMENT_BYTES);
+                if fits || until - from <= MIN_STRETCH_NS {
+                    break (batch, read, shaping.elapsed());
+                }
+                let planning = Instant::now();
+                let cap = batch.map_or(1, |batch| (batch.num_rows() / 2).max(1));
+                (until, runs) = self.within_cap(&lanes, from, until, cap);
+                plan += planning.elapsed();
+            };
+            let run = self.run.as_mut().expect("a started replay");
+            run.emitted_before = until;
+            run.lanes = lanes.since(until - self.layout.longest_ns);
+            let Some(batch) = batch else {
+                continue;
+            };
+            let bytes = batch_bytes(&batch);
+            self.row_bytes = bytes / batch.num_rows();
+            let shaping = Instant::now();
+            let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
+            self.timings = BatchTimings {
+                plan,
+                read,
+                shape: shape + shaping.elapsed(),
+                bytes,
+                lanes: run.lanes.at(until),
+                behind: Duration::from_nanos((due_by - until).max(0) as u64),
+            };
+            let state = ReplayState {
+                batch_seq: run.batch_seq,
+                taken_at: self::now_ns(),
+                emitted_before: until,
+                origin: Some(run.lanes.origin),
+                lanes: run.lanes.counts.clone(),
+                session_ns: Some(self.layout.mean_session_ns),
+                fold: None,
+            };
+            run.batch_seq += 1;
+            return Ok(Some((rows, state)));
         }
     }
-    Ok(low)
-}
 
-/// Each timed source session's first original time.
-async fn session_starts(windows: &Table) -> Result<HashMap<String, i64>> {
-    let scan = windows
-        .scan(ScanOptions {
-            columns: Some(vec![
-                "session_id".to_owned(),
-                "first_observed_time".to_owned(),
-            ]),
-            ..ScanOptions::default()
-        })
-        .await?;
-    let rows = read_all(scan).await?;
-    let sessions = strings(column(&rows, "session_id")?.as_ref())?;
-    let firsts = i64_values(column(&rows, "first_observed_time")?.as_ref())?;
-    Ok(sessions
-        .iter()
-        .zip(firsts)
-        .filter_map(|(session, first)| Some((session?.to_owned(), first?)))
-        .collect())
-}
-
-/// Reads the source's timed rows in order, pass after pass, for the columns that schedule them.
-/// Virtual row `(pass - 1) * rows + row` is source row `row` in pass `pass`.
-struct SourceReader {
-    source: Table,
-    rows: u64,
-    schedule: Schedule,
-    buffer: Option<RecordBatch>,
-    buffer_start: u64,
-    /// Original observed times of the buffer's rows.
-    originals: Vec<i64>,
-    /// Where the schedule reaches each of them.
-    positions: Vec<f64>,
-    pos: usize,
-    /// Original time of the last row taken.
-    read_through: Option<i64>,
-}
-
-/// Source rows the reader took: their pass, the virtual row of the first, and their schedule
-/// columns.
-struct Taken {
-    replay_pass: i64,
-    first_virtual_row: i64,
-    rows: RecordBatch,
-}
-
-impl SourceReader {
-    fn new(source: Table, rows: u64, schedule: Schedule, start: u64) -> Self {
-        Self {
-            source,
-            rows,
-            schedule,
-            buffer: None,
-            buffer_start: start,
-            originals: Vec::new(),
-            positions: Vec::new(),
-            pos: 0,
-            read_through: None,
+    /// The end of the longest stretch from `from` to at most `until` whose runs hold at most
+    /// `cap` rows, and those runs; at least `MIN_STRETCH_NS` however many rows that holds.
+    fn within_cap(&self, lanes: &Lanes, from: i64, until: i64, cap: usize) -> (i64, Vec<Run>) {
+        let rows = |runs: &[Run]| -> usize {
+            runs.iter()
+                .map(|run| (run.rows.end - run.rows.start) as usize)
+                .sum()
+        };
+        let mut until = until;
+        let mut runs = self.layout.runs(lanes, from, until);
+        while rows(&runs) > cap && until - from > MIN_STRETCH_NS {
+            until = from + ((until - from) / 2).max(MIN_STRETCH_NS);
+            runs = self.layout.runs(lanes, from, until);
         }
+        (until, runs)
     }
 
-    fn next_virtual_row(&self) -> u64 {
-        self.buffer_start + self.pos as u64
-    }
-
-    fn replay_pass(&self) -> i64 {
-        (self.next_virtual_row() / self.rows + 1) as i64
-    }
-
-    fn buffered(&self) -> usize {
-        self.buffer.as_ref().map_or(0, RecordBatch::num_rows)
-    }
-
-    async fn refill(&mut self) -> Result<()> {
-        let start = self.next_virtual_row();
-        let (passes, row) = (start / self.rows, start % self.rows);
-        let end = self.rows.min(row + CHUNK_ROWS);
+    /// The rows of `runs`, each once, in row ID order.
+    async fn read(&self, runs: &[Run]) -> Result<Rows> {
+        let mut ranges: Vec<Range<u64>> = runs.iter().map(|run| run.rows.clone()).collect();
+        ranges.sort_unstable_by_key(|range| range.start);
+        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+        for range in ranges {
+            match merged.last_mut() {
+                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+                _ => merged.push(range),
+            }
+        }
+        if merged.is_empty() {
+            return Ok(Rows::default());
+        }
+        let wanted: u64 = merged.iter().map(|range| range.end - range.start).sum();
         let scan = self
-            .source
+            .table
             .scan(ScanOptions {
-                columns: Some(SCHEDULE_COLUMNS.map(str::to_owned).to_vec()),
-                row_ids: row_ids(row..end),
-                row_id_column: Some(SOURCE_ROW.to_owned()),
+                row_ids: Some(merged),
+                row_id_column: Some(ROW_ID.to_owned()),
+                partitioned: true,
+                max_streams: Some(READ_STREAMS),
                 ..ScanOptions::default()
             })
             .await?;
-        let rows = read_all(scan).await?;
-        if rows.num_rows() as u64 != end - row {
-            bail!(
-                "{SOURCE} returned {} rows for row IDs {row}..{end}",
-                rows.num_rows()
-            );
+        let batch = read_all(scan).await?;
+        if batch.num_rows() as u64 != wanted {
+            bail!("{REPLAY} returned {} of {wanted} rows", batch.num_rows());
         }
-        let order = sort_to_indices(column(&rows, SOURCE_ROW)?, None, None)?;
-        let rows = without(&take_record_batch(&rows, &order)?, SOURCE_ROW)?;
-        self.originals = i64_values(column(&rows, "observed_time")?.as_ref())?
+        let order = sort_to_indices(column(&batch, ROW_ID)?, None, None)?;
+        let batch = take_record_batch(&batch, &order)?;
+        let ids = i64_values(column(&batch, ROW_ID)?.as_ref())?
             .into_iter()
-            .map(|time| time.ok_or_else(|| anyhow!("a timed source row has no observed_time")))
-            .collect::<Result<_>>()?;
-        let replay_pass = passes as i64 + 1;
-        self.positions = self
-            .originals
-            .iter()
-            .map(|original| self.schedule.position(*original, replay_pass))
-            .collect();
-        self.buffer = Some(rows);
-        self.buffer_start = start;
-        self.pos = 0;
-        Ok(())
+            .map(|id| id.map(|id| id as u64))
+            .collect::<Option<Vec<u64>>>()
+            .ok_or_else(|| anyhow!("a row of {REPLAY} has no row ID"))?;
+        Ok(Rows {
+            batch: Some(without(&batch, ROW_ID)?),
+            ids,
+        })
     }
 
-    /// The rows the schedule reaches by `position`, by pass.
-    async fn take_until(&mut self, position: f64) -> Result<Vec<Taken>> {
-        let mut taken = Vec::new();
-        loop {
-            if self.pos >= self.buffered() {
-                self.refill().await?;
+    /// The rows of `runs` as their lanes replay them, in arrival order: each lane keeps only the
+    /// rows of sessions it started. None when no lane keeps any.
+    fn replayed(&self, rows: &Rows, runs: &[Run], lanes: &Lanes) -> Result<Option<RecordBatch>> {
+        let Some(batch) = &rows.batch else {
+            return Ok(None);
+        };
+        let session_starts = i64_values(column(batch, SESSION_START)?.as_ref())?;
+        let times = i64_values(column(batch, "observed_time")?.as_ref())?;
+        let mut parts = Vec::with_capacity(runs.len());
+        for run in runs {
+            let first = rows.ids.partition_point(|id| *id < run.rows.start);
+            let count = (run.rows.end - run.rows.start) as usize;
+            if rows.ids.get(first + count - 1) != Some(&(run.rows.end - 1)) {
+                bail!("{REPLAY} did not return rows {:?}", run.rows);
             }
-            let rest = &self.positions[self.pos..];
-            let count = search_right(rest.len(), |i| rest[i], position);
-            if count == 0 {
-                return Ok(taken);
+            let played: BooleanArray = (first..first + count)
+                .map(|i| {
+                    let (start, time) = (session_starts[i]?, times[i]?);
+                    Some(lanes.plays(run.lane, run.base + start, run.base + time))
+                })
+                .collect();
+            let part = filter_record_batch(&batch.slice(first, count), &played)?;
+            if part.num_rows() > 0 {
+                parts.push(replay_rows(&part, run)?);
             }
-            let first = self.next_virtual_row();
-            let buffer = self.buffer.as_ref().expect("a refilled buffer");
-            taken.push(Taken {
-                replay_pass: (first / self.rows + 1) as i64,
-                first_virtual_row: first as i64,
-                rows: buffer.slice(self.pos, count),
-            });
-            self.pos += count;
-            self.read_through = Some(self.originals[self.pos - 1]);
-            if self.pos < self.buffered() {
-                return Ok(taken);
-            }
+        }
+        if parts.is_empty() {
+            return Ok(None);
+        }
+        let batch = concat_batches(&parts[0].schema(), &parts)?;
+        let positions = UInt64Array::from_iter_values(0..batch.num_rows() as u64);
+        let order = lexsort_to_indices(
+            &[
+                SortColumn {
+                    values: Arc::clone(column(&batch, "observed_time")?),
+                    options: None,
+                },
+                SortColumn {
+                    values: Arc::new(positions),
+                    options: None,
+                },
+            ],
+            None,
+        )?;
+        Ok(Some(take_record_batch(&batch, &order)?))
+    }
+}
+
+impl Lanes {
+    fn empty(origin: i64) -> Self {
+        Self {
+            origin,
+            counts: Vec::new(),
         }
     }
 }
 
-/// Each row's original observed time and its session's original start. A row of a session
-/// without a window starts its own; no session starts after its rows.
-fn session_starts_of(
-    rows: &RecordBatch,
-    starts: &HashMap<String, i64>,
-) -> Result<(Vec<i64>, Vec<i64>)> {
-    let observed: Vec<i64> = i64_values(column(rows, "observed_time")?.as_ref())?
-        .into_iter()
-        .map(|time| time.ok_or_else(|| anyhow!("a timed source row has no observed_time")))
-        .collect::<Result<_>>()?;
-    let sessions = strings(column(rows, "session_id")?.as_ref())?;
-    let session_start = (0..rows.num_rows())
-        .map(|i| {
-            let start = sessions
-                .is_valid(i)
-                .then(|| starts.get(sessions.value(i)).copied())
-                .flatten()
-                .unwrap_or(observed[i]);
-            start.min(observed[i])
+/// Rows read for a batch, with their row IDs, both in row ID order.
+#[derive(Default)]
+struct Rows {
+    batch: Option<RecordBatch>,
+    ids: Vec<u64>,
+}
+
+/// Every row's table time, and each session's start and last time, read with one linear scan.
+async fn read_layout(table: &Table) -> Result<Layout> {
+    let scan = table
+        .scan(ScanOptions {
+            columns: Some(vec!["observed_time".to_owned(), SESSION_START.to_owned()]),
+            row_id_column: Some(ROW_ID.to_owned()),
+            ..ScanOptions::default()
         })
-        .collect();
-    Ok((observed, session_start))
+        .await?;
+    let mut stream = scan.into_stream();
+    let mut times: Vec<i64> = Vec::new();
+    let mut sessions: HashMap<i64, i64> = HashMap::new();
+    while let Some(batch) = stream.try_next().await? {
+        let ids = i64_values(column(&batch, ROW_ID)?.as_ref())?;
+        let observed = i64_values(column(&batch, "observed_time")?.as_ref())?;
+        let starts = i64_values(column(&batch, SESSION_START)?.as_ref())?;
+        for ((id, time), start) in ids.into_iter().zip(observed).zip(starts) {
+            let (Some(id), Some(time), Some(start)) = (id, time, start) else {
+                bail!("a row of {REPLAY} lacks its row ID, observed_time or {SESSION_START}");
+            };
+            let id = id as usize;
+            if times.len() <= id {
+                times.resize(id + 1, i64::MIN);
+            }
+            times[id] = time;
+            let end = sessions.entry(start).or_insert(time);
+            *end = (*end).max(time);
+        }
+    }
+    if times.contains(&i64::MIN) {
+        bail!("{REPLAY} has gaps in its row IDs; rebuild it with backend/build_replay.py");
+    }
+    Layout::new(times, &sessions)
 }
 
-/// When the rows of `rows`, in `replay_pass`, arrive: their placed `observed_time`.
-fn arrival_times(
-    rows: &RecordBatch,
-    replay_pass: i64,
-    starts: &HashMap<String, i64>,
-    clock: &GapClock,
-    schedule: &Schedule,
-) -> Result<Vec<i64>> {
-    let (observed, session_start) = session_starts_of(rows, starts)?;
-    let sessions = strings(column(rows, "session_id")?.as_ref())?;
-    Ok((0..rows.num_rows())
-        .map(|i| {
-            let capped = capped_since(clock, &sessions, i, observed[i]);
-            schedule.place(observed[i], session_start[i], replay_pass, capped)
-        })
-        .collect())
-}
-
-/// The capped time from the session of row `i` to `original` (see `gaps`).
-fn capped_since(clock: &GapClock, sessions: &StringArray, i: usize, original: i64) -> Option<i64> {
-    sessions
-        .is_valid(i)
-        .then(|| clock.since_start(sessions.value(i), original))
-        .flatten()
-}
-
-/// Source rows as this pass replays them: new IDs, lineage columns, and timestamps on the
-/// replay schedule, plus the `_virtual_row` of each, which orders them and resumes the replay.
-fn replay_rows(
-    rows: &RecordBatch,
-    replay_pass: i64,
-    virtual_rows: &[i64],
-    starts: &HashMap<String, i64>,
-    clock: &GapClock,
-    schedule: &Schedule,
-) -> Result<RecordBatch> {
+/// The rows of `run` as its lane replays them: timestamps moved to the wall times the lane reaches
+/// them, new IDs, and the lineage columns.
+fn replay_rows(rows: &RecordBatch, run: &Run) -> Result<RecordBatch> {
+    let rows = without(rows, SESSION_START)?;
     let count = rows.num_rows();
-    let (_, session_start) = session_starts_of(rows, starts)?;
-    let sessions = strings(column(rows, "session_id")?.as_ref())?;
-
     let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
-    let mut placed_times: HashMap<&str, Vec<Option<i64>>> = HashMap::new();
     for name in TIME_COLUMNS {
-        let source = column(rows, name)?;
+        let source = column(&rows, name)?;
         let timezone = match source.data_type() {
             DataType::Timestamp(TimeUnit::Nanosecond, timezone) => timezone.clone(),
             other => bail!("{name} is {other}, not a nanosecond timestamp"),
         };
         let placed: Vec<Option<i64>> = i64_values(source.as_ref())?
             .into_iter()
-            .enumerate()
-            .map(|(i, original)| {
-                original.map(|original| {
-                    let capped = capped_since(clock, &sessions, i, original);
-                    schedule.place(original, session_start[i], replay_pass, capped)
-                })
-            })
+            .map(|time| time.map(|time| time + run.base))
             .collect();
         replaced.insert(
             name,
-            Arc::new(TimestampNanosecondArray::from(placed.clone()).with_timezone_opt(timezone)),
+            Arc::new(TimestampNanosecondArray::from(placed).with_timezone_opt(timezone)),
         );
-        placed_times.insert(name, placed);
     }
-    let original_durations = i64_values(column(rows, "duration_ns")?.as_ref())?;
-    let durations: Int64Array = (0..count)
-        .map(
-            |i| match (placed_times["start_time"][i], placed_times["end_time"][i]) {
-                (Some(start), Some(end)) => Some(end.wrapping_sub(start)),
-                _ => original_durations[i],
-            },
-        )
-        .collect();
-    replaced.insert(
-        "duration_ns",
-        arrow_cast::cast(&durations, column(rows, "duration_ns")?.data_type())?,
-    );
-    let suffix = format!("~r{replay_pass}");
+    let suffix = format!("~l{}r{}", run.lane, run.pass);
     for name in ID_COLUMNS {
-        let ids = strings(column(rows, name)?.as_ref())?;
+        let ids = strings(column(&rows, name)?.as_ref())?;
         let suffixed: StringArray = ids
             .iter()
             .map(|id| id.map(|id| format!("{id}{suffix}")))
             .collect();
         replaced.insert(
             name,
-            arrow_cast::cast(&suffixed, column(rows, name)?.data_type())?,
+            arrow_cast::cast(&suffixed, column(&rows, name)?.data_type())?,
         );
     }
+    let sessions = strings(column(&rows, "session_id")?.as_ref())?;
 
     let schema = rows.schema();
     let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
@@ -412,11 +703,9 @@ fn replay_rows(
         })
         .collect();
     fields.push(Field::new("replay_pass", DataType::Int64, false));
-    columns.push(Arc::new(Int64Array::from(vec![replay_pass; count])));
+    columns.push(Arc::new(Int64Array::from(vec![run.pass; count])));
     fields.push(Field::new("source_session_id", DataType::Utf8, true));
     columns.push(Arc::new(sessions));
-    fields.push(Field::new(VIRTUAL_ROW, DataType::Int64, false));
-    columns.push(Arc::new(Int64Array::from(virtual_rows.to_vec())));
     Ok(RecordBatch::try_new(
         Arc::new(Schema::new(fields)),
         columns,
@@ -434,7 +723,7 @@ fn live_rows(rows: &RecordBatch, batch_seq: i64, spawns: &Spawns) -> Result<Reco
     let Children {
         rows,
         titles: subagent_titles,
-    } = as_child_sessions(&without(rows, VIRTUAL_ROW)?, spawns)?;
+    } = as_child_sessions(rows, spawns)?;
     let count = rows.num_rows();
     let attributes: Vec<Map<String, Value>> = strings(column(&rows, "attributes")?.as_ref())?
         .iter()
@@ -569,424 +858,8 @@ fn python_int(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// How much wall time a bucket of waiting rows spans. A batch takes whole buckets, so a bucket
-/// must fit in one segment at any rate: at 100,000 sessions at once, a quarter second of rows is
-/// about 40 MB.
-const BUCKET_NS: i64 = 250_000_000;
-/// The most a batch may hold: ScanDAL takes at most 128 MiB in one segment.
-const SEGMENT_BYTES: usize = 100 << 20;
-
-/// Rows read but not yet emitted, bucketed by the `bucket_ns` of wall time they arrive in, as
-/// their virtual rows. A row can wait for most of its session, so the replay keeps only where it
-/// is and reads its columns once its bucket is due: at a high rate, the rows waiting would not fit
-/// in memory.
-///
-/// A bucket is emitted whole once it has ended, so `emitted_before` is a single wall time: every
-/// row that arrives before it has been emitted, and no row after it has.
-struct Pending {
-    bucket_ns: i64,
-    emitted_before: i64,
-    buckets: BTreeMap<i64, Vec<i64>>,
-    waiting: usize,
-}
-
-/// Buckets taken for one batch, which can go back if their rows turn out too large for one.
-struct Due {
-    buckets: Vec<(i64, Vec<i64>)>,
-    emitted_before: i64,
-}
-
-impl Due {
-    fn rows(&self) -> Vec<i64> {
-        self.buckets
-            .iter()
-            .flat_map(|(_, rows)| rows.iter().copied())
-            .collect()
-    }
-
-    fn row_count(&self) -> usize {
-        self.buckets.iter().map(|(_, rows)| rows.len()).sum()
-    }
-}
-
-impl Pending {
-    fn new(bucket_ns: i64, emitted_before: i64) -> Self {
-        Self {
-            bucket_ns,
-            emitted_before,
-            buckets: BTreeMap::new(),
-            waiting: 0,
-        }
-    }
-
-    /// Adds rows by their virtual rows and arrival times.
-    fn add(&mut self, virtual_rows: &[i64], arrivals: &[i64]) {
-        for (row, arrival) in virtual_rows.iter().zip(arrivals) {
-            // Rows that arrive earlier were emitted before a restart.
-            if *arrival >= self.emitted_before {
-                self.buckets
-                    .entry(arrival.div_euclid(self.bucket_ns))
-                    .or_default()
-                    .push(*row);
-                self.waiting += 1;
-            }
-        }
-    }
-
-    /// The oldest buckets that have ended by `now_ns`, at least one and up to `max_rows` rows;
-    /// None when no bucket has ended.
-    fn take_due(&mut self, now_ns: i64, max_rows: usize) -> Option<Due> {
-        let mut due = Due {
-            buckets: Vec::new(),
-            emitted_before: self.emitted_before,
-        };
-        let mut rows = 0;
-        while let Some(entry) = self.buckets.first_entry() {
-            let key = *entry.key();
-            let ended = key.wrapping_add(1).wrapping_mul(self.bucket_ns) <= now_ns;
-            if !ended || (rows > 0 && rows + entry.get().len() > max_rows) {
-                break;
-            }
-            let bucket = entry.remove();
-            rows += bucket.len();
-            due.buckets.push((key, bucket));
-            self.emitted_before = (key + 1) * self.bucket_ns;
-        }
-        self.waiting -= rows;
-        (rows > 0).then_some(due)
-    }
-
-    /// Returns buckets `take_due` took and the batch did not emit.
-    fn put_back(&mut self, due: Due) {
-        self.emitted_before = due.emitted_before;
-        for (key, rows) in due.buckets {
-            self.waiting += rows.len();
-            self.buckets.insert(key, rows);
-        }
-    }
-
-    fn first_virtual_row(&self) -> Option<i64> {
-        self.buckets.values().flatten().min().copied()
-    }
-}
-
-/// The source rows behind `virtual_rows`, read by row ID, as their passes replay them, in arrival
-/// order.
-async fn replayed(
-    source: &Table,
-    timed_rows: u64,
-    virtual_rows: &[i64],
-    starts: &HashMap<String, i64>,
-    clock: &GapClock,
-    schedule: &Schedule,
-) -> Result<RecordBatch> {
-    let source_row = |row: i64| row as u64 % timed_rows;
-    let mut wanted: Vec<u64> = virtual_rows.iter().map(|row| source_row(*row)).collect();
-    wanted.sort_unstable();
-    wanted.dedup();
-    let mut ranges: Vec<Range<u64>> = Vec::new();
-    for row in &wanted {
-        match ranges.last_mut() {
-            Some(range) if range.end == *row => range.end += 1,
-            _ => ranges.push(*row..*row + 1),
-        }
-    }
-    let scan = source
-        .scan(ScanOptions {
-            row_ids: Some(ranges),
-            row_id_column: Some(SOURCE_ROW.to_owned()),
-            ..ScanOptions::default()
-        })
-        .await?;
-    let rows = read_all(scan).await?;
-    let ids = i64_values(column(&rows, SOURCE_ROW)?.as_ref())?;
-    if rows.num_rows() != wanted.len() {
-        bail!(
-            "{SOURCE} returned {} of {} rows",
-            rows.num_rows(),
-            wanted.len()
-        );
-    }
-    let index: HashMap<u64, u32> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| (id.unwrap_or(-1) as u64, i as u32))
-        .collect();
-    let rows = without(&rows, SOURCE_ROW)?;
-    let mut by_pass: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
-    for row in virtual_rows {
-        by_pass
-            .entry(*row / timed_rows as i64 + 1)
-            .or_default()
-            .push(*row);
-    }
-    let mut parts = Vec::with_capacity(by_pass.len());
-    for (pass, pass_rows) in by_pass {
-        let indices = pass_rows
-            .iter()
-            .map(|row| {
-                index
-                    .get(&source_row(*row))
-                    .copied()
-                    .ok_or_else(|| anyhow!("{SOURCE} did not return row {}", source_row(*row)))
-            })
-            .collect::<Result<Vec<u32>>>()?;
-        let part = take_record_batch(&rows, &UInt32Array::from(indices))?;
-        parts.push(replay_rows(
-            &part, pass, &pass_rows, starts, clock, schedule,
-        )?);
-    }
-    let batch = concat_batches(&parts[0].schema(), &parts)?;
-    let order = lexsort_to_indices(
-        &[
-            SortColumn {
-                values: Arc::clone(column(&batch, "observed_time")?),
-                options: None,
-            },
-            SortColumn {
-                values: Arc::clone(column(&batch, VIRTUAL_ROW)?),
-                options: None,
-            },
-        ],
-        None,
-    )?;
-    Ok(take_record_batch(&batch, &order)?)
-}
-
-/// A started replay: the schedule, the reader and the rows waiting to be emitted.
-struct Run {
-    schedule: Schedule,
-    reader: SourceReader,
-    pending: Pending,
-    batch_seq: i64,
-}
-
-/// The replay of the source into `observations_live`: which rows each batch holds.
-///
-/// `start` sets it up from a batch's state, or fresh; `take` returns the next due batch, as the
-/// live table's rows, with the state after it.
-pub struct Replay {
-    source: Table,
-    timed_rows: u64,
-    starts: HashMap<String, i64>,
-    clock: GapClock,
-    spawns: Spawns,
-    /// The bytes a replayed row has taken, on average in the last batch.
-    row_bytes: usize,
-    timings: BatchTimings,
-    last_ns: i64,
-    interval_ns: i64,
-    backfill_ns: i64,
-    run: Option<Run>,
-}
-
-impl Replay {
-    pub async fn open(
-        client: &Client,
-        source_project: &str,
-        interval_ns: i64,
-        backfill_ns: i64,
-    ) -> Result<Self> {
-        let head = client.project(source_project)?.branch(BRANCH).await?;
-        let source = head.table(SOURCE).await.context(SOURCE)?;
-        let windows = head.table(WINDOWS).await.context(WINDOWS)?;
-        let splits = source
-            .scan(ScanOptions {
-                columns: Some(vec!["observed_time".to_owned()]),
-                ..ScanOptions::default()
-            })
-            .await?;
-        let total: u64 = splits
-            .splits()
-            .iter()
-            .map(|split| {
-                split
-                    .estimated_rows
-                    .filter(|rows| *rows != 0)
-                    .unwrap_or(split.rows.end - split.rows.start)
-            })
-            .sum();
-        let timed_rows = first_row_at(&source, total, i64::MAX).await?;
-        if timed_rows == 0 {
-            bail!("{SOURCE} has no timed rows");
-        }
-        let starts = session_starts(&windows).await?;
-        if starts.is_empty() {
-            bail!("{WINDOWS} has no timed sessions");
-        }
-        let last_ns = source_time(&source, timed_rows - 1)
-            .await?
-            .ok_or_else(|| anyhow!("the last timed row of {SOURCE} has no time"))?;
-        let spawns = Spawns::read(&source)
-            .await
-            .context("the Task calls of the source")?;
-        let clock = GapClock::read(&source, timed_rows)
-            .await
-            .context("the event times of the source")?;
-        Ok(Self {
-            source,
-            timed_rows,
-            starts,
-            clock,
-            spawns,
-            row_bytes: ROW_BYTES_GUESS,
-            timings: BatchTimings::default(),
-            last_ns,
-            interval_ns,
-            backfill_ns,
-            run: None,
-        })
-    }
-
-    /// Where the last batch's time went.
-    pub fn timings(&self) -> BatchTimings {
-        self.timings
-    }
-
-    /// Resume after `state`'s batch, or start fresh when it is None. `stopped` shifts the
-    /// schedule by the time since that batch, as after a stop; otherwise the replay continues
-    /// where it is. Either way a rate that differs, or the gap cap where the schedule had none,
-    /// applies to sessions that start from now on.
-    pub fn start(
-        &mut self,
-        state: Option<&ReplayState>,
-        ns_per_session: f64,
-        realtime_ns: i64,
-        now_ns: i64,
-        stopped: bool,
-    ) {
-        let starts: Vec<i64> = self.starts.values().copied().collect();
-        let (schedule, batch_seq, start, emitted_before) = match state {
-            None => {
-                let segment = Segment {
-                    position: 0.0,
-                    wall: now_ns - self.backfill_ns,
-                    ns_per_session,
-                    realtime_ns,
-                    max_gap_ns: Some(MAX_GAP_NS),
-                };
-                (Schedule::new(&starts, self.last_ns, vec![segment]), 0, 0, 0)
-            }
-            Some(state) => {
-                let schedule = Schedule::new(&starts, self.last_ns, state.segments.clone());
-                let shift = if stopped { now_ns - state.taken_at } else { 0 };
-                let schedule = schedule.shifted(shift).changed(
-                    now_ns,
-                    ns_per_session,
-                    realtime_ns,
-                    Some(MAX_GAP_NS),
-                );
-                (
-                    schedule,
-                    state.batch_seq + 1,
-                    state.resume_virtual_row,
-                    state.emitted_before + shift,
-                )
-            }
-        };
-        self.run = Some(Run {
-            reader: SourceReader::new(
-                self.source.clone(),
-                self.timed_rows,
-                schedule.clone(),
-                start as u64,
-            ),
-            schedule,
-            pending: Pending::new(BUCKET_NS, emitted_before),
-            batch_seq,
-        });
-    }
-
-    /// The next due batch as `observations_live` rows, and the state after it.
-    pub async fn take(
-        &mut self,
-        now_ns: i64,
-        max_rows: usize,
-        max_bytes: usize,
-    ) -> Result<Option<(RecordBatch, ReplayState)>> {
-        let run = self
-            .run
-            .as_mut()
-            .ok_or_else(|| anyhow!("start the replay first"))?;
-        // Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
-        let started = Instant::now();
-        let reach = run.schedule.position_at(now_ns);
-        for taken in run.reader.take_until(reach).await? {
-            let arrivals = arrival_times(
-                &taken.rows,
-                taken.replay_pass,
-                &self.starts,
-                &self.clock,
-                &run.schedule,
-            )?;
-            let virtual_rows: Vec<i64> = (0..arrivals.len() as i64)
-                .map(|i| taken.first_virtual_row + i)
-                .collect();
-            run.pending.add(&virtual_rows, &arrivals);
-        }
-        // Rows are read only now, so their size is known only after; the cap on rows follows the
-        // size rows have had.
-        let mut row_cap = max_rows.min(max_bytes / self.row_bytes.max(1)).max(1);
-        // Buckets are short so that a batch can stop at the cap, but batches still come once an
-        // interval: they take the buckets that ended by the last interval boundary.
-        let due_by = (now_ns - DUE_MARGIN_NS).div_euclid(self.interval_ns) * self.interval_ns;
-        let reached = Instant::now();
-        // A batch of rows larger than the last batch's can overshoot a segment; then its later
-        // buckets go back, for the next batch.
-        let (batch, bytes) = loop {
-            let Some(due) = run.pending.take_due(due_by, row_cap) else {
-                return Ok(None);
-            };
-            let batch = replayed(
-                &self.source,
-                self.timed_rows,
-                &due.rows(),
-                &self.starts,
-                &self.clock,
-                &run.schedule,
-            )
-            .await?;
-            let bytes = batch_bytes(&batch);
-            if bytes <= SEGMENT_BYTES || due.buckets.len() == 1 {
-                break (batch, bytes);
-            }
-            row_cap = (due.row_count() / 2).max(1);
-            run.pending.put_back(due);
-        };
-        let read = Instant::now();
-        self.row_bytes = bytes / batch.num_rows().max(1);
-        let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
-        self.timings = BatchTimings {
-            reach: reached - started,
-            read: read - reached,
-            shape: read.elapsed(),
-            bytes,
-            waiting: run.pending.waiting,
-        };
-        let reader_row = run.reader.next_virtual_row() as i64;
-        let state = ReplayState {
-            batch_seq: run.batch_seq,
-            taken_at: self::now_ns(),
-            segments: run.schedule.segments().to_vec(),
-            emitted_before: run.pending.emitted_before,
-            resume_virtual_row: run
-                .pending
-                .first_virtual_row()
-                .map_or(reader_row, |pending| pending.min(reader_row)),
-            replay_pass: run.reader.replay_pass(),
-            source_time: run.reader.read_through,
-            session_ns: Some(self.clock.mean_session_ns()),
-            fold: None,
-        };
-        run.batch_seq += 1;
-        Ok(Some((rows, state)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::UInt64Type;
     use serde_json::json;
 
     use super::*;
@@ -1017,63 +890,134 @@ mod tests {
     }
 
     #[test]
-    fn states_round_trip_the_python_format() {
+    fn states_of_the_replay_before_lanes_read_without_lanes() {
         let stored = json!({
             "segments": [{"wall": 1794942307809595000_i64, "position": 0.0, "realtime_ns": 1800000000000_i64, "ns_per_session": 12000000000.0}],
             "taken_at": 1794944118135615000_i64, "batch_seq": 91, "replay_pass": 1,
             "source_time": null, "emitted_before": 1794944110000000000_i64, "resume_virtual_row": 145
         });
         let state: ReplayState = serde_json::from_value(stored).unwrap();
-        assert_eq!(state.segments[0].ns_per_session, 12e9);
-        assert_eq!(state.source_time, None);
+        assert_eq!((state.batch_seq, state.origin), (91, None));
+        assert!(state.lanes.is_empty());
+        let lanes = ReplayState {
+            origin: Some(5),
+            lanes: vec![LaneCount { wall: 5, lanes: 3 }],
+            ..state
+        };
         let again: ReplayState =
-            serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
-        assert_eq!(again, state);
+            serde_json::from_value(serde_json::to_value(&lanes).unwrap()).unwrap();
+        assert_eq!(again, lanes);
+    }
+
+    /// Three sessions 10 apart, the first 25 long, the others 5: rows at these table times.
+    fn layout() -> Layout {
+        let sessions = HashMap::from([(0, 25), (10, 15), (20, 25)]);
+        Layout::new(vec![0, 5, 10, 12, 15, 20, 25, 25], &sessions).unwrap()
     }
 
     #[test]
-    fn pending_emits_whole_buckets_in_arrival_order() {
-        let mut pending = Pending::new(10, 4);
-        pending.add(&[0, 1, 2, 3, 4], &[25, 5, 12, 3, 18]);
-        assert_eq!(pending.first_virtual_row(), Some(0));
-        assert!(pending.take_due(9, 100).is_none());
+    fn a_layout_measures_its_sessions() {
+        let layout = layout();
         assert_eq!(
-            pending.take_due(20, 100).map(|due| due.rows()),
-            Some(vec![1, 2, 4])
+            (layout.spacing_ns, layout.loop_ns, layout.longest_ns),
+            (10, 30, 25)
         );
-        assert_eq!(pending.emitted_before, 20);
-        assert_eq!(pending.first_virtual_row(), Some(0));
+        assert_eq!(layout.mean_session_ns, (25 + 5 + 5) / 3);
+        // One lane starts a session every 10 ns: 6e9 a minute.
+        assert_eq!(layout.lanes_for(12e9), 2);
+        assert_eq!(layout.lanes_for(0.1), 1);
+        assert!(Layout::new(vec![3, 1], &HashMap::from([(0, 3)])).is_err());
     }
 
     #[test]
-    fn pending_caps_rows_but_emits_at_least_one_bucket() {
-        let mut pending = Pending::new(10, 0);
-        pending.add(&[7, 8, 9], &[1, 2, 11]);
+    fn lanes_are_spread_over_a_loop() {
+        let layout = Layout::new(
+            (0..1000).collect(),
+            &(0..100).map(|s| (s * 10, s * 10 + 9)).collect(),
+        )
+        .unwrap();
+        let mut offsets: Vec<i64> = (0..8).map(|lane| layout.offset(lane)).collect();
+        assert_eq!(offsets[0], 0);
+        offsets.sort_unstable();
+        let gaps: Vec<i64> = offsets
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .chain([1000 - offsets[7]])
+            .collect();
+        // Golden-ratio steps leave gaps of at most three sizes (the three-gap theorem), none far
+        // below an even share of the loop.
+        assert!(gaps.iter().all(|gap| *gap >= 1000 / 16), "{gaps:?}");
+    }
+
+    #[test]
+    fn a_lane_reaches_one_row_range_per_loop() {
+        let layout = layout();
+        let lanes = Lanes {
+            origin: 1_000,
+            counts: vec![LaneCount {
+                wall: 1_000,
+                lanes: 1,
+            }],
+        };
+        // Lane 0 reaches table time t of loop 0 at 1000 + t, and of loop 1 at 1030 + t.
         assert_eq!(
-            pending.take_due(30, 1).map(|due| due.rows()),
-            Some(vec![7, 8])
+            layout.runs(&lanes, 1_004, 1_012),
+            vec![Run {
+                lane: 0,
+                pass: 1,
+                base: 1_000,
+                rows: 1..4
+            }]
         );
-        assert_eq!(pending.emitted_before, 10);
-        assert_eq!(pending.take_due(30, 1).map(|due| due.rows()), Some(vec![9]));
+        let across = layout.runs(&lanes, 1_024, 1_035);
+        assert_eq!(
+            across,
+            vec![
+                Run {
+                    lane: 0,
+                    pass: 1,
+                    base: 1_000,
+                    rows: 6..8
+                },
+                Run {
+                    lane: 0,
+                    pass: 2,
+                    base: 1_030,
+                    rows: 0..2
+                },
+            ]
+        );
     }
 
     #[test]
-    fn buckets_put_back_wait_as_before() {
-        let mut pending = Pending::new(10, 0);
-        pending.add(&[7, 8, 9], &[1, 12, 25]);
-        let due = pending.take_due(30, 100).unwrap();
-        assert_eq!(due.row_count(), 3);
-        assert_eq!(pending.emitted_before, 30);
-        pending.put_back(due);
-        assert_eq!((pending.emitted_before, pending.waiting), (0, 3));
-        assert_eq!(pending.take_due(30, 1).map(|due| due.rows()), Some(vec![7]));
-    }
-
-    #[test]
-    fn source_rows_sort_by_row_id() {
-        let ids = arrow_array::UInt64Array::from(vec![3, 1, 2]);
-        let order = sort_to_indices(&ids, None, None).unwrap();
-        let sorted = arrow_select::take::take(&ids, &order, None).unwrap();
-        assert_eq!(sorted.as_primitive::<UInt64Type>().values(), &[1, 2, 3]);
+    fn lane_counts_change_for_sessions_that_start_later() {
+        let lanes = Lanes::empty(100).changed(100, 3).changed(150, 1);
+        assert_eq!((lanes.at(99), lanes.at(100), lanes.at(160)), (0, 3, 1));
+        assert_eq!(lanes.most_since(120), 3);
+        assert_eq!(lanes.most_since(150), 1);
+        assert_eq!(lanes.fewest_between(120, 160), 1);
+        assert_eq!(lanes.fewest_between(100, 140), 3);
+        assert_eq!(lanes.fewest_between(160, 120), u32::MAX);
+        // Lane 2, off from 150, plays its sessions for less than DRAIN_NS more, and starts none
+        // after 150.
+        assert!(lanes.plays(2, 120, 149 + DRAIN_NS));
+        assert!(!lanes.plays(2, 120, 150 + DRAIN_NS));
+        assert!(!lanes.plays(2, 160, 170));
+        assert!(lanes.plays(0, 120, 151 + DRAIN_NS));
+        assert_eq!(lanes.clone().changed(200, 1), lanes);
+        // A change never goes back before the last.
+        assert_eq!(
+            lanes.clone().changed(90, 2).counts.last().unwrap().wall,
+            150
+        );
+        let later = lanes.clone().shifted(50);
+        assert_eq!((later.origin, later.at(160), later.at(200)), (150, 3, 1));
+        assert_eq!(
+            lanes.since(170).counts,
+            vec![LaneCount {
+                wall: 150,
+                lanes: 1
+            }]
+        );
     }
 }

@@ -13,6 +13,7 @@ traces: they stay in `data/`, which git ignores.
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 import pyarrow as pa
@@ -28,43 +29,76 @@ HOSTED_SOURCE_PROJECT = "agent-traces-560644"
 CHUNK = 50_000
 
 
-def export(project_id: str, rows: int) -> None:
+# The hosted source fails to decode `start_time` in about a thousand rows near row 10.6M ("RLE index
+# out of bounds"). Rows around them have `start_time` equal to `observed_time` in 99.9% of cases.
+UNREADABLE = "start_time"
+SMALLEST_UNREADABLE = 1_000
+
+
+def read_rows(source: spiral.Table, start: int, end: int) -> pa.Table:
+    """Rows `start` to `end` of `source` in arrival order. Where `UNREADABLE` cannot be decoded,
+    it takes `observed_time`'s values, in runs of at most `SMALLEST_UNREADABLE` rows."""
+    try:
+        part = source.scan(row_ids=[(start, end)], row_id_column="_r").to_table()
+    except pa.ArrowInvalid as error:
+        if end - start > SMALLEST_UNREADABLE:
+            middle = (start + end) // 2
+            return pa.concat_tables([read_rows(source, start, middle), read_rows(source, middle, end)])
+        names = source.schema().names
+        columns = [name for name in names if name != UNREADABLE]
+        part = source.scan(row_ids=[(start, end)], columns=columns, row_id_column="_r").to_table()
+        part = part.append_column(UNREADABLE, part["observed_time"]).select([*names, "_r"])
+        log(f"  rows {start:,}..{end:,}: {UNREADABLE} is unreadable ({str(error)[:100]}); took observed_time")
+    return part.sort_by([("_r", "ascending")]).drop_columns(["_r"])
+
+
+def export(project_id: str, rows: int, out: Path = DATA) -> None:
     head = client().project(project_id).branch(BRANCH)
     source = head.table(SOURCE)
     total = sum(s.estimated_rows or (s.end - s.start) for s in source.scan(columns=["observed_time"]).splits())
     rows = min(rows, total)
     log(f"{project_id}/{SOURCE}: {total:,} rows; exporting the first {rows:,}")
-    DATA.mkdir(exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     writer = None
     try:
         for start in range(0, rows, CHUNK):
-            part = source.scan(row_ids=[(start, min(rows, start + CHUNK))], row_id_column="_r").to_table()
-            part = part.sort_by([("_r", "ascending")]).drop_columns(["_r"])
+            part = read_rows(source, start, min(rows, start + CHUNK))
             if writer is None:
-                writer = pq.ParquetWriter(DATA / f"{SOURCE}.parquet", part.schema)
+                writer = pq.ParquetWriter(out / f"{SOURCE}.parquet", part.schema)
             writer.write_table(part)
             log(f"  {start + part.num_rows:,} / {rows:,} rows")
     finally:
         if writer is not None:
             writer.close()
-    observed = pq.read_table(DATA / f"{SOURCE}.parquet", columns=["observed_time"])["observed_time"]
+    observed = pq.read_table(out / f"{SOURCE}.parquet", columns=["observed_time"])["observed_time"]
     last_ns = pc.max(observed.cast(pa.int64())).as_py()
     windows = head.table(WINDOWS).scan().to_table()
     windows = windows.filter(pc.less_equal(windows["first_observed_time"].cast(pa.int64()), last_ns))
-    pq.write_table(windows, DATA / f"{WINDOWS}.parquet")
-    log(f"wrote {rows:,} observations and {windows.num_rows:,} session windows to {DATA}")
+    pq.write_table(windows, out / f"{WINDOWS}.parquet")
+    log(f"wrote {rows:,} observations and {windows.num_rows:,} session windows to {out}")
+
+
+APPEND_ATTEMPTS = 5
 
 
 def append(writer: spiral.TableWriter, part: pa.Table) -> None:
-    """Append `part`, halving it while the write rejects it as too large."""
-    try:
-        writer.append(part)
-    except spiral.SpiralError as error:
-        if "exceeds" not in str(error) or part.num_rows < 2:
-            raise
-        half = part.num_rows // 2
-        append(writer, part.slice(0, half))
-        append(writer, part.slice(half))
+    """Append `part`, halving it while the write rejects it as too large, and trying a failed upload
+    again: a load of the whole source makes hundreds, and storage times out on the odd one. A
+    failed append leaves nothing in the writer."""
+    for attempt in range(1, APPEND_ATTEMPTS + 1):
+        try:
+            writer.append(part)
+            return
+        except spiral.SpiralError as error:
+            if "exceeds" in str(error) and part.num_rows >= 2:
+                half = part.num_rows // 2
+                append(writer, part.slice(0, half))
+                append(writer, part.slice(half))
+                return
+            if attempt == APPEND_ATTEMPTS:
+                raise
+            log(f"  append failed ({str(error)[:120]}); trying again ({attempt}/{APPEND_ATTEMPTS})")
+            time.sleep(2**attempt)
 
 
 def load(project_id: str) -> None:
@@ -94,11 +128,12 @@ def main() -> None:
     export_parser = commands.add_parser("export", help="copy the source's first rows to data/")
     export_parser.add_argument("--from-project", default=HOSTED_SOURCE_PROJECT)
     export_parser.add_argument("--rows", type=int, default=200_000)
+    export_parser.add_argument("--out", type=Path, default=DATA, help="the directory to write to (default: data/)")
     load_parser = commands.add_parser("load", help="create the source tables in a project from data/")
     add_project_arguments(load_parser)
     args = parser.parse_args()
     if args.command == "export":
-        export(args.from_project, args.rows)
+        export(args.from_project, args.rows, args.out)
     else:
         load(args.project)
 
