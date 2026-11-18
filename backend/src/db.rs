@@ -126,6 +126,8 @@ pub struct LastBatch {
     pub ingested_at: DateTime<Utc>,
     /// How long a replayed session lasts on average, as the replay that wrote the batch measured.
     pub session_ns: Option<i64>,
+    /// How far folds had reached when the replay took the batch, as `FoldStatus` JSON.
+    pub fold: Option<serde_json::Value>,
 }
 
 pub struct Status {
@@ -269,6 +271,25 @@ impl Store {
         Ok(())
     }
 
+    /// The batches ingested after `folded`, which wait for a fold: how many, and when the oldest
+    /// was ingested.
+    pub async fn unfolded(
+        &self,
+        project: &str,
+        folded: i64,
+    ) -> Result<(i64, Option<DateTime<Utc>>)> {
+        let row = self
+            .client()
+            .await?
+            .query_one(
+                "SELECT count(*), min(ingested_at) FROM replayer_batches \
+                 WHERE project_id = $1 AND batch_seq > $2 AND ingested_at IS NOT NULL",
+                &[&project, &folded],
+            )
+            .await?;
+        Ok((row.get(0), row.get(1)))
+    }
+
     pub async fn ingested(&self, project: &str, batch_seq: i64) -> Result<()> {
         let client = self.client().await?;
         client
@@ -293,7 +314,7 @@ impl Store {
         let client = self.client().await?;
         let last = client
             .query_opt(
-                "SELECT batch_seq, rows, ingested_at, (state->>'session_ns')::bigint \
+                "SELECT batch_seq, rows, ingested_at, (state->>'session_ns')::bigint, state->'fold' \
                  FROM replayer_batches \
                  WHERE project_id = $1 AND ingested_at IS NOT NULL ORDER BY batch_seq DESC LIMIT 1",
                 &[&project],
@@ -319,6 +340,7 @@ impl Store {
                 rows: row.get(1),
                 ingested_at: row.get(2),
                 session_ns: row.get(3),
+                fold: row.get(4),
             }),
             rows_last_minute: minute.get(0),
             holder_active: holder.is_some_and(|row| row.get(0)),

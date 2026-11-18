@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useState, type CSSProperties } from "rea
 
 import { useNow } from "../data/live.tsx";
 import { pollLoop } from "../data/poll.ts";
-import { ago, compact } from "../format.ts";
+import { ago, compact, duration } from "../format.ts";
 import { ApiError, api } from "../spiral/session.ts";
 
 /** What `/api/replayer` reports. */
@@ -19,12 +19,16 @@ interface Replayer {
   active: boolean;
   lastBatch: { batchSeq: number; rows: number; ingestedAt: number } | null;
   rowsPerMinute: number;
+  /** How far folds had reached when the replay took its last batch. */
+  fold: { batch: number | null; waitingBatches: number; lagMs: number; measuredAt: number } | null;
   /** Whether this user may change the settings: they can write `observations_live`. */
   canChange: boolean;
 }
 
 /** The numbers of sessions replaying at once the slider stops at: close together where a step matters. */
-const TARGETS = [25, 50, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000];
+const TARGETS = [25, 50, 100, 200, 300, 500, 750, 1000, 2000, 3000, 5000, 10_000, 20_000, 30_000, 50_000, 100_000];
+/** A fold measurement older than this says nothing about now. */
+const FOLD_STALE_MS = 60_000;
 /** How long the slider rests on a number before it is saved. */
 const SETTLE_MS = 350;
 
@@ -108,6 +112,7 @@ export function ReplayerControls() {
   const stop = nearestStop(target);
   const startsPerMinute = target / replayer.sessionMinutes;
   const last = replayer.lastBatch;
+  const fold = replayer.fold;
   return (
     <section className="at-replayer" aria-label="Replayer">
       <div className="at-replayer-status">
@@ -116,6 +121,14 @@ export function ReplayerControls() {
           <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>{" "}
           {compact(replayer.rowsPerMinute)} rows ingested in the last minute
           {last && <>, the last batch {ago(last.ingestedAt, now)}</>}.
+          {fold && now - fold.measuredAt < FOLD_STALE_MS && (
+            <>
+              {" "}
+              {fold.waitingBatches === 0
+                ? "Folds have reached every ingested batch."
+                : `Folds trail ingest by ${duration(fold.lagMs)}, ${fold.waitingBatches} ${fold.waitingBatches === 1 ? "batch" : "batches"} waiting.`}
+            </>
+          )}
         </p>
       </div>
       {replayer.canChange ? (

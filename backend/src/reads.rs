@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use arrow_array::cast::AsArray;
@@ -29,6 +30,7 @@ use spiral::expr::{self, Expr};
 use spiral::{Expression, NamedExpression, ScanOptions, Table};
 
 use crate::arrow_util::{column, read_all, row_ids, without};
+use crate::log;
 use crate::outcomes::{outcomes, session_outcome};
 use crate::platform::{BRANCH, LIVE};
 use crate::server::{ApiError, AppState, query_int};
@@ -383,6 +385,12 @@ pub(crate) async fn live_table(state: &AppState, headers: &HeaderMap) -> Result<
         .map_err(|_| ApiError::new(404, format!("{LIVE} is not readable")))
 }
 
+/// `work`'s result and how long it took.
+async fn timed<T>(work: impl Future<Output = Result<T>>) -> Result<(T, Duration)> {
+    let started = Instant::now();
+    Ok((work.await?, started.elapsed()))
+}
+
 /// What `observations_live` gained after row ID `after`, unless its version is `version`.
 pub async fn live_rows(
     State(state): State<AppState>,
@@ -404,21 +412,40 @@ pub async fn live_rows(
         return Ok(Json(json!({"version": version_id, "newestRow": null})));
     };
     let rows = after..newest + 1;
+    let started = Instant::now();
     let (sessions, texts, events, outcomes) = tokio::try_join!(
-        sessions(&table, rows.clone()),
-        texts(&table, rows.clone()),
-        recent(&table, rows.clone(), since_ms),
-        outcomes(&table, rows),
+        timed(sessions(&table, rows.clone())),
+        timed(texts(&table, rows.clone())),
+        timed(recent(&table, rows.clone(), since_ms)),
+        timed(outcomes(&table, rows)),
     )
     .map_err(ApiError::internal)?;
-    Ok(Json(json!({
+    let scanned = started.elapsed();
+    let body = json!({
         "version": version_id,
         "newestRow": newest,
-        "sessions": json_columns(&sessions).map_err(ApiError::internal)?,
-        "texts": json_columns(&texts).map_err(ApiError::internal)?,
-        "events": json_columns(&events).map_err(ApiError::internal)?,
-        "outcomes": outcomes,
-    })))
+        "sessions": json_columns(&sessions.0).map_err(ApiError::internal)?,
+        "texts": json_columns(&texts.0).map_err(ApiError::internal)?,
+        "events": json_columns(&events.0).map_err(ApiError::internal)?,
+        "outcomes": outcomes.0,
+    });
+    // A first read covers the whole table; say where its time goes.
+    if after == 0 {
+        log!(
+            "first read of {LIVE} through row {newest}: sessions {:.2}s ({} rows), texts {:.2}s ({}), \
+             events {:.2}s ({}), outcomes {:.2}s; scans {:.2}s, JSON {:.2}s",
+            sessions.1.as_secs_f64(),
+            sessions.0.num_rows(),
+            texts.1.as_secs_f64(),
+            texts.0.num_rows(),
+            events.1.as_secs_f64(),
+            events.0.num_rows(),
+            outcomes.1.as_secs_f64(),
+            scanned.as_secs_f64(),
+            (started.elapsed() - scanned).as_secs_f64(),
+        );
+    }
+    Ok(Json(body))
 }
 
 /// One session's rows after row ID `after`; the bloom filter on `session_id` lets the scan skip

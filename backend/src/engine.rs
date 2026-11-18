@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::{
@@ -82,6 +82,33 @@ pub struct ReplayState {
     /// of sessions replaying at once into a rate of starting them with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_ns: Option<i64>,
+    /// How far folds had reached when the batch was taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fold: Option<FoldStatus>,
+}
+
+/// How far folds have reached: the newest batch in `observations_live`, and the batches ingested
+/// after it, which wait for a fold.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FoldStatus {
+    pub batch: Option<i64>,
+    pub waiting: i64,
+    /// How long the oldest waiting batch has waited.
+    pub lag_ms: i64,
+    pub measured_at_ms: i64,
+}
+
+/// Where the last batch's time went, and how many rows wait for later batches.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BatchTimings {
+    /// Reading the schedule columns of the rows the reader reached.
+    pub reach: Duration,
+    /// Reading the batch's rows from the source by row ID.
+    pub read: Duration,
+    /// Replaying them into the live table's rows.
+    pub shape: Duration,
+    pub bytes: usize,
+    pub waiting: usize,
 }
 
 pub fn now_ns() -> i64 {
@@ -553,6 +580,7 @@ struct Pending {
     interval_ns: i64,
     emitted_before: i64,
     buckets: BTreeMap<i64, Vec<i64>>,
+    waiting: usize,
 }
 
 impl Pending {
@@ -561,6 +589,7 @@ impl Pending {
             interval_ns,
             emitted_before,
             buckets: BTreeMap::new(),
+            waiting: 0,
         }
     }
 
@@ -573,6 +602,7 @@ impl Pending {
                     .entry(arrival.div_euclid(self.interval_ns))
                     .or_default()
                     .push(*row);
+                self.waiting += 1;
             }
         }
     }
@@ -594,6 +624,7 @@ impl Pending {
             rows.extend(self.buckets.remove(&key).expect("a due bucket"));
             self.emitted_before = (key + 1) * self.interval_ns;
         }
+        self.waiting -= rows.len();
         (!rows.is_empty()).then_some(rows)
     }
 
@@ -705,6 +736,7 @@ pub struct Replay {
     spawns: Spawns,
     /// The bytes a replayed row has taken, on average in the last batch.
     row_bytes: usize,
+    timings: BatchTimings,
     last_ns: i64,
     interval_ns: i64,
     backfill_ns: i64,
@@ -761,11 +793,17 @@ impl Replay {
             clock,
             spawns,
             row_bytes: ROW_BYTES_GUESS,
+            timings: BatchTimings::default(),
             last_ns,
             interval_ns,
             backfill_ns,
             run: None,
         })
+    }
+
+    /// Where the last batch's time went.
+    pub fn timings(&self) -> BatchTimings {
+        self.timings
     }
 
     /// Resume after `state`'s batch, or start fresh when it is None. `stopped` shifts the
@@ -834,6 +872,7 @@ impl Replay {
             .as_mut()
             .ok_or_else(|| anyhow!("start the replay first"))?;
         // Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
+        let started = Instant::now();
         let reach = run.schedule.position_at(now_ns);
         for taken in run.reader.take_until(reach).await? {
             let arrivals = arrival_times(
@@ -854,6 +893,7 @@ impl Replay {
         let Some(due) = run.pending.take_due(now_ns - DUE_MARGIN_NS, row_cap) else {
             return Ok(None);
         };
+        let reached = Instant::now();
         let batch = replayed(
             &self.source,
             self.timed_rows,
@@ -863,8 +903,17 @@ impl Replay {
             &run.schedule,
         )
         .await?;
-        self.row_bytes = batch_bytes(&batch) / batch.num_rows().max(1);
+        let read = Instant::now();
+        let bytes = batch_bytes(&batch);
+        self.row_bytes = bytes / batch.num_rows().max(1);
         let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
+        self.timings = BatchTimings {
+            reach: reached - started,
+            read: read - reached,
+            shape: read.elapsed(),
+            bytes,
+            waiting: run.pending.waiting,
+        };
         let reader_row = run.reader.next_virtual_row() as i64;
         let state = ReplayState {
             batch_seq: run.batch_seq,
@@ -878,6 +927,7 @@ impl Replay {
             replay_pass: run.reader.replay_pass(),
             source_time: run.reader.read_through,
             session_ns: Some(self.clock.mean_session_ns()),
+            fold: None,
         };
         run.batch_seq += 1;
         Ok(Some((rows, state)))

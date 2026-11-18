@@ -18,20 +18,26 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
+use chrono::Utc;
+use parking_lot::Mutex;
 use rand::Rng as _;
-use spiral::Table;
+use spiral::{Client, Table};
 use tokio::sync::watch;
 
 use crate::arrow_util::cast_to;
 use crate::config::Config;
 use crate::db::{Lease, Store};
-use crate::engine::{Replay, ReplayState, now_ns};
+use crate::engine::{FoldStatus, Replay, ReplayState, now_ns};
 use crate::log;
-use crate::platform::{BRANCH, LIVE, drain, installation_client, main_head, newest_batch};
+use crate::platform::{
+    BRANCH, LIVE, drain, folded_since, installation_client, main_head, newest_batch,
+};
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 
 const RETRY: Duration = Duration::from_secs(30);
 const INGEST_ATTEMPTS: u32 = 30;
+/// How often the replayer looks how far folds have reached.
+const FOLD_CHECK: Duration = Duration::from_secs(15);
 
 pub struct ReplayerRole {
     config: Arc<Config>,
@@ -45,6 +51,49 @@ async fn wait(stopping: &mut watch::Receiver<bool>, duration: Duration) -> bool 
     }
     let _ = tokio::time::timeout(duration, stopping.changed()).await;
     *stopping.borrow()
+}
+
+/// Looks every FOLD_CHECK how far folds have reached and how long the batches ingested after
+/// that have waited, logs it, and keeps it in `status` for the next batch's state, where the app
+/// reads it. It reads only the rows appended since its last look.
+async fn watch_folds(
+    client: Client,
+    project: String,
+    store: Store,
+    status: Arc<Mutex<Option<FoldStatus>>>,
+) {
+    let mut from = 0u64;
+    let mut folded: Option<i64> = None;
+    loop {
+        tokio::time::sleep(FOLD_CHECK).await;
+        let measured = async {
+            let head = main_head(&client, &project).await?;
+            let (batch, newest_row) = folded_since(&head, from).await?;
+            from = newest_row.unwrap_or(from);
+            folded = folded.max(batch);
+            let (waiting, oldest) = store.unfolded(&project, folded.unwrap_or(-1)).await?;
+            let now = Utc::now();
+            anyhow::Ok(FoldStatus {
+                batch: folded,
+                waiting,
+                lag_ms: oldest.map_or(0, |at| (now - at).num_milliseconds().max(0)),
+                measured_at_ms: now.timestamp_millis(),
+            })
+        }
+        .await;
+        match measured {
+            Ok(fold) => {
+                log!(
+                    "replayer: folds reached batch {}; {} batches wait, the oldest for {:.1}s",
+                    fold.batch.map_or("none".to_owned(), |b| b.to_string()),
+                    fold.waiting,
+                    fold.lag_ms as f64 / 1e3,
+                );
+                *status.lock() = Some(fold);
+            }
+            Err(error) => log!("replayer: looking at folds failed: {error:#}"),
+        }
+    }
 }
 
 /// Ingest `batches` as one segment, retrying with the same rows after an error: the handle's
@@ -138,6 +187,42 @@ impl ReplayerRole {
             Some(state) => log!("replayer: resuming after batch {}", state.batch_seq),
             None => log!("replayer: starting afresh"),
         }
+        let fold = Arc::new(Mutex::new(None));
+        let watcher = tokio::spawn(watch_folds(
+            client.clone(),
+            project.clone(),
+            self.store.clone(),
+            Arc::clone(&fold),
+        ));
+        let served = self
+            .replay(
+                lease,
+                &mut replay,
+                &table,
+                &schema,
+                &mut state,
+                &fold,
+                stopping,
+            )
+            .await;
+        watcher.abort();
+        served
+    }
+
+    /// Takes and ingests due batches until the role stops, following the settings each interval.
+    #[expect(clippy::too_many_arguments)]
+    async fn replay(
+        &self,
+        lease: &Lease,
+        replay: &mut Replay,
+        table: &Table,
+        schema: &arrow_schema::SchemaRef,
+        state: &mut Option<ReplayState>,
+        fold: &Mutex<Option<FoldStatus>>,
+        stopping: &mut watch::Receiver<bool>,
+    ) -> Result<()> {
+        let config = &self.config;
+        let project = &config.platform.project;
         let interval = Duration::from_secs_f64(config.interval_seconds);
         // The schedule settings the replay runs with; None until it (re)starts.
         let mut applied: Option<(f64, f64)> = None;
@@ -161,27 +246,35 @@ impl ReplayerRole {
                 applied = Some(settings.schedule());
             }
             while !*stopping.borrow() {
-                let Some((rows, next)) = replay
+                let Some((rows, mut next)) = replay
                     .take(now_ns(), config.max_batch_rows, MAX_BYTES)
                     .await?
                 else {
                     break;
                 };
+                next.fold = *fold.lock();
                 self.store.save(project, &next, rows.num_rows()).await?;
                 let started = Instant::now();
-                let batches = record_batches(&cast_to(&rows, &schema)?, RECORD_BATCH_BYTES)?;
-                let segment = ingest(&table, &batches).await?;
+                let batches = record_batches(&cast_to(&rows, schema)?, RECORD_BATCH_BYTES)?;
+                let segment = ingest(table, &batches).await?;
                 self.store.ingested(project, next.batch_seq).await?;
                 let writer: String = segment.writer.to_string().chars().take(13).collect();
+                let took = replay.timings();
                 log!(
-                    "replayer: batch {}: {} rows in pass {}, ingested in {:.2}s (segment {} of writer {writer})",
+                    "replayer: batch {}: {} rows ({:.1} MB) in pass {}, ingested in {:.2}s \
+                     (segment {} of writer {writer}); reach {:.2}s, read {:.2}s, shape {:.2}s; {} rows wait",
                     next.batch_seq,
                     rows.num_rows(),
+                    took.bytes as f64 / 1e6,
                     next.replay_pass,
                     started.elapsed().as_secs_f64(),
                     segment.sequence.0,
+                    took.reach.as_secs_f64(),
+                    took.read.as_secs_f64(),
+                    took.shape.as_secs_f64(),
+                    took.waiting,
                 );
-                state = Some(next);
+                *state = Some(next);
             }
             wait(stopping, interval.saturating_sub(tick.elapsed())).await;
         }

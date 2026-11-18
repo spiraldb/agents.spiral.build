@@ -18,7 +18,7 @@ use spiral::resources::task::{
 use spiral::{BranchHead, Client, ScanOptions, Table};
 use uuid::Uuid;
 
-use crate::arrow_util::{column, read_all};
+use crate::arrow_util::{column, read_all, row_ids};
 use crate::config::Platform;
 use crate::log;
 
@@ -194,6 +194,52 @@ pub async fn drain(client: &Client, project: &str, table: &str) -> Result<usize>
         published += versions;
         log!("  folded {table}: {versions} version(s)");
     }
+}
+
+/// The newest `batch_seq` among the rows of the folded table from row ID `from` on, and the newest
+/// row ID: a watcher passes the row ID it saw last, so each look reads only the rows appended
+/// since.
+pub async fn folded_since(head: &BranchHead, from: u64) -> Result<(Option<i64>, Option<u64>)> {
+    const ROW_ID: &str = "_row_id";
+    let table = head.table(LIVE).await?;
+    let top = |column: &str| {
+        Some(Emit::TopK(TopK {
+            k: 1,
+            keys: vec![SortKey {
+                column: column.to_owned(),
+                descending: Some(true),
+                nulls_first: None,
+            }],
+        }))
+    };
+    let scan = table
+        .scan(ScanOptions {
+            columns: Some(vec!["batch_seq".to_owned()]),
+            row_ids: row_ids(from..u64::MAX),
+            row_id_column: Some(ROW_ID.to_owned()),
+            emit: top(ROW_ID),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let newest = read_all(scan).await?;
+    let ids = arrow_cast::cast(column(&newest, ROW_ID)?, &arrow_schema::DataType::Int64)?;
+    let ids = ids.as_primitive::<Int64Type>();
+    let Some(newest_row) = (!ids.is_empty() && ids.is_valid(0)).then(|| ids.value(0) as u64) else {
+        return Ok((None, None));
+    };
+    let scan = table
+        .scan(ScanOptions {
+            columns: Some(vec!["batch_seq".to_owned()]),
+            row_ids: row_ids(from..newest_row + 1),
+            emit: top("batch_seq"),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let top = read_all(scan).await?;
+    let batches = arrow_cast::cast(column(&top, "batch_seq")?, &arrow_schema::DataType::Int64)?;
+    let batches = batches.as_primitive::<Int64Type>();
+    let batch = (!batches.is_empty() && batches.is_valid(0)).then(|| batches.value(0));
+    Ok((batch, Some(newest_row)))
 }
 
 /// The newest `batch_seq` in the folded table, or None when it holds no rows.

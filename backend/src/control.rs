@@ -26,7 +26,9 @@ const PERMISSION: &str = "table:write";
 /// what SWE-chat's sessions come to with their pauses capped at a minute (see `gaps`).
 const DEFAULT_SESSION_MINUTES: f64 = 27.5;
 /// The most sessions the app may ask to replay at once.
-const MAX_ACTIVE_SESSIONS: f64 = 10_000.0;
+const MAX_ACTIVE_SESSIONS: f64 = 100_000.0;
+/// The most sessions the replay may start a minute: 100,000 at once at 27.5 minutes each.
+const MAX_SESSIONS_PER_MINUTE: f64 = 5_000.0;
 /// How long a permission decision serves the same user's later status reads.
 const DECISION_TTL: Duration = Duration::from_secs(30);
 
@@ -100,12 +102,12 @@ impl Change {
         };
         let sessions_per_minute = number("sessionsPerMinute")?;
         if let Some(rate) = sessions_per_minute
-            && !(rate > 0.0 && rate <= 600.0)
+            && !(rate > 0.0 && rate <= MAX_SESSIONS_PER_MINUTE)
         {
             return Err(ApiError::unprocessable(
                 "sessionsPerMinute",
                 "range",
-                "Input should be greater than 0 and less than or equal to 600",
+                "Input should be greater than 0 and less than or equal to 5000",
             ));
         }
         let active_sessions = number("activeSessions")?;
@@ -115,7 +117,7 @@ impl Change {
             return Err(ApiError::unprocessable(
                 "activeSessions",
                 "range",
-                "Input should be at least 1 and at most 10000",
+                "Input should be at least 1 and at most 100000",
             ));
         }
         Ok(Self {
@@ -194,6 +196,19 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
         .await
         .map_err(ApiError::internal)?;
     let minutes = session_minutes(&status);
+    // How far folds had reached when the replay took its last batch.
+    let fold = status
+        .last_batch
+        .as_ref()
+        .and_then(|last| last.fold.as_ref())
+        .map(|fold| {
+            json!({
+                "batch": fold.get("batch"),
+                "waitingBatches": fold.get("waiting"),
+                "lagMs": fold.get("lag_ms"),
+                "measuredAt": fold.get("measured_at_ms"),
+            })
+        });
     let last_batch = status.last_batch.map(|last| {
         json!({
             "batchSeq": last.batch_seq,
@@ -211,6 +226,7 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
         "active": status.holder_active,
         "lastBatch": last_batch,
         "rowsPerMinute": status.rows_last_minute,
+        "fold": fold,
         "canChange": can_change(state, caller, false).await,
     }))
 }
@@ -247,7 +263,7 @@ pub async fn put_replayer(
                 .status(project)
                 .await
                 .map_err(ApiError::internal)?;
-            Some(active / session_minutes(&status))
+            Some((active / session_minutes(&status)).min(MAX_SESSIONS_PER_MINUTE))
         }
         None => change.sessions_per_minute,
     };
