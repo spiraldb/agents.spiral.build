@@ -2,11 +2,10 @@ import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, typ
 import { useNavigate } from "react-router-dom";
 
 import { countThrough, type LiveEvent, type Session } from "../data/liveStore.ts";
-import { harnessKey } from "../format.ts";
+import { duration, harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { useWidth } from "./useWidth.ts";
 
-const WINDOW_MS = 10 * 60_000;
 const MAX_LANES = 14;
 const LANE = 30;
 const AXIS = 24;
@@ -16,6 +15,8 @@ const COUNT_GAP = 20;
 const COUNT_WIDTH = 28;
 /** The least space between axis labels. */
 const MIN_LABEL_GAP = 64;
+/** Spacings the axis labels may take; the window is a whole number of each. */
+const LABEL_STEPS_MS = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000, 30 * 60_000];
 /** How long a session may go without an event before another session takes its row. */
 const QUIET_MS = 60_000;
 
@@ -50,7 +51,7 @@ function labelColumn(width: number): { isWide: boolean; width: number; chars: nu
 }
 
 /**
- * Each lane is a session active in the ten minutes before `now`, the playhead; events drift left as
+ * Each lane is a session active in the `windowMs` before `now`, the playhead; events drift left as
  * it moves. Rows a fold brought that the playhead has not reached wait right of the plot, and
  * emerge at its edge as it reaches them.
  *
@@ -59,11 +60,16 @@ function labelColumn(width: number): { isWide: boolean; width: number; chars: nu
  * (useDrift). The ribbon holds thousands of ticks, and placing them all again each second stalls
  * the page.
  */
-export function LiveRibbon({ events, byId, now, clock }: {
+export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel }: {
   events: LiveEvent[];
   byId: ReadonlyMap<string, Session>;
   now: number;
   clock: () => number;
+  windowMs: number;
+  /** The window in words, after "the past": "15 minutes", "hour". */
+  span: string;
+  /** The axis label at the playhead. */
+  nowLabel: string;
 }) {
   const navigate = useNavigate();
   const box = useRef<HTMLDivElement>(null);
@@ -71,12 +77,12 @@ export function LiveRibbon({ events, byId, now, clock }: {
   const width = useWidth(box);
   const uid = useId().replace(/[^\w-]/g, "");
   const [origin] = useState(() => Date.now());
-  const from = now - WINDOW_MS;
+  const from = now - windowMs;
   const minute = Math.floor(now / 60_000);
 
   // Once a fold, or once a minute to drop events the window has left, not once a second.
   const groups = useMemo(() => {
-    const cutoff = (minute - 11) * 60_000;
+    const cutoff = (minute - 1) * 60_000 - windowMs;
     const result = new Map<string, Group>();
     for (const e of events) {
       if (e.at < cutoff) continue;
@@ -85,7 +91,7 @@ export function LiveRibbon({ events, byId, now, clock }: {
       else result.set(e.sessionId, { events: [e] });
     }
     return result;
-  }, [events, minute]);
+  }, [events, minute, windowMs]);
 
   const lanes = useMemo(() => {
     const result: Lane[] = [];
@@ -111,16 +117,18 @@ export function LiveRibbon({ events, byId, now, clock }: {
   const placed = shown.sort((a, b) => (a.session.id < b.session.id ? -1 : 1));
   const label = labelColumn(width);
   const plot = Math.max(0, width - label.width - 16);
-  const pxPerMs = plot / WINDOW_MS;
+  const pxPerMs = plot / windowMs;
   const height = AXIS + Math.max(1, shown.length) * LANE + 6;
-  const everyMinutes = [1, 2, 5].find((m) => (plot * m) / 10 >= MIN_LABEL_GAP) ?? 10;
-  const ticks = Array.from({ length: 10 / everyMinutes + 1 }, (_, i) => i * everyMinutes);
-  useDrift(svg, { origin, pxPerMs, left: label.width, now, clock });
+  const fits = (step: number) => windowMs % step === 0 && step * pxPerMs >= MIN_LABEL_GAP;
+  const step = LABEL_STEPS_MS.find(fits) ?? windowMs;
+  // Time before the playhead at each label, left to right.
+  const ticks = Array.from({ length: windowMs / step + 1 }, (_, i) => windowMs - i * step);
+  useDrift(svg, { origin, pxPerMs, left: label.width, now, clock, windowMs });
 
   return (
     <div className="at-ribbon" ref={box}>
       {width > 0 && (
-        <svg ref={svg} width={width} height={height} role="img" aria-label={`${lanes.length} sessions active in the last ten minutes`}>
+        <svg ref={svg} width={width} height={height} role="img" aria-label={`${lanes.length} sessions active in the past ${span}`}>
           <defs>
             {/* Titles are cut by character count; the clip catches wide scripts that still reach the count. */}
             <clipPath id={`${uid}-labels`}>
@@ -132,13 +140,13 @@ export function LiveRibbon({ events, byId, now, clock }: {
           </defs>
           {label.isWide && <text className="at-ribbon-axis at-ribbon-head" x={16} y={14}>Session</text>}
           <text className="at-ribbon-axis at-ribbon-head" x={label.width - COUNT_GAP} y={14} textAnchor="end">Tool calls</text>
-          {ticks.map((i) => {
-            const gx = label.width + (i / 10) * plot;
+          {ticks.map((before) => {
+            const gx = label.width + plot - before * pxPerMs;
             return (
-              <g key={i}>
+              <g key={before}>
                 <line className="at-ribbon-grid" x1={gx} x2={gx} y1={AXIS - 4} y2={height} />
-                <text className="at-ribbon-axis" x={gx} y={14} textAnchor={i === 10 ? "end" : i === 0 ? "start" : "middle"}>
-                  {i === 10 ? "now" : `${10 - i} min`}
+                <text className="at-ribbon-axis" x={gx} y={14} textAnchor={before === 0 ? "end" : before === windowMs ? "start" : "middle"}>
+                  {before === 0 ? nowLabel : duration(before)}
                 </text>
               </g>
             );
@@ -167,8 +175,8 @@ export function LiveRibbon({ events, byId, now, clock }: {
           <line className="at-ribbon-now" x1={label.width + plot} x2={label.width + plot} y1={AXIS - 4} y2={height} />
         </svg>
       )}
-      {lanes.length === 0 && <p className="at-ribbon-note">No session has reported an event in the last ten minutes.</p>}
-      {lanes.length > MAX_LANES && <p className="at-ribbon-note">{lanes.length - MAX_LANES} more sessions reported events in the last ten minutes</p>}
+      {lanes.length === 0 && <p className="at-ribbon-note">No session reported an event in the past {span}.</p>}
+      {lanes.length > MAX_LANES && <p className="at-ribbon-note">{lanes.length - MAX_LANES} more sessions reported events in the past {span}</p>}
     </div>
   );
 }
@@ -185,19 +193,19 @@ const LaneTicks = memo(function LaneTicks({ events, origin, pxPerMs }: { events:
 });
 
 /**
- * Translates every lane's tick group so the window's left edge, `WINDOW_MS` before the playhead,
+ * Translates every lane's tick group so the window's left edge, `windowMs` before the playhead,
  * sits at `left`. Each frame it reads `clock`; when the reader prefers less motion it uses `now`,
  * so the ticks step once a second.
  */
 function useDrift(
   svg: RefObject<SVGSVGElement | null>,
-  place: { origin: number; pxPerMs: number; left: number; now: number; clock: () => number },
+  place: { origin: number; pxPerMs: number; left: number; now: number; clock: () => number; windowMs: number },
 ) {
   const placed = useRef(place);
   const reduced = useRef(false);
   const apply = () => {
-    const { origin, pxPerMs, left, now, clock } = placed.current;
-    const windowStart = (reduced.current ? now : clock()) - WINDOW_MS;
+    const { origin, pxPerMs, left, now, clock, windowMs } = placed.current;
+    const windowStart = (reduced.current ? now : clock()) - windowMs;
     const shift = `translateX(${(left + (origin - windowStart) * pxPerMs).toFixed(2)}px)`;
     for (const group of svg.current?.querySelectorAll<SVGGElement>(".at-ribbon-drift") ?? []) group.style.transform = shift;
   };

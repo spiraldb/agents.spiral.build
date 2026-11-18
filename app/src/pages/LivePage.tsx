@@ -1,49 +1,77 @@
-import { useCallback, useMemo } from "react";
-import { Link } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 
+import { LiveFeed } from "../components/LiveFeed.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
 import { Sparkline } from "../components/Sparkline.tsx";
-import { useLive, useNow, usePlayhead } from "../data/live.tsx";
-import { countThrough, type LiveEvent, type MinuteStats } from "../data/liveStore.ts";
-import { clock, compact, duration, harnessKey } from "../format.ts";
-import { sessionTitle } from "../sessionTitle.ts";
+import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
+import { useLive, useLiveStore, useNow } from "../data/live.tsx";
+import { BUCKET_MS, type Bucket } from "../data/liveStore.ts";
+import { clock, compact, duration } from "../format.ts";
 
-const SPARK_MINUTES = 30;
+/** Points in each throughput line, whatever the range. */
+const SERIES_POINTS = 30;
 const ACTIVE_MS = 2 * 60_000;
 
 export function LivePage() {
   const live = useLive();
-  const playhead = usePlayhead();
+  const store = useLiveStore();
+  const playhead = store?.playhead;
   const now = useNow(1_000);
-  // A fold brings a minute of rows at once; the page shows the playhead's time, which trails the
-  // clock so that each fold's rows play in at the times they happened.
-  const asOf = playhead?.timeAt(now) ?? now;
-  const playheadNow = useCallback(() => playhead?.timeAt(Date.now()) ?? Date.now(), [playhead]);
-  const trail = Math.round((playhead?.trailMs ?? 0) / 5_000) * 5_000;
-  const currentMinute = Math.floor(asOf / 60_000);
+  const [params, setParams] = useSearchParams();
+  const range = rangeByKey(params.get("range"));
+  const [pausedAt, setPausedAt] = useState<number>();
 
-  const series = useMemo(() => lastMinutes(live.minutes, currentMinute, SPARK_MINUTES), [live.minutes, currentMinute]);
+  // A fold brings a minute of rows at once; the page shows the playhead's time, which trails the
+  // clock so that each fold's rows play in at the times they happened. It keeps moving while the
+  // page is paused, so resuming returns to it.
+  const following = playhead?.timeAt(now) ?? now;
+  const asOf = pausedAt ?? following;
+  const playheadNow = useCallback(() => pausedAt ?? playhead?.timeAt(Date.now()) ?? Date.now(), [playhead, pausedAt]);
+  const trail = Math.round((playhead?.trailMs ?? 0) / 5_000) * 5_000;
+
+  useEffect(() => store?.retain(range.ms), [store, range]);
+  useEffect(() => {
+    store?.hold(pausedAt);
+    return () => store?.hold(undefined);
+  }, [store, pausedAt]);
+
+  const chooseRange = (next: TimeRange) =>
+    setParams(next === DEFAULT_RANGE ? {} : { range: next.key }, { replace: true });
+
+  const series = useMemo(() => rates(live.buckets, asOf, range.ms), [live.buckets, asOf, range.ms]);
+  const minute = useMemo(() => lastFullMinute(live.buckets, asOf), [live.buckets, asOf]);
   const active = live.sessions.filter((s) => s.firstSeen <= asOf && s.lastSeen >= asOf - ACTIVE_MS);
-  const lastMinute = series[series.length - 2] ?? { events: 0, toolCalls: 0, tokens: 0 };
-  const latest = useMemo(() => latestMeaningful(live.events, 14, asOf), [live.events, asOf]);
+  const nowLabel = pausedAt === undefined ? "now" : clock(pausedAt);
+  const one = active.length === 1;
 
   return (
     <div className="at-page">
-      <header className="at-page-head">
-        <h1 className="a-title">Live</h1>
-        <p className="app-title-meta">
-          At {clock(asOf)}, {active.length === 1 ? "1 agent session is" : `${active.length} agent sessions are`} working,
-          with {compact(lastMinute.events)} events and {compact(lastMinute.toolCalls)} tool calls in the last full minute.
-        </p>
+      <header className="at-page-head at-live-head">
+        <div>
+          <h1 className="a-title">Live</h1>
+          <p className="app-title-meta">
+            At {clock(asOf)}, {one ? "1 agent session" : `${active.length} agent sessions`}{" "}
+            {pausedAt === undefined ? (one ? "is" : "are") : one ? "was" : "were"} working, with {compact(minute.events)} events
+            and {compact(minute.toolCalls)} tool calls in the last full minute.
+          </p>
+        </div>
+        <TimeControls
+          range={range}
+          onRange={chooseRange}
+          pausedAt={pausedAt}
+          onPause={() => setPausedAt(playheadNow())}
+          onResume={() => setPausedAt(undefined)}
+        />
       </header>
 
       <ReplayerControls />
 
-      <div className="at-metrics" role="group" aria-label="Throughput per minute, last 30 minutes">
-        <Rate label="Events per minute" values={series.map((m) => m.events)} />
-        <Rate label="Tool calls per minute" values={series.map((m) => m.toolCalls)} />
-        <Rate label="Tokens per minute" values={series.map((m) => m.tokens)} />
+      <div className="at-metrics" role="group" aria-label={`Throughput per minute, past ${range.span}`}>
+        <Rate label="Events per minute" last={minute.events} values={series.events} range={range} nowLabel={nowLabel} />
+        <Rate label="Tool calls per minute" last={minute.toolCalls} values={series.toolCalls} range={range} nowLabel={nowLabel} />
+        <Rate label="Tokens per minute" last={minute.tokens} values={series.tokens} range={range} nowLabel={nowLabel} />
       </div>
 
       <section className="at-section">
@@ -51,42 +79,36 @@ export function LivePage() {
           <div>
             <h2 className="a-section">Session activity</h2>
             <p className="at-section-copy">
-              Sessions active in the last ten minutes. A session keeps its row until it has been quiet for a minute. Each
+              Sessions active in the past {range.span}. A session keeps its row until it has been quiet for a minute. Each
               fold's rows play in at the times they happened{trail > 0 && <>, {duration(trail)} behind the clock</>}.
             </p>
           </div>
           <RibbonLegend />
         </div>
-        <LiveRibbon events={live.events} byId={live.byId} now={asOf} clock={playheadNow} />
+        <LiveRibbon
+          events={live.events}
+          byId={live.byId}
+          now={asOf}
+          clock={playheadNow}
+          windowMs={range.ms}
+          span={range.span}
+          nowLabel={nowLabel}
+        />
       </section>
 
-      <section className="at-section">
-        <h2 className="a-section">Latest events</h2>
-        <ol className="at-list at-feed">
-          {latest.map((e) => {
-            const session = live.byId.get(e.sessionId);
-            return (
-              <li key={String(e.rowId)} className={`at-harness-${harnessKey(session?.harness)}${e.type === "TOOL" ? " is-tool" : ""}`}>
-                <time>{clock(e.at)}</time>
-                <span className="at-event-name">
-                  <span className="at-swatch" aria-hidden="true" />
-                  {e.type === "TOOL" ? e.name : e.name.replace(/_/g, " ")}
-                </span>
-                <Link to={`/sessions/${encodeURIComponent(e.sessionId)}`} className="at-feed-session">
-                  {session ? sessionTitle(session) : e.sessionId}
-                </Link>
-              </li>
-            );
-          })}
-        </ol>
-      </section>
+      <LiveFeed events={live.events} byId={live.byId} asOf={asOf} clock={playheadNow} />
     </div>
   );
 }
 
-/** One rate as the design system's MetricCard: the last full minute, and its recent history. */
-function Rate({ label, values }: { label: string; values: number[] }) {
-  const last = values[values.length - 2] ?? 0;
+/** One rate as the design system's MetricCard: the last full minute, and its history over the range. */
+function Rate({ label, last, values, range, nowLabel }: {
+  label: string;
+  last: number;
+  values: number[];
+  range: TimeRange;
+  nowLabel: string;
+}) {
   return (
     <figure className="app-metric">
       <figcaption className="app-metric-label">{label}</figcaption>
@@ -94,29 +116,49 @@ function Rate({ label, values }: { label: string; values: number[] }) {
       <span className="app-metric-delta">
         <span>in the last full minute</span>
       </span>
-      <Sparkline values={values} label={`${label} over the last ${SPARK_MINUTES} minutes`} />
+      <Sparkline values={values} label={`${label} over the past ${range.span}`} />
       <div className="app-metric-trend-foot" aria-hidden="true">
-        <span>{SPARK_MINUTES} min</span>
-        <span>now</span>
+        <span>{duration(range.ms)}</span>
+        <span>{nowLabel}</span>
       </div>
     </figure>
   );
 }
 
-/** The newest prompts, model turns and tool calls up to `asOf`; harness bookkeeping events are left out. */
-function latestMeaningful(events: LiveEvent[], count: number, asOf: number): LiveEvent[] {
-  const result: LiveEvent[] = [];
-  for (let i = countThrough(events, asOf) - 1; i >= 0 && result.length < count; i--) {
-    const e = events[i];
-    if (e.type === "TOOL" || e.name === "user_prompt" || e.name === "assistant_response") result.push(e);
+type Rates = { events: number[]; toolCalls: number[]; tokens: number[] };
+
+/**
+ * Per-minute rates over the `rangeMs` before `asOf`, in SERIES_POINTS steps aligned to multiples
+ * of the step, so a line keeps its shape as time passes. Only buckets that end by `asOf` count;
+ * the newest step, which they cover in part, is scaled to the part they cover.
+ */
+function rates(buckets: readonly Bucket[], asOf: number, rangeMs: number): Rates {
+  const step = rangeMs / SERIES_POINTS;
+  const end = Math.floor(asOf / BUCKET_MS) * BUCKET_MS;
+  const newest = Math.floor((end - 1) / step) * step;
+  const oldest = newest - (SERIES_POINTS - 1) * step;
+  const zeros = () => Array<number>(SERIES_POINTS).fill(0);
+  const sums: Rates = { events: zeros(), toolCalls: zeros(), tokens: zeros() };
+  for (const b of buckets) {
+    if (b.start < oldest || b.start >= end) continue;
+    const i = Math.floor((b.start - oldest) / step);
+    sums.events[i] += b.events;
+    sums.toolCalls[i] += b.toolCalls;
+    sums.tokens[i] += b.tokens;
   }
-  return result;
+  const perMinute = (values: number[]) => values.map((v, i) => (v * 60_000) / (i === SERIES_POINTS - 1 ? end - newest : step));
+  return { events: perMinute(sums.events), toolCalls: perMinute(sums.toolCalls), tokens: perMinute(sums.tokens) };
 }
 
-function lastMinutes(minutes: MinuteStats[], current: number, count: number): MinuteStats[] {
-  const byMinute = new Map(minutes.map((m) => [m.minute, m]));
-  return Array.from({ length: count }, (_, i) => {
-    const minute = current - (count - 1) + i;
-    return byMinute.get(minute) ?? { minute, events: 0, toolCalls: 0, tokens: 0 };
-  });
+/** Throughput in the last whole clock minute before `asOf`. */
+function lastFullMinute(buckets: readonly Bucket[], asOf: number): Omit<Bucket, "start"> {
+  const end = Math.floor(asOf / 60_000) * 60_000;
+  const total = { events: 0, toolCalls: 0, tokens: 0 };
+  for (const b of buckets) {
+    if (b.start < end - 60_000 || b.start >= end) continue;
+    total.events += b.events;
+    total.toolCalls += b.toolCalls;
+    total.tokens += b.tokens;
+  }
+  return total;
 }

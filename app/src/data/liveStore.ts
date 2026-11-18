@@ -3,8 +3,10 @@ import { api } from "../spiral/session.ts";
 import { Playhead } from "./playhead.ts";
 import { pollLoop } from "./poll.ts";
 
-export const EVENT_WINDOW_MS = 15 * 60_000;
-export const SERIES_MINUTES = 30;
+/** How far before the shown time the store keeps rows, unless a view asks for more (`retain`). */
+const DEFAULT_RETAIN_MS = 30 * 60_000;
+/** Throughput is counted in buckets this long; a view sums them into its own steps. */
+export const BUCKET_MS = 10_000;
 
 export interface Session {
   id: string;
@@ -26,8 +28,9 @@ export interface Session {
   tokensOut: number;
 }
 
-export interface MinuteStats {
-  minute: number;
+export interface Bucket {
+  /** Start time, a multiple of BUCKET_MS. */
+  start: number;
   events: number;
   toolCalls: number;
   tokens: number;
@@ -54,7 +57,9 @@ export interface LiveSnapshot {
   byId: ReadonlyMap<string, Session>;
   /** The newest `observations_live` row ID this page has read for each recently active session. */
   newestEventRow: ReadonlyMap<string, number>;
-  minutes: MinuteStats[];
+  /** Throughput of the kept rows, in time order. */
+  buckets: Bucket[];
+  /** The kept rows, in time order. */
   events: LiveEvent[];
 }
 
@@ -63,7 +68,7 @@ export const EMPTY: LiveSnapshot = {
   sessions: [],
   byId: new Map(),
   newestEventRow: new Map(),
-  minutes: [],
+  buckets: [],
   events: [],
 };
 
@@ -94,7 +99,7 @@ const num = (value: unknown): number => (typeof value === "number" ? value : 0);
  * Follows `observations_live` through the backend: polls it back to back, at most once a second,
  * and whenever a fold has appended to the table, reads only the rows appended since the last read
  * (by row ID). The backend returns one aggregate per session, the prompt and title rows, and the
- * rows of the last half hour.
+ * rows the store keeps: those of the last half hour, or of a longer range a view asks for.
  *
  * Each fold gives the rows it appends row IDs above every row already in the table, so reading
  * from the last row ID seen never misses a row.
@@ -105,7 +110,7 @@ export class LiveStore {
   private snapshot = EMPTY;
   private readonly listeners = new Set<() => void>();
   private readonly sessions = new Map<string, Session>();
-  private readonly minutes = new Map<number, MinuteStats>();
+  private readonly buckets = new Map<number, Bucket>();
   private readonly newestEventRow = new Map<string, number>();
   private events: LiveEvent[] = [];
   private nextRow = 0;
@@ -113,6 +118,10 @@ export class LiveStore {
   private foldedThrough: number | undefined;
   private replayPass: number | undefined;
   private firstRead = true;
+  private retainMs = DEFAULT_RETAIN_MS;
+  private heldAt: number | undefined;
+  /** Increases when the store starts over, so a read begun before then is dropped. */
+  private generation = 0;
   private stopPolling: (() => void) | undefined;
 
   getSnapshot = (): LiveSnapshot => this.snapshot;
@@ -131,6 +140,36 @@ export class LiveStore {
     this.stopPolling = undefined;
   }
 
+  /**
+   * Keeps at least `ms` of rows before the shown time. The store has read only the rows it kept,
+   * so a longer range reads the table again from its first row; the current snapshot stays until
+   * that read lands.
+   */
+  retain(ms: number): void {
+    if (ms <= this.retainMs) return;
+    this.retainMs = ms;
+    this.generation++;
+    this.sessions.clear();
+    this.buckets.clear();
+    this.newestEventRow.clear();
+    this.events = [];
+    this.nextRow = 0;
+    this.version = "";
+    this.foldedThrough = undefined;
+    this.replayPass = undefined;
+    this.firstRead = true;
+  }
+
+  /** While a paused page shows time `at`, keeps the rows before it too; undefined releases them. */
+  hold(at: number | undefined): void {
+    this.heldAt = at;
+  }
+
+  /** The oldest row time the store keeps. */
+  private cutoff(): number {
+    return Math.min(Date.now(), this.heldAt ?? Infinity) - this.retainMs;
+  }
+
   private async read(): Promise<void> {
     const started = Date.now();
     try {
@@ -143,10 +182,10 @@ export class LiveStore {
   }
 
   private async poll(): Promise<void> {
-    const since = Date.now() - SERIES_MINUTES * 60_000;
-    const params = new URLSearchParams({ after: String(this.nextRow), version: this.version, since_ms: String(since) });
+    const generation = this.generation;
+    const params = new URLSearchParams({ after: String(this.nextRow), version: this.version, since_ms: String(this.cutoff()) });
     const rows = await api<LiveRows>(`/api/live/rows?${params}`);
-    if ("unchanged" in rows) return;
+    if (generation !== this.generation || "unchanged" in rows) return;
     this.version = rows.version;
     let added = 0;
     if (rows.newestRow !== null) {
@@ -216,9 +255,9 @@ export class LiveStore {
     }
   }
 
-  /** Adds new rows of the last half hour to the minute series and the event window. */
+  /** Adds the new rows the store keeps to the throughput buckets and the events. */
   private addEvents(c: Columns): void {
-    const cutoff = Date.now() - EVENT_WINDOW_MS;
+    const cutoff = this.cutoff();
     const ids = c.session_id ?? [];
     const added: LiveEvent[] = [];
     for (let i = 0; i < ids.length; i++) {
@@ -227,23 +266,23 @@ export class LiveStore {
       if (!id || typeof when !== "number") continue;
       const rowId = num(c._row_id[i]);
       if (rowId > (this.newestEventRow.get(id) ?? -1)) this.newestEventRow.set(id, rowId);
-      const minute = Math.floor(when / 60_000);
-      const bucket = this.minutes.get(minute) ?? { minute, events: 0, toolCalls: 0, tokens: 0 };
+      if (when < cutoff) continue;
+      const start = Math.floor(when / BUCKET_MS) * BUCKET_MS;
+      const bucket = this.buckets.get(start) ?? { start, events: 0, toolCalls: 0, tokens: 0 };
       bucket.events += 1;
       bucket.toolCalls += c.type[i] === "TOOL" ? 1 : 0;
       bucket.tokens += num(c.input_tokens[i]) + num(c.output_tokens[i]);
-      this.minutes.set(minute, bucket);
-      if (when >= cutoff) added.push({ rowId, sessionId: id, at: when, type: text(c.type[i]) ?? "", name: text(c.name[i]) ?? "" });
+      this.buckets.set(start, bucket);
+      added.push({ rowId, sessionId: id, at: when, type: text(c.type[i]) ?? "", name: text(c.name[i]) ?? "" });
     }
     // In time order: a fold numbers its rows in the table's sort order, by session.
     this.events = this.events.concat(added).filter((e) => e.at >= cutoff).sort((a, b) => a.at - b.at);
-    const oldest = Math.floor(Date.now() / 60_000) - SERIES_MINUTES;
-    for (const minute of this.minutes.keys()) if (minute < oldest) this.minutes.delete(minute);
+    for (const start of this.buckets.keys()) if (start + BUCKET_MS <= cutoff) this.buckets.delete(start);
   }
 
   private publish(patch: Partial<LiveSnapshot>): void {
     const sessions = [...this.sessions.values()].sort((a, b) => b.lastSeen - a.lastSeen);
-    const minutes = [...this.minutes.values()].sort((a, b) => a.minute - b.minute);
+    const buckets = [...this.buckets.values()].sort((a, b) => a.start - b.start);
     this.snapshot = {
       ...this.snapshot,
       ...patch,
@@ -253,7 +292,7 @@ export class LiveStore {
       sessions,
       byId: new Map(this.sessions),
       newestEventRow: new Map(this.newestEventRow),
-      minutes,
+      buckets,
       events: this.events,
     };
     if (patch.status !== "error") delete this.snapshot.error;

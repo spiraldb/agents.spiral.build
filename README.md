@@ -120,7 +120,10 @@ out of step with them.
 10 s of rows, or a minute's when the Automation does the folding. The Live page
 shows a playhead instead of the clock: it trails the clock by about one fold interval, learned
 from how late each fold lands, so each fold's rows play in at the times they happened rather than
-appearing together. The ribbon keeps a session in its row until it has been quiet for a minute.
+appearing together. The ribbon keeps a session in its row until it has been quiet for a minute,
+and the latest events slide in as the playhead reaches them, at most four a second. Pausing holds
+the page at one moment; the range picker sets how far back the ribbon and the throughput lines
+reach. The page keeps half an hour of rows, and a longer range reads the table again.
 
 **Row IDs come from the fold.** A row has no ID until a fold appends it, and a fold numbers its
 rows in the table's sort order, by session. Every fold numbers its rows above all earlier rows,

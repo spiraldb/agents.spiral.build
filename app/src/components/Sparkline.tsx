@@ -5,8 +5,8 @@ import { useWidth } from "./useWidth.ts";
 const HEIGHT = 36;
 
 /**
- * A minute-resolution line over the last `minutes` minutes, ending at the current minute.
- * It is the design system's MetricCard trend: an ink line with a Blue dot at now.
+ * A line over evenly spaced values, the newest last. It is the design system's MetricCard trend:
+ * an ink line with a Blue dot at the newest value.
  */
 export function Sparkline({ values, label }: { values: number[]; label: string }) {
   const box = useRef<HTMLDivElement>(null);

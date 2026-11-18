@@ -20,6 +20,11 @@ export function LiveProvider({ children }: { children: ReactNode }) {
   return <LiveContext.Provider value={store}>{children}</LiveContext.Provider>;
 }
 
+/** The store itself, for views that set what it keeps; undefined until it starts. */
+export function useLiveStore(): LiveStore | undefined {
+  return useContext(LiveContext);
+}
+
 /** The time the Live page shows; undefined until the store starts. */
 export function usePlayhead(): Playhead | undefined {
   return useContext(LiveContext)?.playhead;

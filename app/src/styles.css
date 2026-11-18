@@ -108,8 +108,30 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-tick-other { fill: var(--ink-muted); opacity: 0.5; }
 .at-ribbon-note { margin: 4px 16px; font-size: 13px; color: var(--ink-muted); }
 
+/* ---------- Live: time controls (the page head's end) ---------- */
+.at-live-head { flex-direction: row; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 12px 32px; }
+.at-live-head > div:first-child { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.at-time { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-left: auto; }
+.at-time-paused { font-size: 13px; color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.at-time-paused time { color: var(--ink); }
+.at-time-group { display: inline-flex; align-items: stretch; height: var(--control-md); border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.at-time-live { display: inline-flex; align-items: center; gap: 6px; padding: 0 10px 0 6px; border: 0; border-radius: var(--radius-xs) 0 0 var(--radius-xs); background: transparent; color: var(--ink); font: 500 13px/1 var(--font-sans); cursor: pointer; transition: background-color 150ms var(--ease-out); }
+.at-time-live:hover { background: var(--surface-hover); }
+.at-time-live .app-icon-sm { color: var(--ink-muted); }
+.at-time-live[aria-pressed="false"] { padding-left: 8px; background: var(--surface-shade); color: var(--ink-body); }
+.at-time-live[aria-pressed="false"] .app-icon-sm { color: var(--ink); }
+.at-time-pause { margin-left: 2px; }
+.at-time-range { border-left: 1px solid var(--edge); }
+.at-time-range .app-input { height: 100%; border: 0; border-radius: 0 var(--radius-xs) var(--radius-xs) 0; background: transparent; font-size: 13px; cursor: pointer; -webkit-appearance: none; appearance: none; }
+.at-time-live:focus-visible, .at-time-range .app-input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
 /* ---------- Live: latest events ---------- */
-.at-feed li { animation: at-arrive 500ms var(--ease-out) both; display: grid; grid-template-columns: 72px 176px minmax(0, 1fr); gap: 12px; align-items: center; min-height: var(--app-row); padding: 0 16px; font-size: 13px; }
+/* A window of rows that LiveFeed slides the list through. Each row draws its top hairline, and the
+   list starts a pixel up so the top row's hairline hides behind the box's edge. */
+.at-feed { --at-feed-row: 36px; position: relative; height: calc(var(--at-feed-rows) * var(--at-feed-row) - 1px); overflow: hidden; }
+.at-feed ol { margin: -1px 0 0; padding: 0; list-style: none; will-change: transform; }
+.at-feed li { box-sizing: border-box; display: grid; grid-template-columns: 72px 176px minmax(0, 1fr); gap: 12px; align-items: center; height: var(--at-feed-row); padding: 0 16px; border-top: 1px solid var(--line-raised); font-size: 13px; }
+.at-feed-empty { position: absolute; inset: 12px 16px; font-size: 13px; color: var(--ink-muted); }
 .at-feed time { font: 400 13px/1 var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .at-feed-session { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-body); text-decoration: none; text-underline-offset: 0.18em; transition: color 150ms var(--ease-out); }
 .at-feed-session:hover { color: var(--accent-ink); text-decoration: underline; }
@@ -181,7 +203,9 @@ h1, h2, p, dl, dd, figure { margin: 0; }
   .at-shell .app-topbar-brand { padding: 0 12px; }
   .at-shell .app-topbar-brand .sp-lockup { --lockup-size: 16px; }
   .at-shell .app-topbar-end { gap: 4px; }
-  .at-feed li { grid-template-columns: 64px minmax(0, 1fr); row-gap: 2px; padding: 8px 12px; }
+  .at-feed { --at-feed-row: 56px; }
+  .at-feed li { grid-template-columns: 64px minmax(0, 1fr); align-content: center; row-gap: 2px; padding: 0 12px; }
+  .at-time { margin-left: 0; }
   .at-feed-session { grid-column: 2; }
   .at-t-row { grid-template-columns: 64px minmax(0, 1fr); padding: 8px 12px; }
   .at-t-row details { grid-column: 1 / -1; }
@@ -190,7 +214,8 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 @media (prefers-reduced-motion: reduce) {
   .at-disclosure, .at-ribbon-hit, .at-ribbon-lane, .at-feed-session, .at-back, .at-sessions tbody tr,
   .at-rate input[type="range"]::-webkit-slider-thumb { transition: none; }
-  .at-ribbon-lane, .at-feed li { animation: none; }
+  .at-ribbon-lane { animation: none; }
+  .at-time-live { transition: none; }
 }
 
 /* ---------- Live: the replayer strip ---------- */
