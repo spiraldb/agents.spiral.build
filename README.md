@@ -56,7 +56,8 @@ session keeps its original pace). Anyone signed in sees the status; a change nee
 authority over the live table: the user must read `observations_live` and hold `table:write` on
 its Project, as Spiral's permission check reports for that user. So that the check reports the
 user's real permission, sessions request `tables:write`; the backend uses the token only to read
-and check. Changes must come from the app's origin. The Live page shows the controls.
+and check. Changes must come from the app's origin. The Live page starts and stops the replayer
+and sets its rate with a slider; the pace changes only through the API.
 
 **The replayer** runs as a background task of the backend, as the Application's installation:
 it signs in with the Application's private key and never uses a user's token. It needs

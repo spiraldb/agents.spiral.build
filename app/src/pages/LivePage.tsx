@@ -34,13 +34,13 @@ export function LivePage() {
         </p>
       </header>
 
+      <ReplayerControls />
+
       <div className="at-metrics" role="group" aria-label="Throughput per minute, last 30 minutes">
         <Rate label="Events per minute" values={series.map((m) => m.events)} />
         <Rate label="Tool calls per minute" values={series.map((m) => m.toolCalls)} />
         <Rate label="Tokens per minute" values={series.map((m) => m.tokens)} />
       </div>
-
-      <ReplayerControls />
 
       <section className="at-section">
         <div className="at-section-head">

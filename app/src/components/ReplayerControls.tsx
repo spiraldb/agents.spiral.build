@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useId, useState, type CSSProperties } from "react";
 
+import { useNow } from "../data/live.tsx";
+import { pollLoop } from "../data/poll.ts";
 import { ago, compact } from "../format.ts";
 import { ApiError, api } from "../spiral/session.ts";
-import { useNow } from "../data/live.tsx";
 
 /** What `/api/replayer` reports. */
 interface Replayer {
   running: boolean;
   sessionsPerMinute: number;
-  realtimeMinutes: number;
+  /** Increases with every change to the settings. */
   revision: number;
   /** Whether a backend holds the replay and has checked in within the last half minute. */
   active: boolean;
@@ -18,110 +19,130 @@ interface Replayer {
   canChange: boolean;
 }
 
-const POLL_MS = 5_000;
+/** The rates the slider stops at, in new sessions a minute: close together where a step matters. */
+const RATES = [1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120];
+/** How long the slider rests on a rate before it is saved. */
+const SETTLE_MS = 350;
+
+const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The index of the stop nearest `rate`, comparing ratios, as the stops grow geometrically. */
+function nearestStop(rate: number): number {
+  const distance = (i: number) => Math.abs(Math.log(RATES[i] / rate));
+  let best = 0;
+  for (let i = 1; i < RATES.length; i++) if (distance(i) < distance(best)) best = i;
+  return best;
+}
 
 /**
- * The replayer's status, and for users who can write the live table, its controls. A change
- * applies from the replayer's next batch, within one batch interval.
+ * The replayer's status, and for users who can write the live table, a Start/Stop button and a
+ * slider for how many sessions it starts a minute. A change applies from the replayer's next batch.
  */
 export function ReplayerControls() {
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
-  const [rate, setRate] = useState("");
-  const [realtime, setRealtime] = useState("");
+  /** A rate the slider rests on that is not saved yet. */
+  const [draft, setDraft] = useState<number>();
   const [saving, setSaving] = useState(false);
   const now = useNow(1_000);
+  const sliderId = useId();
 
+  // A status read that started before a change can return after it; keep the newer settings.
   const show = useCallback((next: Replayer) => {
-    setReplayer(next);
+    setReplayer((prev) => (prev && next.revision < prev.revision ? prev : next));
     setError(undefined);
   }, []);
 
+  useEffect(
+    () =>
+      pollLoop(async () => {
+        try {
+          show(await api<Replayer>("/api/replayer"));
+        } catch (e) {
+          setError(message(e));
+          throw e;
+        }
+      }),
+    [show],
+  );
+
+  const change = useCallback(
+    async (body: Partial<Pick<Replayer, "running" | "sessionsPerMinute">>) => {
+      setSaving(true);
+      try {
+        show(await api<Replayer>("/api/replayer", { method: "PUT", body: JSON.stringify(body) }));
+      } catch (e) {
+        setError(e instanceof ApiError && e.status === 404 ? "You cannot change the replayer." : message(e));
+      } finally {
+        setSaving(false);
+      }
+    },
+    [show],
+  );
+
+  // Save the rate once the slider rests on it; a later move replaces the pending save.
   useEffect(() => {
-    let stopped = false;
-    const poll = () =>
-      api<Replayer>("/api/replayer").then(
-        (next) => !stopped && show(next),
-        (e: unknown) => !stopped && setError(e instanceof Error ? e.message : String(e)),
-      );
-    void poll();
-    const timer = setInterval(poll, POLL_MS);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [show]);
+    if (draft === undefined) return;
+    const timer = setTimeout(() => {
+      void change({ sessionsPerMinute: draft }).then(() => setDraft((d) => (d === draft ? undefined : d)));
+    }, SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [draft, change]);
 
-  // Start the inputs from the saved settings, and follow them until the user edits one.
-  const savedRate = replayer ? String(replayer.sessionsPerMinute) : "";
-  const savedRealtime = replayer ? String(replayer.realtimeMinutes) : "";
-  useEffect(() => setRate(savedRate), [savedRate]);
-  useEffect(() => setRealtime(savedRealtime), [savedRealtime]);
-
-  const change = async (body: Partial<Pick<Replayer, "running" | "sessionsPerMinute" | "realtimeMinutes">>) => {
-    setSaving(true);
-    try {
-      show(await api<Replayer>("/api/replayer", { method: "PUT", body: JSON.stringify(body) }));
-    } catch (e) {
-      setError(e instanceof ApiError && e.status === 404 ? "You cannot change the replayer." : String(e));
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const submit = (event: FormEvent) => {
-    event.preventDefault();
-    void change({ sessionsPerMinute: Number(rate), realtimeMinutes: Number(realtime) });
-  };
-
-  if (!replayer) return <p className="at-note">{error ? `Replayer status unavailable: ${error}` : "Reading the replayer's status…"}</p>;
+  if (!replayer) {
+    return (
+      <section className="at-replayer" aria-label="Replayer">
+        <p className="at-note">{error ? `Replayer status unavailable: ${error}` : "Reading the replayer's status…"}</p>
+      </section>
+    );
+  }
 
   const state = !replayer.running ? "Stopped" : replayer.active ? "Running" : "Starting";
+  const rate = draft ?? replayer.sessionsPerMinute;
+  const stop = nearestStop(rate);
   const last = replayer.lastBatch;
-  const edited = rate !== savedRate || realtime !== savedRealtime;
   return (
-    <section className="at-section at-replayer" aria-label="Replayer">
-      <div className="at-section-head">
-        <div>
-          <h2 className="a-section">Replayer</h2>
-          <p className="at-section-copy">
-            <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>
-            {" "}{compact(replayer.rowsPerMinute)} rows ingested in the last minute
-            {last && <>; batch {last.batchSeq} ({compact(last.rows)} rows) ingested {ago(last.ingestedAt, now)}</>}.
-          </p>
-        </div>
-        {replayer.canChange && (
+    <section className="at-replayer" aria-label="Replayer">
+      <div className="at-replayer-status">
+        <h2 className="a-section">Replayer</h2>
+        <p className="at-section-copy">
+          <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>{" "}
+          {compact(replayer.rowsPerMinute)} rows ingested in the last minute
+          {last && <>, the last batch {ago(last.ingestedAt, now)}</>}.
+        </p>
+      </div>
+      {replayer.canChange ? (
+        <>
+          <div className="at-rate">
+            <label htmlFor={sliderId}>New sessions a minute</label>
+            <input
+              id={sliderId}
+              type="range"
+              min={0}
+              max={RATES.length - 1}
+              step={1}
+              value={stop}
+              aria-valuetext={`${rate} sessions a minute`}
+              style={{ "--fill": `${(stop / (RATES.length - 1)) * 100}%` } as CSSProperties}
+              onChange={(e) => setDraft(RATES[Number(e.target.value)])}
+            />
+            <output htmlFor={sliderId} className={draft !== undefined ? "is-pending" : undefined}>{rate}</output>
+          </div>
           <button
             type="button"
-            className={`btn btn-app ${replayer.running ? "btn-ghost" : "btn-primary"}`}
+            className={`btn btn-app at-replayer-toggle ${replayer.running ? "btn-ghost" : "btn-primary"}`}
             disabled={saving}
             onClick={() => void change({ running: !replayer.running })}
           >
             <span className="text-box-cap">{replayer.running ? "Stop" : "Start"}</span>
           </button>
-        )}
-      </div>
-      {replayer.canChange ? (
-        <form className="at-replayer-form" onSubmit={submit}>
-          <label>
-            Sessions per minute
-            <input type="number" min="0.1" max="600" step="any" value={rate} onChange={(e) => setRate(e.target.value)} />
-          </label>
-          <label>
-            Original pace for the first (minutes)
-            <input type="number" min="0" max="1440" step="any" value={realtime} onChange={(e) => setRealtime(e.target.value)} />
-          </label>
-          <button type="submit" className="btn btn-app btn-ghost" disabled={saving || !edited}>
-            <span className="text-box-cap">Apply</span>
-          </button>
-        </form>
+        </>
       ) : (
-        <p className="at-note">
-          {replayer.sessionsPerMinute} sessions a minute, each at its original pace for its first {replayer.realtimeMinutes} minutes.
-          Only users who can write <span className="at-mono">observations_live</span> can change the replayer.
+        <p className="at-note at-rate-readonly">
+          {rate} new sessions a minute. Only users who can write <span className="at-mono">observations_live</span> can change it.
         </p>
       )}
-      {error && <p className="at-error">{error}</p>}
+      {error && <p className="at-error at-replayer-error">{error}</p>}
     </section>
   );
 }

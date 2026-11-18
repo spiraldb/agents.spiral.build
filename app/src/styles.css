@@ -44,6 +44,9 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 
 /* ---------- Shell (AppShell, AppNav) ---------- */
 .at-shell { height: 100dvh; border: 0; border-radius: 0; }
+/* The brand panel spans exactly the sidebar's column, so the main column starts clear of both. */
+.at-shell .app-topbar { padding-left: 0; }
+.at-shell .app-topbar-brand { margin-left: 0; }
 .at-shell .app-topbar-end { grid-column: 3; }
 .at-shell .app-main { display: block; padding: 24px 32px 48px; }
 .at-shell .app-nav-row .app-icon { transition: color 150ms var(--ease-out); }
@@ -62,7 +65,7 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-theme-icon { width: 18px; height: 18px; fill: currentColor; }
 
 /* ---------- Pages (PageHeader, App: Pages) ---------- */
-.at-page { display: flex; flex-direction: column; gap: 32px; max-width: 1320px; }
+.at-page { display: flex; flex-direction: column; gap: 32px; max-width: 1600px; }
 .at-page-head { display: flex; flex-direction: column; gap: 4px; }
 .at-page-head .app-title-meta { max-width: 72ch; }
 .at-section { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
@@ -91,7 +94,11 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-ribbon-head { letter-spacing: 0.36px; text-transform: uppercase; }
 .at-ribbon-grid, .at-ribbon-baseline { stroke: var(--line-raised); stroke-width: 1; }
 .at-ribbon-now { stroke: var(--ink-muted); stroke-width: 1; stroke-dasharray: 2 3; }
-.at-ribbon-lane { cursor: pointer; }
+/* Lanes glide to their new rows when a fold reorders them; ticks slide with the clock (LiveRibbon's
+   useDrift) and fade in as a fold brings them. */
+.at-ribbon-lane { cursor: pointer; transition: transform 450ms var(--ease-out); animation: at-arrive 400ms var(--ease-out) both; }
+.at-ribbon-drift > * { animation: at-arrive 700ms var(--ease-out) both; }
+@keyframes at-arrive { from { opacity: 0; } }
 .at-ribbon-hit { fill: transparent; transition: fill 150ms var(--ease-out); }
 .at-ribbon-lane:hover .at-ribbon-hit { fill: var(--surface-hover); }
 .at-ribbon-label { font: 400 13px var(--font-sans); fill: var(--ink); }
@@ -103,7 +110,7 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-ribbon-note { margin: 4px 16px; font-size: 13px; color: var(--ink-muted); }
 
 /* ---------- Live: latest events ---------- */
-.at-feed li { display: grid; grid-template-columns: 72px 176px minmax(0, 1fr); gap: 12px; align-items: center; min-height: var(--app-row); padding: 0 16px; font-size: 13px; }
+.at-feed li { animation: at-arrive 500ms var(--ease-out) both; display: grid; grid-template-columns: 72px 176px minmax(0, 1fr); gap: 12px; align-items: center; min-height: var(--app-row); padding: 0 16px; font-size: 13px; }
 .at-feed time { font: 400 13px/1 var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
 .at-feed-session { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-body); text-decoration: none; text-underline-offset: 0.18em; transition: color 150ms var(--ease-out); }
 .at-feed-session:hover { color: var(--accent-ink); text-decoration: underline; }
@@ -115,13 +122,18 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-search input::placeholder { color: var(--ink-muted); }
 .at-pills { display: inline-flex; flex-wrap: wrap; gap: 8px; }
 
+.at-table-scroll { overflow-x: auto; }
+.at-sessions { width: 100%; }
+/* A width with max-width 0 lets the title cell take its share and ellipsize, rather than widen the
+   table past the page. */
+.at-sessions td.is-name { width: 42%; max-width: 0; }
 .at-sessions th { position: sticky; top: 0; z-index: 1; border-bottom: 0; background: var(--surface); box-shadow: inset 0 -1px 0 var(--line); }
 .at-sessions tbody tr { cursor: pointer; transition: background-color 150ms var(--ease-out); }
 .at-sessions tbody tr:focus-visible { outline-offset: -2px; }
-.at-title-line { display: flex; align-items: center; gap: 8px; max-width: 520px; }
+.at-title-line { display: flex; align-items: center; gap: 8px; }
 .at-title-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .at-title-line .app-count { flex: none; font-weight: 400; }
-.at-repo { max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+.at-repo { max-width: 220px; overflow: hidden; text-overflow: ellipsis; }
 .at-sessions .app-table-empty strong { font-weight: 500; }
 
 /* ---------- Session ---------- */
@@ -163,16 +175,13 @@ h1, h2, p, dl, dd, figure { margin: 0; }
   .at-shell .app-sidebar { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 4px 2px; padding: 8px; overflow: visible; box-shadow: inset 0 -1px 0 var(--hairline); }
   .at-ingest { flex-basis: 100%; margin-top: 0; padding: 8px; }
   .at-shell .app-main { overflow: visible; padding: 20px 16px 48px; }
-  .at-table-scroll { overflow-x: auto; }
   .at-sessions th:nth-child(n + 5), .at-sessions td:nth-child(n + 5) { display: none; }
-  .at-title-line { max-width: 320px; }
 }
 
 @media (max-width: 640px) {
   .at-shell .app-topbar-brand { padding: 0 12px; }
   .at-shell .app-topbar-brand .sp-lockup { --lockup-size: 16px; }
   .at-shell .app-topbar-end { gap: 4px; }
-  .at-title-line { max-width: 200px; }
   .at-feed li { grid-template-columns: 64px minmax(0, 1fr); row-gap: 2px; padding: 8px 12px; }
   .at-feed-session { grid-column: 2; }
   .at-t-row { grid-template-columns: 64px minmax(0, 1fr); padding: 8px 12px; }
@@ -180,28 +189,35 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .at-disclosure, .at-ribbon-hit, .at-feed-session, .at-back, .at-sessions tbody tr { transition: none; }
+  .at-disclosure, .at-ribbon-hit, .at-ribbon-lane, .at-feed-session, .at-back, .at-sessions tbody tr,
+  .at-rate input[type="range"]::-webkit-slider-thumb { transition: none; }
+  .at-ribbon-lane, .at-ribbon-drift > *, .at-feed li { animation: none; }
 }
 
-/* Replayer controls on the Live page. */
-.at-replayer-form {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 12px 20px;
-}
-.at-replayer-form label {
-  display: grid;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--color-text-secondary, inherit);
-}
-.at-replayer-form input {
-  width: 10rem;
-  padding: 6px 8px;
-  border: 1px solid var(--color-border, #8884);
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
+/* ---------- Live: the replayer strip ---------- */
+.at-replayer { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 380px) auto; align-items: center; gap: 12px 32px; min-height: 76px; padding: 14px 20px; border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.at-replayer-status { display: grid; gap: 2px; min-width: 0; }
+.at-replayer-status .at-section-copy { margin: 0; }
+.at-replayer-error, .at-replayer > .at-note:only-child { grid-column: 1 / -1; }
+.at-rate-readonly { grid-column: 2 / -1; }
+
+/* The rate: its label and value above a slider that stops at RATES. */
+.at-rate { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; gap: 6px 12px; }
+.at-rate label { grid-area: 1 / 1; font-size: 13px; color: var(--ink-body); }
+.at-rate output { grid-area: 1 / 2; font: 500 18px/1 var(--font-sans); color: var(--ink); font-variant-numeric: tabular-nums; transition: color 150ms var(--ease-out); }
+.at-rate output.is-pending { color: var(--ink-muted); }
+.at-rate input[type="range"] { --fill-ink: var(--control-inverted); grid-row: 2; grid-column: 1 / -1; width: 100%; height: 20px; margin: 0; background: transparent; cursor: pointer; -webkit-appearance: none; appearance: none; }
+.at-rate input[type="range"]:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 4px; border-radius: var(--radius-xs); }
+.at-rate input[type="range"]::-webkit-slider-runnable-track { height: 4px; border-radius: var(--radius-full); background: linear-gradient(to right, var(--fill-ink) var(--fill), var(--track) var(--fill)); }
+.at-rate input[type="range"]::-webkit-slider-thumb { width: 16px; height: 16px; margin-top: -6px; border: 2px solid var(--surface-raised); border-radius: 50%; background: var(--fill-ink); box-shadow: 0 0 0 1px var(--fill-ink); -webkit-appearance: none; appearance: none; transition: transform 150ms var(--ease-out); }
+.at-rate input[type="range"]:active::-webkit-slider-thumb { transform: scale(1.2); }
+.at-rate input[type="range"]::-moz-range-track { height: 4px; border-radius: var(--radius-full); background: var(--track); }
+.at-rate input[type="range"]::-moz-range-progress { height: 4px; border-radius: var(--radius-full); background: var(--fill-ink); }
+.at-rate input[type="range"]::-moz-range-thumb { width: 12px; height: 12px; border: 2px solid var(--surface-raised); border-radius: 50%; background: var(--fill-ink); box-shadow: 0 0 0 1px var(--fill-ink); }
+.at-replayer-toggle { min-width: 84px; justify-content: center; }
+
+@media (max-width: 900px) {
+  .at-replayer { grid-template-columns: minmax(0, 1fr) auto; }
+  .at-rate { grid-column: 1 / -1; grid-row: 2; }
+  .at-rate-readonly { grid-column: 1 / -1; }
 }

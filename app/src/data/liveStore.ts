@@ -1,7 +1,7 @@
 import { isBoilerplate } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
+import { pollLoop } from "./poll.ts";
 
-const POLL_MS = 2_500;
 export const EVENT_WINDOW_MS = 15 * 60_000;
 export const SERIES_MINUTES = 30;
 
@@ -78,9 +78,10 @@ const text = (value: unknown): string | undefined => (typeof value === "string" 
 const num = (value: unknown): number => (typeof value === "number" ? value : 0);
 
 /**
- * Follows `observations_live` through the backend: polls it and, whenever a fold has appended to
- * the table, reads only the rows appended since the last read (by row ID). The backend returns
- * one aggregate per session, the prompt and title rows, and the rows of the last half hour.
+ * Follows `observations_live` through the backend: polls it back to back, at most once a second,
+ * and whenever a fold has appended to the table, reads only the rows appended since the last read
+ * (by row ID). The backend returns one aggregate per session, the prompt and title rows, and the
+ * rows of the last half hour.
  *
  * Each fold gives the rows it appends row IDs above every row already in the table, so reading
  * from the last row ID seen never misses a row.
@@ -97,8 +98,7 @@ export class LiveStore {
   private foldedThrough: number | undefined;
   private replayPass: number | undefined;
   private firstRead = true;
-  private timer: ReturnType<typeof setTimeout> | undefined;
-  private stopped = false;
+  private stopPolling: (() => void) | undefined;
 
   getSnapshot = (): LiveSnapshot => this.snapshot;
 
@@ -108,22 +108,21 @@ export class LiveStore {
   };
 
   start(): void {
-    this.stopped = false;
-    void this.tick();
+    this.stopPolling ??= pollLoop(() => this.read());
   }
 
   stop(): void {
-    this.stopped = true;
-    clearTimeout(this.timer);
+    this.stopPolling?.();
+    this.stopPolling = undefined;
   }
 
-  private async tick(): Promise<void> {
+  private async read(): Promise<void> {
     try {
       await this.poll();
     } catch (error) {
       this.publish({ status: "error", error: error instanceof Error ? error.message : String(error) });
+      throw error;
     }
-    if (!this.stopped) this.timer = setTimeout(() => void this.tick(), POLL_MS);
   }
 
   private async poll(): Promise<void> {
