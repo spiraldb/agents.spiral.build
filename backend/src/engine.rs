@@ -569,24 +569,50 @@ fn python_int(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-/// Rows read but not yet emitted, bucketed by the `interval_ns` of wall time they arrive in, as
-/// their virtual rows. A row can wait for a session's whole realtime window, so the replay keeps
-/// only where it is and reads its columns once its bucket is due: at a high rate, the rows
-/// waiting would not fit in memory.
+/// How much wall time a bucket of waiting rows spans. A batch takes whole buckets, so a bucket
+/// must fit in one segment at any rate: at 100,000 sessions at once, a quarter second of rows is
+/// about 40 MB.
+const BUCKET_NS: i64 = 250_000_000;
+/// The most a batch may hold: ScanDAL takes at most 128 MiB in one segment.
+const SEGMENT_BYTES: usize = 100 << 20;
+
+/// Rows read but not yet emitted, bucketed by the `bucket_ns` of wall time they arrive in, as
+/// their virtual rows. A row can wait for most of its session, so the replay keeps only where it
+/// is and reads its columns once its bucket is due: at a high rate, the rows waiting would not fit
+/// in memory.
 ///
 /// A bucket is emitted whole once it has ended, so `emitted_before` is a single wall time: every
 /// row that arrives before it has been emitted, and no row after it has.
 struct Pending {
-    interval_ns: i64,
+    bucket_ns: i64,
     emitted_before: i64,
     buckets: BTreeMap<i64, Vec<i64>>,
     waiting: usize,
 }
 
+/// Buckets taken for one batch, which can go back if their rows turn out too large for one.
+struct Due {
+    buckets: Vec<(i64, Vec<i64>)>,
+    emitted_before: i64,
+}
+
+impl Due {
+    fn rows(&self) -> Vec<i64> {
+        self.buckets
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .collect()
+    }
+
+    fn row_count(&self) -> usize {
+        self.buckets.iter().map(|(_, rows)| rows.len()).sum()
+    }
+}
+
 impl Pending {
-    fn new(interval_ns: i64, emitted_before: i64) -> Self {
+    fn new(bucket_ns: i64, emitted_before: i64) -> Self {
         Self {
-            interval_ns,
+            bucket_ns,
             emitted_before,
             buckets: BTreeMap::new(),
             waiting: 0,
@@ -599,7 +625,7 @@ impl Pending {
             // Rows that arrive earlier were emitted before a restart.
             if *arrival >= self.emitted_before {
                 self.buckets
-                    .entry(arrival.div_euclid(self.interval_ns))
+                    .entry(arrival.div_euclid(self.bucket_ns))
                     .or_default()
                     .push(*row);
                 self.waiting += 1;
@@ -607,25 +633,36 @@ impl Pending {
         }
     }
 
-    /// The virtual rows of the oldest buckets that have ended by `now_ns`, at least one bucket and
-    /// up to `max_rows` rows; None when no bucket has ended.
-    fn take_due(&mut self, now_ns: i64, max_rows: usize) -> Option<Vec<i64>> {
-        let due: Vec<i64> = self
-            .buckets
-            .keys()
-            .copied()
-            .filter(|key| key.wrapping_add(1).wrapping_mul(self.interval_ns) <= now_ns)
-            .collect();
-        let mut rows: Vec<i64> = Vec::new();
-        for key in due {
-            if !rows.is_empty() && rows.len() + self.buckets[&key].len() > max_rows {
+    /// The oldest buckets that have ended by `now_ns`, at least one and up to `max_rows` rows;
+    /// None when no bucket has ended.
+    fn take_due(&mut self, now_ns: i64, max_rows: usize) -> Option<Due> {
+        let mut due = Due {
+            buckets: Vec::new(),
+            emitted_before: self.emitted_before,
+        };
+        let mut rows = 0;
+        while let Some(entry) = self.buckets.first_entry() {
+            let key = *entry.key();
+            let ended = key.wrapping_add(1).wrapping_mul(self.bucket_ns) <= now_ns;
+            if !ended || (rows > 0 && rows + entry.get().len() > max_rows) {
                 break;
             }
-            rows.extend(self.buckets.remove(&key).expect("a due bucket"));
-            self.emitted_before = (key + 1) * self.interval_ns;
+            let bucket = entry.remove();
+            rows += bucket.len();
+            due.buckets.push((key, bucket));
+            self.emitted_before = (key + 1) * self.bucket_ns;
         }
-        self.waiting -= rows.len();
-        (!rows.is_empty()).then_some(rows)
+        self.waiting -= rows;
+        (rows > 0).then_some(due)
+    }
+
+    /// Returns buckets `take_due` took and the batch did not emit.
+    fn put_back(&mut self, due: Due) {
+        self.emitted_before = due.emitted_before;
+        for (key, rows) in due.buckets {
+            self.waiting += rows.len();
+            self.buckets.insert(key, rows);
+        }
     }
 
     fn first_virtual_row(&self) -> Option<i64> {
@@ -855,7 +892,7 @@ impl Replay {
                 start as u64,
             ),
             schedule,
-            pending: Pending::new(self.interval_ns, emitted_before),
+            pending: Pending::new(BUCKET_NS, emitted_before),
             batch_seq,
         });
     }
@@ -889,22 +926,34 @@ impl Replay {
         }
         // Rows are read only now, so their size is known only after; the cap on rows follows the
         // size rows have had.
-        let row_cap = max_rows.min(max_bytes / self.row_bytes.max(1)).max(1);
-        let Some(due) = run.pending.take_due(now_ns - DUE_MARGIN_NS, row_cap) else {
-            return Ok(None);
-        };
+        let mut row_cap = max_rows.min(max_bytes / self.row_bytes.max(1)).max(1);
+        // Buckets are short so that a batch can stop at the cap, but batches still come once an
+        // interval: they take the buckets that ended by the last interval boundary.
+        let due_by = (now_ns - DUE_MARGIN_NS).div_euclid(self.interval_ns) * self.interval_ns;
         let reached = Instant::now();
-        let batch = replayed(
-            &self.source,
-            self.timed_rows,
-            &due,
-            &self.starts,
-            &self.clock,
-            &run.schedule,
-        )
-        .await?;
+        // A batch of rows larger than the last batch's can overshoot a segment; then its later
+        // buckets go back, for the next batch.
+        let (batch, bytes) = loop {
+            let Some(due) = run.pending.take_due(due_by, row_cap) else {
+                return Ok(None);
+            };
+            let batch = replayed(
+                &self.source,
+                self.timed_rows,
+                &due.rows(),
+                &self.starts,
+                &self.clock,
+                &run.schedule,
+            )
+            .await?;
+            let bytes = batch_bytes(&batch);
+            if bytes <= SEGMENT_BYTES || due.buckets.len() == 1 {
+                break (batch, bytes);
+            }
+            row_cap = (due.row_count() / 2).max(1);
+            run.pending.put_back(due);
+        };
         let read = Instant::now();
-        let bytes = batch_bytes(&batch);
         self.row_bytes = bytes / batch.num_rows().max(1);
         let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
         self.timings = BatchTimings {
@@ -988,7 +1037,10 @@ mod tests {
         pending.add(&[0, 1, 2, 3, 4], &[25, 5, 12, 3, 18]);
         assert_eq!(pending.first_virtual_row(), Some(0));
         assert!(pending.take_due(9, 100).is_none());
-        assert_eq!(pending.take_due(20, 100), Some(vec![1, 2, 4]));
+        assert_eq!(
+            pending.take_due(20, 100).map(|due| due.rows()),
+            Some(vec![1, 2, 4])
+        );
         assert_eq!(pending.emitted_before, 20);
         assert_eq!(pending.first_virtual_row(), Some(0));
     }
@@ -997,9 +1049,24 @@ mod tests {
     fn pending_caps_rows_but_emits_at_least_one_bucket() {
         let mut pending = Pending::new(10, 0);
         pending.add(&[7, 8, 9], &[1, 2, 11]);
-        assert_eq!(pending.take_due(30, 1), Some(vec![7, 8]));
+        assert_eq!(
+            pending.take_due(30, 1).map(|due| due.rows()),
+            Some(vec![7, 8])
+        );
         assert_eq!(pending.emitted_before, 10);
-        assert_eq!(pending.take_due(30, 1), Some(vec![9]));
+        assert_eq!(pending.take_due(30, 1).map(|due| due.rows()), Some(vec![9]));
+    }
+
+    #[test]
+    fn buckets_put_back_wait_as_before() {
+        let mut pending = Pending::new(10, 0);
+        pending.add(&[7, 8, 9], &[1, 12, 25]);
+        let due = pending.take_due(30, 100).unwrap();
+        assert_eq!(due.row_count(), 3);
+        assert_eq!(pending.emitted_before, 30);
+        pending.put_back(due);
+        assert_eq!((pending.emitted_before, pending.waiting), (0, 3));
+        assert_eq!(pending.take_due(30, 1).map(|due| due.rows()), Some(vec![7]));
     }
 
     #[test]
