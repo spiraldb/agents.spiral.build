@@ -44,6 +44,7 @@ spec:
             - { name: AGENT_TRACES_PLATFORM_API_URL, value: https://api.spiraldb.dev }
             - { name: AGENT_TRACES_PLATFORM_AUTH_URL, value: https://auth.spiraldb.com }
             - { name: AGENT_TRACES_SCANDAL_URL, value: https://scandal.spiraldb.dev }
+            - { name: AGENT_TRACES_SPFS_URL, value: https://spfs.spiraldb.dev }
             - { name: AGENT_TRACES_DATABASE_MIGRATIONS, value: verify }
             - name: AGENT_TRACES_APP_JWK_JSON
               valueFrom: { secretKeyRef: { name: agent-traces-app-jwk, key: "1" } }

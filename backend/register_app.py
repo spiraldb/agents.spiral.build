@@ -130,9 +130,11 @@ def main() -> None:
     parser.add_argument("--origin", default="http://127.0.0.1:3100", help="where the app is served, without a path")
     parser.add_argument("--api-url", default="https://api.spiraldb.dev", help="the API, also the users' token audience")
     parser.add_argument("--auth-url", default="https://auth.spiraldb.com", help="the OAuth issuer")
-    parser.add_argument("--scandal-url", help="a ScanDAL server for the backend's reads; embedded when unset")
+    parser.add_argument("--scandal-url", help="the ScanDAL server for users' reads and operator commands")
     parser.add_argument("--scandal-audience", help="the audience that ScanDAL server accepts, if not --scandal-url")
-    parser.add_argument("--spfs-url", help="the stack's SPFS endpoint, if not the hosted one")
+    parser.add_argument(
+        "--spfs-url", default="https://spfs.spiraldb.dev", help="the SPFS endpoint of the replayer's embedded ScanDAL"
+    )
     parser.add_argument("--database-url", default="postgresql://agent_traces:agent_traces@127.0.0.1:5433/agent_traces")
     args = parser.parse_args()
 
@@ -149,13 +151,13 @@ def main() -> None:
         "AGENT_TRACES_SOURCE_PROJECT": args.source_project or args.project,
         "AGENT_TRACES_PLATFORM_API_URL": args.api_url,
         "AGENT_TRACES_PLATFORM_AUTH_URL": args.auth_url,
+        "AGENT_TRACES_SPFS_URL": args.spfs_url,
         "AGENT_TRACES_DATABASE_URL": args.database_url,
         "AGENT_TRACES_DATABASE_MIGRATIONS": "apply",
     }
     for name, value in (
         ("AGENT_TRACES_SCANDAL_URL", args.scandal_url),
         ("AGENT_TRACES_SCANDAL_AUDIENCE", args.scandal_audience),
-        ("AGENT_TRACES_SPFS_URL", args.spfs_url),
     ):
         if value:
             values[name] = value

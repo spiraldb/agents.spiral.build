@@ -25,10 +25,15 @@ and lets its operators start, stop and pace the replay.
 ## The backend
 
 The backend is a Rust crate on the [Spiral Rust SDK](https://crates.io/crates/spiral-sdk), like
-o11y's. Every Table operation, the users' reads and the replayer's ingest alike, runs on a ScanDAL
-server (`AGENT_TRACES_SCANDAL_URL`), so the binary links no query engine. It has three commands:
-`serve` (the default) runs the HTTP server and the replayer, `setup` creates the live table and its
-Automations, and `status` checks the folded table.
+o11y's. It has three commands: `serve` (the default) runs the HTTP server and the replayer, `setup`
+creates the live table and its Automations, and `status` checks the folded table.
+
+The users' reads and the operator commands run their Table operations on a ScanDAL server
+(`AGENT_TRACES_SCANDAL_URL`). The replayer, which reads and writes every row it ingests, runs its
+own ScanDAL in the process: the SDK's `embedded` feature links libspiral, which has SPFS
+(`AGENT_TRACES_SPFS_URL`) sign its storage requests and moves the bytes itself.
+`deploy/native-runtime.sh` downloads the SDK release's libspiral archive and checks it against the
+checksum the release pins; run it once before building, as CI and the image build do.
 
 **Sign-in** follows o11y. The backend runs the authorization code flow with PKCE on the
 Application's public client registration, with the callback `<origin>/oauth/callback`. It checks
@@ -214,6 +219,7 @@ outlive a storage grant; the scripts use the Python `spiral-sdk` 0.16.67 or late
    installation alone can only check that both are there:
 
    ```bash
+   deploy/native-runtime.sh
    cargo build --release
    token="$(jq -r .tokens.access_token "$SPIRAL_AUTH_FILE")"
    env -i HOME="$HOME" PATH="$PATH" AGENT_TRACES_SETUP_TOKEN="$token" \

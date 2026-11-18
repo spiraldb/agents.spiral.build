@@ -18,6 +18,8 @@ jobs:
       - name: Install the pinned toolchain
         # rust-toolchain.toml names the version and its rustfmt and clippy components.
         run: rustup toolchain install
+      - name: Prepare libspiral for the embedded ScanDAL
+        run: deploy/native-runtime.sh
       - name: Format
         run: cargo fmt --all --check
       - name: Lint

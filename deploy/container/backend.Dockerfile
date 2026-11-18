@@ -8,6 +8,13 @@ COPY Cargo.toml Cargo.lock ./
 COPY backend/Cargo.toml backend/Cargo.toml
 COPY backend/migrations backend/migrations
 COPY backend/src backend/src
+# The replayer's embedded ScanDAL links libspiral and the C++ runtime. build-images.sh prepares
+# the archive with deploy/native-runtime.sh, whose Python is newer than this image's, and passes
+# it as the `native` build context.
+RUN apt-get update && apt-get install -y --no-install-recommends libstdc++-12-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=native . /native
+ENV SPIRAL_NATIVE_CACHE_DIR=/native
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
     cargo build --release --locked && cp target/release/agent-traces /usr/local/bin/agent-traces

@@ -30,7 +30,7 @@ use crate::db::{Lease, Store};
 use crate::engine::{FoldStatus, Replay, ReplayState, now_ns};
 use crate::log;
 use crate::platform::{
-    BRANCH, LIVE, drain, folded_since, installation_client, main_head, newest_batch,
+    BRANCH, LIVE, drain, embedded_installation_client, folded_since, main_head, newest_batch,
 };
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 
@@ -171,7 +171,7 @@ impl ReplayerRole {
     async fn serve(&self, lease: &Lease, stopping: &mut watch::Receiver<bool>) -> Result<()> {
         let config = &self.config;
         let project = &config.platform.project;
-        let client = installation_client(&config.platform).await?;
+        let client = embedded_installation_client(&config.platform).await?;
         let mut replay = Replay::open(
             &client,
             &config.platform.source_project,

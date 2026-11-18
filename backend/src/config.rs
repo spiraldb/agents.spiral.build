@@ -16,8 +16,11 @@ pub struct Platform {
     pub api_url: String,
     /// The OAuth issuer, exactly as its metadata names it.
     pub auth_url: String,
-    /// The ScanDAL server that runs every Table operation.
+    /// The ScanDAL server that runs the Table operations of users' reads and operator commands.
     pub scandal_url: String,
+    /// The SPFS endpoint that signs the replayer's storage requests: it runs its Table operations
+    /// in its own ScanDAL, in this process.
+    pub spfs_url: Url,
     pub project: String,
     pub source_project: String,
     pub installation_id: Option<String>,
@@ -43,6 +46,8 @@ impl Platform {
             api_url,
             auth_url: required("AGENT_TRACES_PLATFORM_AUTH_URL")?,
             scandal_url: required("AGENT_TRACES_SCANDAL_URL")?,
+            spfs_url: Url::parse(&required("AGENT_TRACES_SPFS_URL")?)
+                .context("AGENT_TRACES_SPFS_URL")?,
             source_project: optional("AGENT_TRACES_SOURCE_PROJECT")
                 .unwrap_or_else(|| project.clone()),
             project,

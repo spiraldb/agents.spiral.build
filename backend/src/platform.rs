@@ -15,7 +15,8 @@ use spiral::resources::task::{
     RunTriggerRequest, TaskSpecId, TaskTrigger, TriggerAction, TriggerDefinition,
     TriggerPageRequest, TriggerSource, TriggerSourceInterval,
 };
-use spiral::{BranchHead, Client, ScanOptions, Table};
+use spiral::scandal::ScandalConfig;
+use spiral::{BranchHead, Client, ClientBuilder, ScanOptions, Table};
 use uuid::Uuid;
 
 use crate::arrow_util::{column, read_all, row_ids};
@@ -43,14 +44,31 @@ pub fn maintenance_name(table: &str) -> String {
     format!("Maintain {table}")
 }
 
-/// The Application's client acting as its installation. It signs in with the Application's
-/// private key and renews both credentials; it never carries a user's token.
+/// The Application's client acting as its installation, running Table operations on the ScanDAL
+/// server. It signs in with the Application's private key and renews both credentials; it never
+/// carries a user's token.
 pub async fn installation_client(platform: &Platform) -> Result<Client> {
+    let builder = Client::builder().scandal_url(&platform.scandal_url);
+    as_installation(platform, builder).await
+}
+
+/// The installation's client running Table operations in a ScanDAL in this process, which reads
+/// and writes storage through SPFS itself. The replayer moves every row it ingests twice, reading
+/// and writing; here neither passes through the ScanDAL server.
+pub async fn embedded_installation_client(platform: &Platform) -> Result<Client> {
+    let builder = Client::builder().embedded_scandal(ScandalConfig {
+        spfs_endpoint: Some(platform.spfs_url.clone()),
+        provider_roots: true,
+        ..ScandalConfig::default()
+    });
+    as_installation(platform, builder).await
+}
+
+async fn as_installation(platform: &Platform, builder: ClientBuilder) -> Result<Client> {
     let (installation_id, key) = platform.installation()?;
-    let application = Client::builder()
+    let application = builder
         .api_url(&platform.api_url)
         .auth_url(&platform.auth_url)
-        .scandal_url(&platform.scandal_url)
         .private_key(&platform.client_id, key)?
         .build()?;
     let installation = application

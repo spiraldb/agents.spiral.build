@@ -7,8 +7,12 @@ cd "$(dirname "$0")/../.."
 sha=${1:?release SHA}
 web="agent-traces-web:$sha"
 backend="agent-traces-backend:$sha"
+native=$(mktemp -d)
+trap 'rm -rf "$native"' EXIT
+deploy/native-runtime.sh x86_64-unknown-linux-gnu "$native" >&2
 docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" -f deploy/container/web.Dockerfile -t "$web" . >&2
-docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" -f deploy/container/backend.Dockerfile -t "$backend" . >&2
+docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" --build-context "native=$native" \
+  -f deploy/container/backend.Dockerfile -t "$backend" . >&2
 
 # Smoke: the backend binary runs on the target platform. It refuses to serve without its
 # configuration and database, so a busybox httpd stands in for it on 8081, and nginx must serve
@@ -17,7 +21,11 @@ docker run --rm --platform linux/amd64 "$backend" --help >/dev/null
 stub_image="busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 network="agent-traces-smoke-$$"
 docker network create "$network" >/dev/null
-cleanup() { docker rm -f "web-$$" "stub-$$" >/dev/null 2>&1 || true; docker network rm "$network" >/dev/null 2>&1 || true; }
+cleanup() {
+  docker rm -f "web-$$" "stub-$$" >/dev/null 2>&1 || true
+  docker network rm "$network" >/dev/null 2>&1 || true
+  rm -rf "$native"
+}
 trap cleanup EXIT
 docker run -d --rm --name "stub-$$" --network "$network" "$stub_image" \
   sh -c 'mkdir -p /www/api && printf stub > /www/api/readiness && exec httpd -f -p 8081 -h /www' >/dev/null
