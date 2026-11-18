@@ -13,7 +13,10 @@ export interface Session {
   /** The replay pass that produced this session, and the SWE-chat session it repeats. */
   replayPass: number;
   sourceSessionId?: string;
+  /** For a subagent: the session whose `Task` call started it. */
   parentId?: string;
+  /** For a subagent: its type as the `Task` call names it, such as `Explore` or `Plan`. */
+  agentType?: string;
   harness?: string;
   model?: string;
   repo?: string;
@@ -55,6 +58,8 @@ export interface LiveSnapshot {
   replayPass?: number;
   sessions: Session[];
   byId: ReadonlyMap<string, Session>;
+  /** Each parent's subagents, in the order they started. */
+  subagents: ReadonlyMap<string, readonly Session[]>;
   /** The newest `observations_live` row ID this page has read for each recently active session. */
   newestEventRow: ReadonlyMap<string, number>;
   /** Throughput of the kept rows, in time order. */
@@ -67,6 +72,7 @@ export const EMPTY: LiveSnapshot = {
   status: "connecting",
   sessions: [],
   byId: new Map(),
+  subagents: new Map(),
   newestEventRow: new Map(),
   buckets: [],
   events: [],
@@ -220,6 +226,7 @@ export class LiveStore {
         this.sessions.set(id, s);
       }
       s.parentId ??= text(c.parent_session_id[i]);
+      s.agentType ??= text(c.agent_type[i]);
       // SWE-chat names the harness "unknown" on some rows of sessions whose other rows name it.
       const named = text(c.harness[i]);
       if (named !== "unknown") s.harness ??= named;
@@ -238,17 +245,19 @@ export class LiveStore {
     return added;
   }
 
-  /** Gives sessions the newest AI title and the first prompt that states intent. */
+  /**
+   * Gives sessions the newest title and the first prompt that states intent. A session's title
+   * is its AI title, or for a subagent, the description of the `Task` call that started it, which
+   * its prompt row carries.
+   */
   private addTexts(c: Columns): void {
     const ids = c.session_id ?? [];
     const order = Array.from({ length: ids.length }, (_, i) => i).sort((a, b) => num(c.session_seq[a]) - num(c.session_seq[b]));
     for (const i of order) {
       const s = this.sessions.get(text(ids[i]) ?? "");
       if (!s) continue;
-      if (c.name[i] === "ai_title") {
-        s.aiTitle = text(c.ai_title[i]) ?? s.aiTitle;
-        continue;
-      }
+      s.aiTitle = text(c.ai_title[i]) ?? s.aiTitle;
+      if (c.name[i] === "ai_title") continue;
       const p = text(c.prompt_text[i]);
       // A later prompt replaces harness boilerplate.
       if (p && (!s.firstPrompt || (isBoilerplate(s.firstPrompt) && !isBoilerplate(p)))) s.firstPrompt = p;
@@ -282,6 +291,14 @@ export class LiveStore {
 
   private publish(patch: Partial<LiveSnapshot>): void {
     const sessions = [...this.sessions.values()].sort((a, b) => b.lastSeen - a.lastSeen);
+    const subagents = new Map<string, Session[]>();
+    for (const s of sessions) {
+      if (!s.parentId) continue;
+      const siblings = subagents.get(s.parentId);
+      if (siblings) siblings.push(s);
+      else subagents.set(s.parentId, [s]);
+    }
+    for (const siblings of subagents.values()) siblings.sort((a, b) => a.firstSeen - b.firstSeen);
     const buckets = [...this.buckets.values()].sort((a, b) => a.start - b.start);
     this.snapshot = {
       ...this.snapshot,
@@ -291,6 +308,7 @@ export class LiveStore {
       replayPass: this.replayPass,
       sessions,
       byId: new Map(this.sessions),
+      subagents,
       newestEventRow: new Map(this.newestEventRow),
       buckets,
       events: this.events,

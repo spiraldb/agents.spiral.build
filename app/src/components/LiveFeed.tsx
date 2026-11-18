@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import { countThrough, type LiveEvent, type Session } from "../data/liveStore.ts";
 import { clock as clockTime, compact, harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
+import { SubagentTag } from "./Subagents.tsx";
 import { useWidth } from "./useWidth.ts";
 
 /** Rows the list shows. */
@@ -132,6 +133,7 @@ export function LiveFeed({ events, byId, asOf, clock }: {
                   {e.type === "TOOL" ? e.name : e.name.replace(/_/g, " ")}
                 </span>
                 <Link to={`/sessions/${encodeURIComponent(e.sessionId)}`} className="at-feed-session">
+                  {session?.parentId && <SubagentTag session={session} />}
                   {session ? sessionTitle(session) : e.sessionId}
                 </Link>
               </li>

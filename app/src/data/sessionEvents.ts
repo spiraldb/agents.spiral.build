@@ -6,6 +6,8 @@ export interface TraceEvent {
   at?: number;
   type: string;
   name: string;
+  /** Pairs a tool call with its result; for a `Task` call, its subagent's session is `<session>:<this>`. */
+  correlationId?: string;
   model?: string;
   input?: string;
   output?: string;
@@ -36,11 +38,17 @@ export async function loadSessionEvents(
     at: typeof c.start_time[i] === "number" ? (c.start_time[i] as number) : undefined,
     type: text(c.type[i]) ?? "",
     name: text(c.name[i]) ?? "",
+    correlationId: text(c.correlation_id[i]),
     model: text(c.provided_model_name[i]),
     input: content(text(c.input[i])),
     output: content(text(c.output[i])),
   }));
   return { events, through: result.through ?? after };
+}
+
+/** The session of the subagent a `Task` call started, in session `sessionId`. */
+export function subagentOf(sessionId: string, event: TraceEvent): string | undefined {
+  return event.type === "TOOL" && event.name === "Task" && event.correlationId ? `${sessionId}:${event.correlationId}` : undefined;
 }
 
 /** Prompts, model turns and tool calls; everything else is harness bookkeeping. */

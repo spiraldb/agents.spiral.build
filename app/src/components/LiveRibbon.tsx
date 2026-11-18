@@ -20,10 +20,17 @@ const LABEL_STEPS_MS = [60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000
 /** How long a session may go without an event before another session takes its row. */
 const QUIET_MS = 60_000;
 
-/** A session's events in the ribbon's reach, in time order, including rows the playhead has not reached. */
-type Group = { events: LiveEvent[] };
-/** A session active in the window, with its newest event the playhead has reached. */
+/** A subagent's run as a bar under its parent's lane, from its first event to its last known one. */
+type Band = { id: string; from: number; to: number; label: string };
+/**
+ * A session's events in the ribbon's reach, in time order, including rows the playhead has not
+ * reached, and those of the subagents it started, which share its lane.
+ */
+type Group = { events: LiveEvent[]; subagents: Map<string, LiveEvent[]>; bands: Band[] };
+/** A session active in the window, with its newest event the playhead has reached, its own or a subagent's. */
 type Lane = { session: Session; group: Group; lastAt: number; tools: number };
+/** The rows subagent bars take under a lane's baseline; more overlapping runs share them. */
+const BAND_TRACKS = 2;
 
 /**
  * The sessions in each row, top first, given the rows before and the active lanes, most recently
@@ -86,20 +93,38 @@ export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel 
     const result = new Map<string, Group>();
     for (const e of events) {
       if (e.at < cutoff) continue;
-      const group = result.get(e.sessionId);
-      if (group) group.events.push(e);
-      else result.set(e.sessionId, { events: [e] });
+      const parentId = byId.get(e.sessionId)?.parentId;
+      const id = parentId ?? e.sessionId;
+      let group = result.get(id);
+      if (!group) result.set(id, (group = { events: [], subagents: new Map(), bands: [] }));
+      if (!parentId) group.events.push(e);
+      else if (group.subagents.has(e.sessionId)) group.subagents.get(e.sessionId)!.push(e);
+      else group.subagents.set(e.sessionId, [e]);
+    }
+    for (const group of result.values()) {
+      for (const [id, run] of group.subagents) {
+        const subagent = byId.get(id);
+        const label = subagent ? `${subagent.agentType ?? "Subagent"}: ${sessionTitle(subagent)}` : "Subagent";
+        group.bands.push({ id, from: run[0].at, to: run[run.length - 1].at, label });
+      }
     }
     return result;
-  }, [events, minute, windowMs]);
+  }, [events, minute, windowMs, byId]);
 
   const lanes = useMemo(() => {
     const result: Lane[] = [];
     for (const [id, group] of groups) {
       const session = byId.get(id);
-      const shown = countThrough(group.events, now);
-      if (!session || shown === 0 || group.events[shown - 1].at < from) continue;
-      result.push({ session, group, lastAt: group.events[shown - 1].at, tools: toolCalls(group.events, from, shown) });
+      if (!session) continue;
+      let lastAt = Number.NEGATIVE_INFINITY;
+      let tools = 0;
+      for (const run of [group.events, ...group.subagents.values()]) {
+        const shown = countThrough(run, now);
+        if (shown > 0) lastAt = Math.max(lastAt, run[shown - 1].at);
+        tools += toolCalls(run, from, shown);
+      }
+      if (lastAt < from) continue;
+      result.push({ session, group, lastAt, tools });
     }
     return result.sort((a, b) => b.lastAt - a.lastAt);
   }, [groups, byId, from, now]);
@@ -168,7 +193,7 @@ export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel 
                 {tools}
               </text>
               <g clipPath={`url(#${uid}-plot)`}>
-                <LaneTicks events={group.events} origin={origin} pxPerMs={pxPerMs} />
+                <LaneTicks events={group.events} bands={group.bands} origin={origin} pxPerMs={pxPerMs} />
               </g>
             </g>
           ))}
@@ -181,16 +206,50 @@ export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel 
   );
 }
 
-/** A lane's ticks at their distance from `origin`; useDrift moves the group to the window. */
-const LaneTicks = memo(function LaneTicks({ events, origin, pxPerMs }: { events: LiveEvent[]; origin: number; pxPerMs: number }) {
+/**
+ * A lane's ticks, and bars for its subagents' runs, at their distance from `origin`; useDrift
+ * moves the group to the window. A bar reaches the run's last known event: the plot's clip hides
+ * what the playhead has not reached, so it grows as the ticks emerge.
+ */
+const LaneTicks = memo(function LaneTicks({ events, bands, origin, pxPerMs }: {
+  events: LiveEvent[];
+  bands: Band[];
+  origin: number;
+  pxPerMs: number;
+}) {
+  const tracks = trackBands(bands);
   return (
     <g className="at-ribbon-drift">
+      {bands.map((band, i) => (
+        <rect
+          key={band.id}
+          className="at-subagent-band"
+          x={(band.from - origin) * pxPerMs}
+          y={LANE / 2 + 10 + tracks[i] * 3}
+          width={Math.max(2, (band.to - band.from) * pxPerMs)}
+          height={2}
+          rx={1}
+        >
+          <title>{band.label}</title>
+        </rect>
+      ))}
       {events.map((e) => (
         <Tick key={String(e.rowId)} event={e} x={(e.at - origin) * pxPerMs} mid={LANE / 2} />
       ))}
     </g>
   );
 });
+
+/** The track each band takes: the first whose last band has ended, else they take turns. */
+function trackBands(bands: readonly Band[]): number[] {
+  const ends: number[] = [];
+  return bands.map((band, i) => {
+    const free = ends.findIndex((end) => end < band.from);
+    const track = free >= 0 ? free : ends.length < BAND_TRACKS ? ends.length : i % BAND_TRACKS;
+    ends[track] = Math.max(ends[track] ?? Number.NEGATIVE_INFINITY, band.to);
+    return track;
+  });
+}
 
 /**
  * Translates every lane's tick group so the window's left edge, `windowMs` before the playhead,
@@ -265,6 +324,10 @@ export function RibbonLegend() {
       <li>
         <svg width={2} height={16} aria-hidden="true"><rect className="at-tick-other" x={0.5} y={6.5} width={1} height={3} /></svg>
         Harness event
+      </li>
+      <li className="at-harness-other">
+        <svg width={14} height={16} aria-hidden="true"><rect className="at-subagent-band" x={0} y={7} width={14} height={2} rx={1} /></svg>
+        Subagent run
       </li>
     </ul>
   );

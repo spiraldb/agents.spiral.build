@@ -1,8 +1,10 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { Icon } from "../components/Icon.tsx";
+import { SubagentTag } from "../components/Subagents.tsx";
 import { useLive, useNow } from "../data/live.tsx";
+import type { Session } from "../data/liveStore.ts";
 import { ago, compact, duration, harnessKey, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 
@@ -16,23 +18,40 @@ export function SessionsPage() {
   const navigate = useNavigate();
   const [query, setQuery] = useState("");
   const [harness, setHarness] = useState<Harness>("all");
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const open = (id: string) => navigate(`/sessions/${encodeURIComponent(id)}`);
+  const toggle = (id: string) =>
+    setOpened((ids) => {
+      const next = new Set(ids);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
 
+  // Subagents list under the session that started them. A search that matches a subagent shows
+  // its parent, opened.
   const matching = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return live.sessions.filter((s) => {
-      if (harness !== "all" && s.harness !== harness) return false;
-      if (!q) return true;
-      return [sessionTitle(s), s.repo, s.model, s.id].some((v) => v?.toLowerCase().includes(q));
-    });
-  }, [live.sessions, query, harness]);
+    const matches = (s: Session) => [sessionTitle(s), s.repo, s.model, s.id, s.agentType].some((v) => v?.toLowerCase().includes(q));
+    const rows: { session: Session; subagents: readonly Session[]; isOpen: boolean }[] = [];
+    for (const s of live.sessions) {
+      if (s.parentId || (harness !== "all" && s.harness !== harness)) continue;
+      const subagents = live.subagents.get(s.id) ?? [];
+      const subagentMatches = q !== "" && subagents.some(matches);
+      if (q && !matches(s) && !subagentMatches) continue;
+      rows.push({ session: s, subagents, isOpen: subagentMatches || opened.has(s.id) });
+    }
+    return rows;
+  }, [live.sessions, live.subagents, query, harness, opened]);
+  const subagentCount = live.sessions.length - live.sessions.filter((s) => !s.parentId).length;
 
   return (
     <div className="at-page">
       <header className="at-page-head">
         <h1 className="a-title">Sessions</h1>
         <p className="app-title-meta">
-          {compact(live.sessions.length)} sessions so far, newest activity first. A session's replay number says which pass of
-          SWE-chat started it. Each pass repeats every session under a new ID.
+          {compact(live.sessions.length - subagentCount)} sessions so far, newest activity first, with {compact(subagentCount)}{" "}
+          subagents listed under the sessions that started them. A session's replay number says which pass of SWE-chat started
+          it. Each pass repeats every session under a new ID.
         </p>
       </header>
 
@@ -79,25 +98,50 @@ export function SessionsPage() {
             </tr>
           </thead>
           <tbody>
-            {matching.slice(0, PAGE).map((s) => (
-              <tr key={s.id} tabIndex={0} onClick={() => navigate(`/sessions/${encodeURIComponent(s.id)}`)}
-                onKeyDown={(e) => e.key === "Enter" && navigate(`/sessions/${encodeURIComponent(s.id)}`)}>
-                <td className="is-name">
-                  <div className="at-title-line">
-                    <span className="at-title-text">{sessionTitle(s)}</span>
-                    <span className="app-count">replay {s.replayPass}</span>
-                    {s.parentId && <span className="app-count">subagent</span>}
-                  </div>
-                </td>
-                <td><span className={`at-agent at-harness-${harnessKey(s.harness)}`}><span className="at-swatch" aria-hidden="true" />{s.harness ?? "Unknown"}</span></td>
-                <td className="is-mono at-repo"><Value text={repoName(s.repo)} /></td>
-                <td className="is-num is-muted">{ago(s.lastSeen, now)}</td>
-                <td className="is-num">{duration(s.lastSeen - s.firstSeen)}</td>
-                <td className="is-num">{compact(s.events)}</td>
-                <td className="is-num">{compact(s.toolCalls)}</td>
-                <td className="is-num">{compact(s.llmTurns)}</td>
-                <td className="is-num"><Value text={s.tokensIn + s.tokensOut ? compact(s.tokensIn + s.tokensOut) : undefined} /></td>
-              </tr>
+            {matching.slice(0, PAGE).map(({ session: s, subagents, isOpen }) => (
+              <Fragment key={s.id}>
+                <tr tabIndex={0} onClick={() => open(s.id)} onKeyDown={(e) => e.key === "Enter" && open(s.id)}>
+                  <td className="is-name">
+                    <div className="at-title-line">
+                      {subagents.length > 0 ? (
+                        <button
+                          type="button"
+                          className="at-subagent-toggle"
+                          aria-expanded={isOpen}
+                          aria-label={`${isOpen ? "Hide" : "Show"} ${subagents.length === 1 ? "its subagent" : `its ${subagents.length} subagents`}`}
+                          title={subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggle(s.id);
+                          }}
+                          onKeyDown={(e) => e.stopPropagation()}
+                        >
+                          <Icon name="expand_more" className="app-icon-sm" />
+                          {subagents.length}
+                        </button>
+                      ) : (
+                        <span className="at-subagent-toggle is-empty" aria-hidden="true" />
+                      )}
+                      <span className="at-title-text">{sessionTitle(s)}</span>
+                      <span className="app-count">replay {s.replayPass}</span>
+                    </div>
+                  </td>
+                  <SessionCells session={s} now={now} />
+                </tr>
+                {isOpen &&
+                  subagents.map((child) => (
+                    <tr key={child.id} className="at-subagent-row" tabIndex={0} onClick={() => open(child.id)}
+                      onKeyDown={(e) => e.key === "Enter" && open(child.id)}>
+                      <td className="is-name">
+                        <div className="at-title-line">
+                          <SubagentTag session={child} />
+                          <span className="at-title-text">{sessionTitle(child)}</span>
+                        </div>
+                      </td>
+                      <SessionCells session={child} now={now} />
+                    </tr>
+                  ))}
+              </Fragment>
             ))}
             {matching.length === 0 && live.status === "live" && (
               <tr>
@@ -112,6 +156,22 @@ export function SessionsPage() {
       </div>
       {matching.length > PAGE && <p className="app-table-foot">Showing {PAGE} of {compact(matching.length)}. Search to narrow the list.</p>}
     </div>
+  );
+}
+
+/** Every cell of a session's row after its title. */
+function SessionCells({ session: s, now }: { session: Session; now: number }) {
+  return (
+    <>
+      <td><span className={`at-agent at-harness-${harnessKey(s.harness)}`}><span className="at-swatch" aria-hidden="true" />{s.harness ?? "Unknown"}</span></td>
+      <td className="is-mono at-repo"><Value text={repoName(s.repo)} /></td>
+      <td className="is-num is-muted">{ago(s.lastSeen, now)}</td>
+      <td className="is-num">{duration(s.lastSeen - s.firstSeen)}</td>
+      <td className="is-num">{compact(s.events)}</td>
+      <td className="is-num">{compact(s.toolCalls)}</td>
+      <td className="is-num">{compact(s.llmTurns)}</td>
+      <td className="is-num"><Value text={s.tokensIn + s.tokensOut ? compact(s.tokensIn + s.tokensOut) : undefined} /></td>
+    </>
   );
 }
 

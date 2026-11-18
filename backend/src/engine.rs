@@ -34,6 +34,7 @@ use spiral::{Client, ScanOptions, Table};
 use crate::arrow_util::{batch_bytes, column, i64_values, read_all, row_ids, strings, without};
 use crate::platform::{BRANCH, SOURCE, WINDOWS};
 use crate::schedule::{Schedule, Segment, search_right};
+use crate::subagents::{Children, Spawns, as_child_sessions};
 
 pub const VIRTUAL_ROW: &str = "_virtual_row";
 const SOURCE_ROW: &str = "_source_row";
@@ -347,12 +348,16 @@ fn replay_rows(
 
 /// A batch's rows as `observations_live` stores them.
 ///
-/// Readers sum, filter and list values that SWE-chat keeps in JSON text, so they are copied into
-/// plain columns here: token counts into the typed columns where those are null, and the repo,
-/// the user's prompt and the AI title into `repo_id`, `prompt_text` and `ai_title`. The JSON
-/// columns stay as they are.
-fn live_rows(rows: &RecordBatch, batch_seq: i64) -> Result<RecordBatch> {
-    let rows = without(rows, VIRTUAL_ROW)?;
+/// Subagents' messages move to the subagents' own sessions (see `subagents`). Readers sum, filter
+/// and list values that SWE-chat keeps in JSON text, so they are copied into plain columns here:
+/// token counts into the typed columns where those are null, and the repo, the user's prompt and
+/// the AI title into `repo_id`, `prompt_text` and `ai_title`. A subagent's title is the
+/// description of the `Task` call that started it. The JSON columns stay as they are.
+fn live_rows(rows: &RecordBatch, batch_seq: i64, spawns: &Spawns) -> Result<RecordBatch> {
+    let Children {
+        rows,
+        titles: subagent_titles,
+    } = as_child_sessions(&without(rows, VIRTUAL_ROW)?, spawns)?;
     let count = rows.num_rows();
     let attributes: Vec<Map<String, Value>> = strings(column(&rows, "attributes")?.as_ref())?
         .iter()
@@ -393,6 +398,7 @@ fn live_rows(rows: &RecordBatch, batch_seq: i64) -> Result<RecordBatch> {
                     text(json_object(title.as_deref()).get("aiTitle"))
                 })
                 .flatten()
+                .or_else(|| subagent_titles[i].clone())
         })
         .collect();
 
@@ -426,7 +432,7 @@ fn live_rows(rows: &RecordBatch, batch_seq: i64) -> Result<RecordBatch> {
 }
 
 /// A JSON object from text, or an empty one when the text is missing, invalid or not an object.
-fn json_object(text: Option<&str>) -> Map<String, Value> {
+pub(crate) fn json_object(text: Option<&str>) -> Map<String, Value> {
     match text
         .filter(|text| !text.is_empty())
         .map(serde_json::from_str)
@@ -437,7 +443,7 @@ fn json_object(text: Option<&str>) -> Map<String, Value> {
 }
 
 /// A nonempty string value.
-fn text(value: Option<&Value>) -> Option<String> {
+pub(crate) fn text(value: Option<&Value>) -> Option<String> {
     match value {
         Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
         _ => None,
@@ -445,7 +451,7 @@ fn text(value: Option<&Value>) -> Option<String> {
 }
 
 /// The `content` string of a JSON payload.
-fn content(payload: Option<&str>) -> Option<String> {
+pub(crate) fn content(payload: Option<&str>) -> Option<String> {
     text(json_object(payload).get("content"))
 }
 
@@ -619,6 +625,7 @@ pub struct Replay {
     source: Table,
     timed_rows: u64,
     starts: HashMap<String, i64>,
+    spawns: Spawns,
     last_ns: i64,
     interval_ns: i64,
     backfill_ns: i64,
@@ -662,10 +669,14 @@ impl Replay {
         let last_ns = source_time(&source, timed_rows - 1)
             .await?
             .ok_or_else(|| anyhow!("the last timed row of {SOURCE} has no time"))?;
+        let spawns = Spawns::read(&source)
+            .await
+            .context("the Task calls of the source")?;
         Ok(Self {
             source,
             timed_rows,
             starts,
+            spawns,
             last_ns,
             interval_ns,
             backfill_ns,
@@ -751,7 +762,7 @@ impl Replay {
         else {
             return Ok(None);
         };
-        let rows = live_rows(&batch, run.batch_seq)?;
+        let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
         let reader_row = run.reader.next_virtual_row() as i64;
         let state = ReplayState {
             batch_seq: run.batch_seq,

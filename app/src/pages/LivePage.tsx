@@ -43,6 +43,8 @@ export function LivePage() {
   const series = useMemo(() => rates(live.buckets, asOf, range.ms), [live.buckets, asOf, range.ms]);
   const minute = useMemo(() => lastFullMinute(live.buckets, asOf), [live.buckets, asOf]);
   const active = live.sessions.filter((s) => s.firstSeen <= asOf && s.lastSeen >= asOf - ACTIVE_MS);
+  const subagents = active.filter((s) => s.parentId).length;
+  const sessions = active.length - subagents;
   const nowLabel = pausedAt === undefined ? "now" : clock(pausedAt);
   const one = active.length === 1;
 
@@ -52,7 +54,8 @@ export function LivePage() {
         <div>
           <h1 className="a-title">Live</h1>
           <p className="app-title-meta">
-            At {clock(asOf)}, {one ? "1 agent session" : `${active.length} agent sessions`}{" "}
+            At {clock(asOf)}, {sessions === 1 ? "1 agent session" : `${sessions} agent sessions`}
+            {subagents > 0 && (subagents === 1 ? " and 1 subagent" : ` and ${subagents} subagents`)}{" "}
             {pausedAt === undefined ? (one ? "is" : "are") : one ? "was" : "were"} working, with {compact(minute.events)} events
             and {compact(minute.toolCalls)} tool calls in the last full minute.
           </p>
@@ -79,8 +82,9 @@ export function LivePage() {
           <div>
             <h2 className="a-section">Session activity</h2>
             <p className="at-section-copy">
-              Sessions active in the past {range.span}. A session keeps its row until it has been quiet for a minute. Each
-              fold's rows play in at the times they happened{trail > 0 && <>, {duration(trail)} behind the clock</>}.
+              Sessions active in the past {range.span}. A session keeps its row until it has been quiet for a minute, and the
+              subagents it starts run as bars under its ticks. Each fold's rows play in at the times they happened
+              {trail > 0 && <>, {duration(trail)} behind the clock</>}.
             </p>
           </div>
           <RibbonLegend />

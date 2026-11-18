@@ -236,6 +236,7 @@ async fn sessions(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
         named("replay_pass", expr::col("replay_pass"))?,
         named("source_session_id", expr::col("source_session_id"))?,
         named("parent_session_id", expr::col("parent_session_id"))?,
+        named("scope_name", expr::col("scope_name"))?,
         named("service_name", expr::col("service_name"))?,
         named("provided_model_name", expr::col("provided_model_name"))?,
         named("repo_id", expr::col("repo_id"))?,
@@ -269,6 +270,8 @@ async fn sessions(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
             AggregateFunction::Max,
             "parent_session_id",
         ),
+        // A subagent's rows name its type in `scope_name`; other rows leave it null.
+        aggregate("agent_type", AggregateFunction::Max, "scope_name"),
         // A session's rows name one harness, or "unknown", which sorts after every name.
         aggregate("harness", AggregateFunction::Min, "service_name"),
         aggregate("model", AggregateFunction::Max, "provided_model_name"),
@@ -431,6 +434,7 @@ pub async fn session_events(
                         "start_time",
                         "type",
                         "name",
+                        "correlation_id",
                         "provided_model_name",
                         "input",
                         "output",

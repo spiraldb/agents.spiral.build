@@ -136,6 +136,32 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-feed-session { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-body); text-decoration: none; text-underline-offset: 0.18em; transition: color 150ms var(--ease-out); }
 .at-feed-session:hover { color: var(--accent-ink); text-decoration: underline; }
 
+/* ---------- Subagents ---------- */
+/* A subagent's type before its title, wherever a subagent is named. */
+.at-subagent-tag { display: inline-flex; flex: none; align-items: center; height: 20px; margin-right: 8px; padding: 0 6px; border-radius: var(--radius-xs); background: var(--surface-shade); color: var(--ink-body); font: 500 12px/1 var(--font-sans); white-space: nowrap; vertical-align: 1px; }
+.at-subagent-band { fill: var(--harness, var(--at-other)); opacity: 0.75; }
+.at-subagents li { display: grid; grid-template-columns: minmax(0, 2fr) minmax(120px, 3fr) 152px; gap: 16px; align-items: center; min-height: var(--app-row); padding: 6px 16px; font-size: 13px; }
+.at-subagent-name { display: flex; align-items: center; min-width: 0; color: var(--ink); text-decoration: none; transition: color 150ms var(--ease-out); }
+.at-subagent-name:hover { color: var(--accent-ink); }
+.at-subagent-track { position: relative; height: 6px; border-radius: var(--radius-full); background: color-mix(in srgb, var(--ink) 6%, transparent); }
+.at-subagent-bar { position: absolute; top: 0; bottom: 0; border-radius: var(--radius-full); background: var(--harness, var(--at-other)); }
+.at-subagent-work { color: var(--ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
+/* The tree's disclosure before a session's title: its subagent count, or an empty slot that keeps titles aligned. */
+.at-subagent-toggle { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 1px; width: 44px; height: 22px; padding: 0 6px 0 2px; border: 1px solid var(--edge); border-radius: var(--radius-full); background: transparent; color: var(--ink-body); font: 500 12px/1 var(--font-sans); font-variant-numeric: tabular-nums; cursor: pointer; transition: background-color 150ms var(--ease-out); }
+.at-subagent-toggle.is-empty { visibility: hidden; }
+.at-subagent-toggle:hover { background: var(--surface-hover); }
+.at-subagent-toggle .app-icon-sm { transform: rotate(-90deg); transition: transform 150ms var(--ease-out); }
+.at-subagent-toggle[aria-expanded="true"] .app-icon-sm { transform: none; }
+.at-subagent-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+.at-sessions tr.at-subagent-row td { background: var(--at-row-wash); }
+.at-sessions tr.at-subagent-row td.is-name { padding-left: 64px; }
+.at-parent-link { color: var(--ink); text-underline-offset: 0.18em; }
+.at-t-body { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.at-subagent-run p { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; font-size: 13px; }
+.at-subagent-run .at-subagent-tag { margin-right: 0; }
+.at-subagent-run a { min-width: 0; color: var(--ink); font-weight: 500; text-underline-offset: 0.18em; }
+.at-nested { background: var(--surface); }
+
 /* ---------- Sessions (Toolbar, Pill, DataTable) ---------- */
 .at-search { width: min(420px, 100%); }
 .at-search:focus-within { border-color: var(--ink); }
@@ -208,11 +234,14 @@ h1, h2, p, dl, dd, figure { margin: 0; }
   .at-time { margin-left: 0; }
   .at-feed-session { grid-column: 2; }
   .at-t-row { grid-template-columns: 64px minmax(0, 1fr); padding: 8px 12px; }
-  .at-t-row details { grid-column: 1 / -1; }
+  .at-t-row details, .at-t-body { grid-column: 1 / -1; }
+  .at-subagents li { grid-template-columns: minmax(0, 1fr) auto; }
+  .at-subagent-track { grid-column: 1 / -1; grid-row: 2; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .at-disclosure, .at-ribbon-hit, .at-ribbon-lane, .at-feed-session, .at-back, .at-sessions tbody tr,
+  .at-subagent-name, .at-subagent-toggle, .at-subagent-toggle .app-icon-sm,
   .at-rate input[type="range"]::-webkit-slider-thumb { transition: none; }
   .at-ribbon-lane { animation: none; }
   .at-time-live { transition: none; }

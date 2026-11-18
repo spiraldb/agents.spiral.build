@@ -88,6 +88,14 @@ time. The replayer reads its timed rows in order, pass after pass:
   exactly which rows were emitted.
 - **A fresh start opens with history**: the first sessions started 15 minutes ago
   (`AGENT_TRACES_BACKFILL`).
+- **Subagents become sessions.** Claude Code logs a subagent's messages into its parent's
+  transcript, and SWE-chat keeps them as the parent's `progress` rows of type `agent_progress`.
+  The replayer writes each of them as a row of the subagent's own session, `<parent>:<call>`,
+  where `<call>` is the `Task` call that started it. `parent_session_id` names the parent and
+  `scope_name` the subagent's type (`Explore`, `Plan`, ...). The prompt becomes a `user_prompt`
+  row titled with the call's description, and tool calls and their results become `TOOL` and
+  `tool_result` rows paired by `correlation_id`. The app lists subagents under their parents,
+  draws their runs under the parent's ribbon lane and opens their steps under the `Task` call.
 - **JSON values get plain columns.** SWE-chat keeps token counts, the repo, the user's prompt and
   the AI title in JSON text. The replayer copies the counts into `input_tokens` and
   `output_tokens` where those are null, and the others into `repo_id`, `prompt_text` and

@@ -23,6 +23,7 @@ mod server;
 mod setup;
 mod slices;
 mod status;
+mod subagents;
 
 use std::process::ExitCode;
 
