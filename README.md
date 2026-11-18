@@ -104,9 +104,11 @@ replay as one lane plays it:
   Unix epoch on, and `replay_session_start` when the row's session starts.
 
 The replayer plays that table in lanes, each at its own point of it, starting over at its end. The
-rows the lanes reach in a stretch of time are one range of row IDs per lane, so a batch reads a
-few contiguous ranges with one scan; reading each row where the original order put it took about
-a millisecond a row. The number of lanes follows the sessions asked for, 25 a lane. Lane `j`
+rows the lanes reach in a stretch of time are one range of row IDs per lane, so a read takes a
+contiguous range per lane with one scan; reading each row where the original order put it took
+about a millisecond a row. A read costs a storage round trip per lane however few rows it takes,
+so it reaches a minute past the batch, up to 50,000 rows, and the next batches take their rows
+from it. The number of lanes follows the sessions asked for, 25 a lane. Lane `j`
 starts at a fraction `j` × 0.618… of the table, wrapped, so any number of lanes is spread evenly
 over it. A lane that a lower number leaves out starts no sessions, and plays those it started for
 at most an hour more (84% of sessions last less in all), so the reads soon shrink too.

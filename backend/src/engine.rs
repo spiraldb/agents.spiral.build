@@ -74,8 +74,14 @@ const MIN_STRETCH_NS: i64 = 1_000_000;
 const ROW_BYTES_GUESS: usize = 8 << 10;
 /// The most a batch may hold: ScanDAL takes at most 128 MiB in one segment.
 const SEGMENT_BYTES: usize = 100 << 20;
-/// Splits a batch's read takes at once; its row ranges spread over the whole table.
-const READ_STREAMS: usize = 4;
+/// Splits a read takes at once: its row ranges spread over the whole table, and each costs a
+/// storage round trip however few rows it holds.
+const READ_STREAMS: usize = 16;
+/// How far ahead of a batch a read reaches. A read costs a round trip per lane, so reading a
+/// minute ahead serves six batches with one.
+const READ_AHEAD_NS: i64 = 60_000_000_000;
+/// The most rows a read keeps for later batches, about 185 MB.
+const READ_AHEAD_ROWS: usize = 50_000;
 /// What the scans that open the replay buffer ahead of the batch they deliver, not the SDK's
 /// default gibibyte: they read the whole table, and the replayer's memory is small.
 const OPEN_READ_AHEAD: u64 = 64 << 20;
@@ -327,6 +333,15 @@ struct Started {
     lanes: Lanes,
     emitted_before: i64,
     batch_seq: i64,
+    /// Rows read ahead for these lanes, which later batches take until they pass its end.
+    ahead: Option<ReadAhead>,
+}
+
+/// The rows the lanes reach in wall times `(from, until]`, read at once.
+struct ReadAhead {
+    from: i64,
+    until: i64,
+    rows: Rows,
 }
 
 /// The replay of `observations_replay` into `observations_live`: which rows each batch holds.
@@ -428,6 +443,7 @@ impl Replay {
             lanes,
             emitted_before,
             batch_seq,
+            ahead: None,
         });
     }
 
@@ -454,18 +470,18 @@ impl Replay {
             let row_cap = max_rows.min(max_bytes / self.row_bytes.max(1)).max(1);
             let (mut until, mut runs) = self.within_cap(&lanes, from, due_by, row_cap);
             let mut plan = started.elapsed();
+            let reading = Instant::now();
+            let ahead = self.read_ahead(&lanes, from, until).await?;
+            let read = reading.elapsed();
             // The cap follows the size rows have had; a batch of larger rows narrows until it fits.
-            let (batch, read, shape) = loop {
-                let reading = Instant::now();
-                let rows = self.read(&runs).await?;
-                let read = reading.elapsed();
+            let (batch, shape) = loop {
                 let shaping = Instant::now();
-                let batch = self.replayed(&rows, &runs, &lanes)?;
+                let batch = self.replayed(&ahead.rows, &runs, &lanes)?;
                 let fits = batch
                     .as_ref()
                     .is_none_or(|batch| batch_bytes(batch) <= SEGMENT_BYTES);
                 if fits || until - from <= MIN_STRETCH_NS {
-                    break (batch, read, shaping.elapsed());
+                    break (batch, shaping.elapsed());
                 }
                 let planning = Instant::now();
                 let cap = batch.map_or(1, |batch| (batch.num_rows() / 2).max(1));
@@ -475,6 +491,7 @@ impl Replay {
             let run = self.run.as_mut().expect("a started replay");
             run.emitted_before = until;
             run.lanes = lanes.since(until - self.layout.longest_ns);
+            run.ahead = Some(ahead);
             let Some(batch) = batch else {
                 continue;
             };
@@ -519,6 +536,29 @@ impl Replay {
             runs = self.layout.runs(lanes, from, until);
         }
         (until, runs)
+    }
+
+    /// Rows read ahead that hold every row the lanes reach in `(from, until]`: those already read,
+    /// or a new read from `from` up to `READ_AHEAD_NS` past `until`, of at most `READ_AHEAD_ROWS`.
+    async fn read_ahead(&mut self, lanes: &Lanes, from: i64, until: i64) -> Result<ReadAhead> {
+        let run = self.run.as_mut().expect("a started replay");
+        if let Some(ahead) = run.ahead.take()
+            && ahead.from <= from
+            && until <= ahead.until
+        {
+            return Ok(ahead);
+        }
+        let (mut end, mut runs) =
+            self.within_cap(lanes, from, until + READ_AHEAD_NS, READ_AHEAD_ROWS);
+        if end < until {
+            end = until;
+            runs = self.layout.runs(lanes, from, until);
+        }
+        Ok(ReadAhead {
+            from,
+            until: end,
+            rows: self.read(&runs).await?,
+        })
     }
 
     /// The rows of `runs`, each once, in row ID order.
