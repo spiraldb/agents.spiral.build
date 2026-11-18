@@ -124,6 +124,8 @@ pub struct LastBatch {
     pub batch_seq: i64,
     pub rows: i32,
     pub ingested_at: DateTime<Utc>,
+    /// How long a replayed session lasts on average, as the replay that wrote the batch measured.
+    pub session_ns: Option<i64>,
 }
 
 pub struct Status {
@@ -291,7 +293,8 @@ impl Store {
         let client = self.client().await?;
         let last = client
             .query_opt(
-                "SELECT batch_seq, rows, ingested_at FROM replayer_batches \
+                "SELECT batch_seq, rows, ingested_at, (state->>'session_ns')::bigint \
+                 FROM replayer_batches \
                  WHERE project_id = $1 AND ingested_at IS NOT NULL ORDER BY batch_seq DESC LIMIT 1",
                 &[&project],
             )
@@ -315,6 +318,7 @@ impl Store {
                 batch_seq: row.get(0),
                 rows: row.get(1),
                 ingested_at: row.get(2),
+                session_ns: row.get(3),
             }),
             rows_last_minute: minute.get(0),
             holder_active: holder.is_some_and(|row| row.get(0)),

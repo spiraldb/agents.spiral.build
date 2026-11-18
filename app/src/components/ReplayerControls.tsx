@@ -9,6 +9,10 @@ import { ApiError, api } from "../spiral/session.ts";
 interface Replayer {
   running: boolean;
   sessionsPerMinute: number;
+  /** Sessions replaying at once once the rate has held for a session's length. */
+  activeSessions: number;
+  /** How long a replayed session lasts on average, its pauses capped at a minute. */
+  sessionMinutes: number;
   /** Increases with every change to the settings. */
   revision: number;
   /** Whether a backend holds the replay and has checked in within the last half minute. */
@@ -19,29 +23,31 @@ interface Replayer {
   canChange: boolean;
 }
 
-/** The rates the slider stops at, in new sessions a minute: close together where a step matters. */
-const RATES = [1, 2, 3, 5, 8, 10, 15, 20, 30, 45, 60, 90, 120];
-/** How long the slider rests on a rate before it is saved. */
+/** The numbers of sessions replaying at once the slider stops at: close together where a step matters. */
+const TARGETS = [25, 50, 100, 150, 200, 300, 400, 500, 750, 1000, 1500, 2000, 3000];
+/** How long the slider rests on a number before it is saved. */
 const SETTLE_MS = 350;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-/** The index of the stop nearest `rate`, comparing ratios, as the stops grow geometrically. */
-function nearestStop(rate: number): number {
-  const distance = (i: number) => Math.abs(Math.log(RATES[i] / rate));
+/** The index of the stop nearest `target`, comparing ratios, as the stops grow geometrically. */
+function nearestStop(target: number): number {
+  const distance = (i: number) => Math.abs(Math.log(TARGETS[i] / Math.max(1, target)));
   let best = 0;
-  for (let i = 1; i < RATES.length; i++) if (distance(i) < distance(best)) best = i;
+  for (let i = 1; i < TARGETS.length; i++) if (distance(i) < distance(best)) best = i;
   return best;
 }
 
 /**
  * The replayer's status, and for users who can write the live table, a Start/Stop button and a
- * slider for how many sessions it starts a minute. A change applies from the replayer's next batch.
+ * slider for how many sessions replay at once. The backend turns that into a rate of starting
+ * sessions, from how long a replayed session lasts; a change applies to sessions that start after
+ * it, so the number settles over a session's length.
  */
 export function ReplayerControls() {
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
-  /** A rate the slider rests on that is not saved yet. */
+  /** A number the slider rests on that is not saved yet. */
   const [draft, setDraft] = useState<number>();
   const [saving, setSaving] = useState(false);
   const now = useNow(1_000);
@@ -67,7 +73,7 @@ export function ReplayerControls() {
   );
 
   const change = useCallback(
-    async (body: Partial<Pick<Replayer, "running" | "sessionsPerMinute">>) => {
+    async (body: Partial<Pick<Replayer, "running" | "activeSessions">>) => {
       setSaving(true);
       try {
         show(await api<Replayer>("/api/replayer", { method: "PUT", body: JSON.stringify(body) }));
@@ -84,7 +90,7 @@ export function ReplayerControls() {
   useEffect(() => {
     if (draft === undefined) return;
     const timer = setTimeout(() => {
-      void change({ sessionsPerMinute: draft }).then(() => setDraft((d) => (d === draft ? undefined : d)));
+      void change({ activeSessions: draft }).then(() => setDraft((d) => (d === draft ? undefined : d)));
     }, SETTLE_MS);
     return () => clearTimeout(timer);
   }, [draft, change]);
@@ -98,8 +104,9 @@ export function ReplayerControls() {
   }
 
   const state = !replayer.running ? "Stopped" : replayer.active ? "Running" : "Starting";
-  const rate = draft ?? replayer.sessionsPerMinute;
-  const stop = nearestStop(rate);
+  const target = draft ?? replayer.activeSessions;
+  const stop = nearestStop(target);
+  const startsPerMinute = target / replayer.sessionMinutes;
   const last = replayer.lastBatch;
   return (
     <section className="at-replayer" aria-label="Replayer">
@@ -114,19 +121,23 @@ export function ReplayerControls() {
       {replayer.canChange ? (
         <>
           <div className="at-rate">
-            <label htmlFor={sliderId}>New sessions a minute</label>
+            <label htmlFor={sliderId}>Sessions replaying at once</label>
             <input
               id={sliderId}
               type="range"
               min={0}
-              max={RATES.length - 1}
+              max={TARGETS.length - 1}
               step={1}
               value={stop}
-              aria-valuetext={`${rate} sessions a minute`}
-              style={{ "--fill": `${(stop / (RATES.length - 1)) * 100}%` } as CSSProperties}
-              onChange={(e) => setDraft(RATES[Number(e.target.value)])}
+              aria-valuetext={`${target} sessions at once`}
+              style={{ "--fill": `${(stop / (TARGETS.length - 1)) * 100}%` } as CSSProperties}
+              onChange={(e) => setDraft(TARGETS[Number(e.target.value)])}
             />
-            <output htmlFor={sliderId} className={draft !== undefined ? "is-pending" : undefined}>{rate}</output>
+            <output htmlFor={sliderId} className={draft !== undefined ? "is-pending" : undefined}>{compact(target)}</output>
+            <p className="at-rate-note">
+              Starts {startsPerMinute < 10 ? startsPerMinute.toFixed(1) : Math.round(startsPerMinute)} sessions a minute; a
+              replayed session lasts {Math.round(replayer.sessionMinutes)} min on average.
+            </p>
           </div>
           <button
             type="button"
@@ -139,7 +150,8 @@ export function ReplayerControls() {
         </>
       ) : (
         <p className="at-note at-rate-readonly">
-          {rate} new sessions a minute. Only users who can write <span className="at-mono">observations_live</span> can change it.
+          {compact(target)} sessions replaying at once. Only users who can write <span className="at-mono">observations_live</span>{" "}
+          can change it.
         </p>
       )}
       {error && <p className="at-error at-replayer-error">{error}</p>}

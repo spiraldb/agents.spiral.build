@@ -33,6 +33,7 @@ use serde_json::{Map, Value};
 use spiral::{Client, ScanOptions, Table};
 
 use crate::arrow_util::{batch_bytes, column, i64_values, read_all, row_ids, strings, without};
+use crate::gaps::{GapClock, MAX_GAP_NS};
 use crate::platform::{BRANCH, SOURCE, WINDOWS};
 use crate::schedule::{Schedule, Segment, search_right};
 use crate::subagents::{Children, Spawns, as_child_sessions};
@@ -77,6 +78,10 @@ pub struct ReplayState {
     pub resume_virtual_row: i64,
     pub replay_pass: i64,
     pub source_time: Option<i64>,
+    /// How long a replayed session lasts on average with its pauses capped. The app turns a number
+    /// of sessions replaying at once into a rate of starting them with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_ns: Option<i64>,
 }
 
 pub fn now_ns() -> i64 {
@@ -281,14 +286,25 @@ fn arrival_times(
     rows: &RecordBatch,
     replay_pass: i64,
     starts: &HashMap<String, i64>,
+    clock: &GapClock,
     schedule: &Schedule,
 ) -> Result<Vec<i64>> {
     let (observed, session_start) = session_starts_of(rows, starts)?;
-    Ok(observed
-        .iter()
-        .zip(session_start)
-        .map(|(original, start)| schedule.place(*original, start, replay_pass))
+    let sessions = strings(column(rows, "session_id")?.as_ref())?;
+    Ok((0..rows.num_rows())
+        .map(|i| {
+            let capped = capped_since(clock, &sessions, i, observed[i]);
+            schedule.place(observed[i], session_start[i], replay_pass, capped)
+        })
         .collect())
+}
+
+/// The capped time from the session of row `i` to `original` (see `gaps`).
+fn capped_since(clock: &GapClock, sessions: &StringArray, i: usize, original: i64) -> Option<i64> {
+    sessions
+        .is_valid(i)
+        .then(|| clock.since_start(sessions.value(i), original))
+        .flatten()
 }
 
 /// Source rows as this pass replays them: new IDs, lineage columns, and timestamps on the
@@ -298,6 +314,7 @@ fn replay_rows(
     replay_pass: i64,
     virtual_rows: &[i64],
     starts: &HashMap<String, i64>,
+    clock: &GapClock,
     schedule: &Schedule,
 ) -> Result<RecordBatch> {
     let count = rows.num_rows();
@@ -316,7 +333,10 @@ fn replay_rows(
             .into_iter()
             .enumerate()
             .map(|(i, original)| {
-                original.map(|original| schedule.place(original, session_start[i], replay_pass))
+                original.map(|original| {
+                    let capped = capped_since(clock, &sessions, i, original);
+                    schedule.place(original, session_start[i], replay_pass, capped)
+                })
             })
             .collect();
         replaced.insert(
@@ -589,6 +609,7 @@ async fn replayed(
     timed_rows: u64,
     virtual_rows: &[i64],
     starts: &HashMap<String, i64>,
+    clock: &GapClock,
     schedule: &Schedule,
 ) -> Result<RecordBatch> {
     let source_row = |row: i64| row as u64 % timed_rows;
@@ -643,7 +664,9 @@ async fn replayed(
             })
             .collect::<Result<Vec<u32>>>()?;
         let part = take_record_batch(&rows, &UInt32Array::from(indices))?;
-        parts.push(replay_rows(&part, pass, &pass_rows, starts, schedule)?);
+        parts.push(replay_rows(
+            &part, pass, &pass_rows, starts, clock, schedule,
+        )?);
     }
     let batch = concat_batches(&parts[0].schema(), &parts)?;
     let order = lexsort_to_indices(
@@ -678,6 +701,7 @@ pub struct Replay {
     source: Table,
     timed_rows: u64,
     starts: HashMap<String, i64>,
+    clock: GapClock,
     spawns: Spawns,
     /// The bytes a replayed row has taken, on average in the last batch.
     row_bytes: usize,
@@ -727,10 +751,14 @@ impl Replay {
         let spawns = Spawns::read(&source)
             .await
             .context("the Task calls of the source")?;
+        let clock = GapClock::read(&source, timed_rows)
+            .await
+            .context("the event times of the source")?;
         Ok(Self {
             source,
             timed_rows,
             starts,
+            clock,
             spawns,
             row_bytes: ROW_BYTES_GUESS,
             last_ns,
@@ -742,7 +770,8 @@ impl Replay {
 
     /// Resume after `state`'s batch, or start fresh when it is None. `stopped` shifts the
     /// schedule by the time since that batch, as after a stop; otherwise the replay continues
-    /// where it is. Either way a rate or pace that differs applies from now on.
+    /// where it is. Either way a rate that differs, or the gap cap where the schedule had none,
+    /// applies to sessions that start from now on.
     pub fn start(
         &mut self,
         state: Option<&ReplayState>,
@@ -759,15 +788,19 @@ impl Replay {
                     wall: now_ns - self.backfill_ns,
                     ns_per_session,
                     realtime_ns,
+                    max_gap_ns: Some(MAX_GAP_NS),
                 };
                 (Schedule::new(&starts, self.last_ns, vec![segment]), 0, 0, 0)
             }
             Some(state) => {
                 let schedule = Schedule::new(&starts, self.last_ns, state.segments.clone());
                 let shift = if stopped { now_ns - state.taken_at } else { 0 };
-                let schedule = schedule
-                    .shifted(shift)
-                    .changed(now_ns, ns_per_session, realtime_ns);
+                let schedule = schedule.shifted(shift).changed(
+                    now_ns,
+                    ns_per_session,
+                    realtime_ns,
+                    Some(MAX_GAP_NS),
+                );
                 (
                     schedule,
                     state.batch_seq + 1,
@@ -803,8 +836,13 @@ impl Replay {
         // Every row due by `now_ns` is read first: an unread row arrives after `now_ns`.
         let reach = run.schedule.position_at(now_ns);
         for taken in run.reader.take_until(reach).await? {
-            let arrivals =
-                arrival_times(&taken.rows, taken.replay_pass, &self.starts, &run.schedule)?;
+            let arrivals = arrival_times(
+                &taken.rows,
+                taken.replay_pass,
+                &self.starts,
+                &self.clock,
+                &run.schedule,
+            )?;
             let virtual_rows: Vec<i64> = (0..arrivals.len() as i64)
                 .map(|i| taken.first_virtual_row + i)
                 .collect();
@@ -821,6 +859,7 @@ impl Replay {
             self.timed_rows,
             &due,
             &self.starts,
+            &self.clock,
             &run.schedule,
         )
         .await?;
@@ -838,6 +877,7 @@ impl Replay {
                 .map_or(reader_row, |pending| pending.min(reader_row)),
             replay_pass: run.reader.replay_pass(),
             source_time: run.reader.read_through,
+            session_ns: Some(self.clock.mean_session_ns()),
         };
         run.batch_seq += 1;
         Ok(Some((rows, state)))

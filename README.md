@@ -60,15 +60,17 @@ and return JSON columns:
 `session` span when a session ends, with its success score, the user's persona and the agent's
 share of the committed lines in `attributes`.
 
-**Controls.** `GET /api/replayer` returns the settings and status: running or stopped, whether a
-backend holds the replay, the last batch and the rows ingested in the last minute. `PUT
-/api/replayer` changes `running`, `sessionsPerMinute` and `realtimeMinutes` (how long each
-session keeps its original pace). Anyone signed in sees the status; a change needs the user's own
+**Controls.** `GET /api/replayer` returns the settings and status: running or stopped, the rate of
+starting sessions, how many sessions that keeps replaying at once and how long a replayed session
+lasts on average, whether a backend holds the replay, the last batch and the rows ingested in the
+last minute. `PUT /api/replayer` changes `running`, and the rate as `activeSessions` (sessions
+replaying at once, which the backend divides by the average session length) or
+`sessionsPerMinute`. Anyone signed in sees the status; a change needs the user's own
 authority over the live table: the user must read `observations_live` and hold `table:write` on
 its Project, as Spiral's permission check reports for that user. So that the check reports the
 user's real permission, sessions request `tables:write`; the backend uses the token only to read
 and check. Changes must come from the app's origin. The Live page starts and stops the replayer
-and sets its rate with a slider; the pace changes only through the API.
+and sets how many sessions replay at once with a slider.
 
 **The replayer** runs as a background task of the backend, as the Application's installation:
 it signs in with the Application's private key and never uses a user's token. It needs
@@ -91,10 +93,14 @@ time. The replayer reads its timed rows in order, pass after pass:
   gets a `~r<pass>` suffix, and `replay_pass` and `source_session_id` name the pass and the
   original session.
 - **Times are the replay's.** Sessions start at a steady rate (5 a minute by default) in their
-  original order. Each plays at its original pace for its first minutes (30 by default), then
-  catches up at up to 120×. Every timestamp is moved onto that schedule, and `observed_time` is
-  when the row arrived. Sessions SWE-chat has no timestamps for are skipped.
-- **The schedule is piecewise.** A change of rate or pace starts a new segment at the position
+  original order. Each plays at its original pace, except that a pause between two of its events
+  lasts at most a minute: half the gaps are under a second, while the few over a minute, when
+  the user was away, held about 92% of the time sessions lasted. A replayed session lasts 27.5
+  minutes on average, so sessions replaying at once come to the rate times that. Every
+  timestamp is moved onto that schedule, and `observed_time` is when the row arrived. Sessions
+  SWE-chat has no timestamps for are skipped. Sessions that started before the cap keep the
+  earlier rule: their first 30 minutes at their original pace, then up to 120× faster.
+- **The schedule is piecewise.** A change of rate or of the timing rule starts a new segment at the position
   the replay has reached, so every row placed before keeps its time and a restart recomputes
   exactly which rows were emitted.
 - **A fresh start opens with history**: the first sessions started 15 minutes ago
@@ -112,8 +118,8 @@ time. The replayer reads its timed rows in order, pass after pass:
   `output_tokens` where those are null, and the others into `repo_id`, `prompt_text` and
   `ai_title`, so readers sum, filter and list plain columns. The JSON columns stay as they were.
 
-A session's first minutes play at their original pace, so the reader reaches a row up to that
-long before it is due. Rows wait as their row numbers only, and a batch reads its rows' columns
+A session plays at its original pace while the reader runs through the source by original time,
+so the reader reaches a row long before it is due. Rows wait as their row numbers only, and a batch reads its rows' columns
 from the source by row ID when it is due: memory stays flat as the rate rises, where holding
 the waiting rows took about 30 MB per session a minute of rate (3.5 GB at 120).
 
