@@ -1,4 +1,4 @@
-"""Stage and promote one pair of images on an already configured Cloud Run service.
+"""Stage and promote the app's images on an already configured Cloud Run service.
 
     release.py preflight   # print deploy=true|false for GITHUB_OUTPUT
     release.py release     # stage a tagged candidate with no traffic, probe it, then promote it
@@ -7,6 +7,10 @@ Runtime settings (environment, secrets, Cloud SQL, scaling) belong to the operat
 reads the serving configuration and changes only the two images and the release label. It never
 moves the service to a commit that is not a descendant of the serving one. If the public origin
 fails after promotion, it moves all traffic back to the previous revision.
+
+The app's service runs a `web` and a `backend` container; the replayer's service runs a
+`backend` alone, which answers only its readiness. A release swaps the images of the containers
+the service has, and probes what that service serves.
 
 Configuration comes from the environment: GCP_PROJECT, GCP_REGION, GCP_CLOUD_RUN_SERVICE,
 AGENT_TRACES_PUBLIC_ORIGIN, RELEASE_SHA, and for `release` WEB_IMAGE and BACKEND_IMAGE as
@@ -97,8 +101,9 @@ def preflight() -> None:
 def candidate_spec(service: dict, previous: str, name: str, tag: str) -> dict:
     """The serving configuration with the new images and release label, as a tagged revision
     named `name` with no traffic beside `previous`."""
-    sha, web, backend = env("RELEASE_SHA"), env("WEB_IMAGE"), env("BACKEND_IMAGE")
-    for image in (web, backend):
+    sha = env("RELEASE_SHA")
+    images = {name: env(f"{name.upper()}_IMAGE") for name in container_names(service)}
+    for image in images.values():
         if not DIGEST.match(image):
             raise ReleaseError(f"not a digest-pinned Artifact Registry image: {image}")
     spec = {key: service[key] for key in ("apiVersion", "kind", "spec")}
@@ -110,10 +115,7 @@ def candidate_spec(service: dict, previous: str, name: str, tag: str) -> dict:
     template = spec["spec"]["template"]
     template.setdefault("metadata", {})["name"] = name
     template["metadata"].setdefault("labels", {})[RELEASE_LABEL] = sha
-    images = {"web": web, "backend": backend}
     containers = template["spec"]["containers"]
-    if sorted(c.get("name") for c in containers if c.get("name") in images) != ["backend", "web"]:
-        raise ReleaseError("the service needs containers named web and backend")
     for container in containers:
         if container.get("name") in images:
             container["image"] = images[container["name"]]
@@ -122,6 +124,16 @@ def candidate_spec(service: dict, previous: str, name: str, tag: str) -> dict:
         {"revisionName": name, "percent": 0, "tag": tag},
     ]
     return spec
+
+
+def container_names(service: dict) -> list[str]:
+    """The app's containers the service runs: `web` and `backend`, or `backend` alone."""
+    names = sorted(
+        c.get("name") for c in service["spec"]["template"]["spec"]["containers"] if c.get("name") in ("web", "backend")
+    )
+    if names not in (["backend", "web"], ["backend"]):
+        raise ReleaseError("the service needs containers named web and backend, or backend alone")
+    return names
 
 
 def release() -> None:
@@ -136,11 +148,13 @@ def release() -> None:
     tagged = describe()
     url = next(t["url"] for t in tagged["status"]["traffic"] if t.get("tag") == tag)
     print(f"staged {name} at {url}", file=sys.stderr)
+    serves_app = "web" in container_names(service)
     probe(f"{url}/api/readiness")
-    probe(f"{url}/")
+    if serves_app:
+        probe(f"{url}/")
     gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={name}=100")
     try:
-        probe(f"{origin}/api/readiness", attempts=12)
+        probe(f"{origin if serves_app else tagged['status']['url']}/api/readiness", attempts=12)
     except ReleaseError:
         gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={previous}=100")
         raise

@@ -1,0 +1,57 @@
+# The first Cloud Run revision of agent-traces-replayer: the backend's replayer and roller alone,
+# which keep observations_live and its rollups growing. Its settings mirror the app's backend
+# (service.yaml). Replace every <...>, then:
+#   gcloud run services replace deploy/gcp/replayer.yaml --project=<PROJECT> --region=<REGION>
+#   gcloud run services add-iam-policy-binding agent-traces-replayer --member=allUsers \
+#     --role=roles/run.invoker --project=<PROJECT> --region=<REGION>
+# It answers only /api/readiness, which a release probes from outside. Later releases
+# (release.py) keep these settings and change only the image and release label.
+apiVersion: serving.knative.dev/v1
+kind: Service
+metadata:
+  name: agent-traces-replayer
+  annotations:
+    run.googleapis.com/ingress: all
+spec:
+  template:
+    metadata:
+      annotations:
+        # A background role: it needs CPU between requests and one instance that stays up. One
+        # backend replays at a time (a PostgreSQL lease); during a release the next waits for it.
+        run.googleapis.com/cpu-throttling: "false"
+        autoscaling.knative.dev/minScale: "1"
+        autoscaling.knative.dev/maxScale: "1"
+        run.googleapis.com/cloudsql-instances: <PROJECT>:<REGION>:<INSTANCE>
+    spec:
+      serviceAccountName: <RUNTIME_SERVICE_ACCOUNT>
+      timeoutSeconds: 300
+      containers:
+        - name: backend
+          image: <REGION>-docker.pkg.dev/<PROJECT>/<REPOSITORY>/agent-traces-backend@sha256:<DIGEST>
+          ports:
+            - containerPort: 8081
+          env:
+            - { name: AGENT_TRACES_PUBLIC_ORIGIN, value: https://agent-traces.spiral.build }
+            - { name: AGENT_TRACES_APP_CLIENT_ID, value: <APPLICATION_ID> }
+            - { name: AGENT_TRACES_INSTALLATION_ID, value: <INSTALLATION_ID> }
+            - { name: AGENT_TRACES_PROJECT, value: <LIVE_PROJECT> }
+            - { name: AGENT_TRACES_SOURCE_PROJECT, value: agent-traces-560644 }
+            - { name: AGENT_TRACES_PLATFORM_API_URL, value: https://api.spiraldb.dev }
+            - { name: AGENT_TRACES_PLATFORM_AUTH_URL, value: https://auth.spiraldb.com }
+            - { name: AGENT_TRACES_SCANDAL_URL, value: https://scandal.spiraldb.dev }
+            - { name: AGENT_TRACES_SPFS_URL, value: https://spfs.spiraldb.dev }
+            - { name: AGENT_TRACES_DATABASE_MIGRATIONS, value: verify }
+            - { name: AGENT_TRACES_APP, value: "off" }
+            - name: AGENT_TRACES_APP_JWK_JSON
+              valueFrom: { secretKeyRef: { name: agent-traces-app-jwk, key: "1" } }
+            - name: AGENT_TRACES_BROWSER_COOKIE_KEY
+              valueFrom: { secretKeyRef: { name: agent-traces-cookie-key, key: "1" } }
+            - name: AGENT_TRACES_DATABASE_URL
+              valueFrom: { secretKeyRef: { name: agent-traces-database-url, key: "1" } }
+          startupProbe:
+            httpGet: { path: /api/readiness, port: 8081 }
+            periodSeconds: 5
+            failureThreshold: 24
+          resources:
+            # The session pool takes about 5 GB once read.
+            limits: { cpu: "2", memory: 8Gi }

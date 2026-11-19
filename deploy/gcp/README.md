@@ -31,7 +31,8 @@ Every step below is for an operator.
    checkout without a local stack's `data/`: it writes `data/backend.env` and reuses an existing
    `data/app-key.json`. Keep the key only long enough to store it in Secret Manager.
 
-   `setup` creates `observations_live` and its fold and maintenance Automations. Spiral runs an
+   `setup` creates `observations_live`, its rollups `activity_rollup` and `session_rollup`, and
+   each one's fold and maintenance Automations; rerun it to add what an older setup lacks. Spiral runs an
    Automation as the user or workload that created it, so `setup` acts with a user's access token
    rather than as the installation. The token must be one `auth.spiraldb.com` issued, which the
    current SDK's `spiral login` obtains: `setup` reads tables through ScanDAL, whose credential
@@ -54,18 +55,20 @@ Every step below is for an operator.
    from a machine with the Cloud SQL Auth Proxy). Revisions then start with `verify`, so a
    release whose migrations differ fails before it takes traffic. Schema changes are a separate
    operator step.
-4. **The first revision.** Build and push the images (`deploy/container/build-images.sh` and
-   `deploy/gcp/publish-image.sh`), fill in `deploy/gcp/service.yaml` with their digests and the
-   values above, and create the service:
+4. **The first revisions.** Build and push the images (`deploy/container/build-images.sh` and
+   `deploy/gcp/publish-image.sh`), fill in `deploy/gcp/service.yaml` and
+   `deploy/gcp/replayer.yaml` with their digests and the values above, and create the app's
+   service and the replayer's:
 
    ```bash
    gcloud run services replace deploy/gcp/service.yaml --project=<PROJECT> --region=<REGION>
+   gcloud run services replace deploy/gcp/replayer.yaml --project=<PROJECT> --region=<REGION>
    ```
 
-   The template disables CPU throttling and keeps one instance: the replayer works between
-   requests. Make the service public (`allUsers` as Cloud Run Invoker); the app enforces Spiral
-   sign-in and authorization. Check `/api/readiness`, sign in, and start the replayer from the
-   Live page.
+   Make both public (`allUsers` as Cloud Run Invoker): the app enforces Spiral sign-in and
+   authorization, and the replayer's service answers only `/api/readiness`, which a release
+   probes. The replayer's template disables CPU throttling and keeps one instance: it works
+   between requests. Check `/api/readiness`, sign in, and start the replayer from the Live page.
 5. **DNS.** Map `agent-traces.spiral.build` to the service (a Cloud Run domain mapping or a load
    balancer) and wait for its certificate. The origin must equal `AGENT_TRACES_PUBLIC_ORIGIN` and
    the Application's registered callback exactly.
@@ -109,5 +112,10 @@ the push reported. `release.py release` then reads the serving configuration, ch
 two images and the release label, and stages a revision with a `candidate-<sha>` tag and no
 traffic. It probes the candidate's `/api/readiness` and `/`, moves all traffic to it, probes the
 public origin, and moves traffic back to the previous revision if that fails. Finally it removes
-the tag, so the old revision scales to zero and its replayer gives up the PostgreSQL lease; the
-new revision's replayer, which waited for it, takes over and resumes after the last batch.
+the tag, so the old revision scales to zero.
+
+It then releases `<GCP_CLOUD_RUN_SERVICE>-replayer` the same way, after its own preflight, with the
+backend image alone,
+probing its `/api/readiness`. Once its old revision scales to zero and gives up the PostgreSQL
+lease, the new revision's replayer, which waited for it, takes over and resumes after the last
+batch. Without that service, the app's service runs the replayer, as before the split.

@@ -1,4 +1,5 @@
-# The first Cloud Run revision of agent-traces. Replace every <...>, then:
+# The first Cloud Run revision of agent-traces, the app: nginx and the backend's routes. The
+# replayer runs as its own service (replayer.yaml). Replace every <...>, then:
 #   gcloud run services replace deploy/gcp/service.yaml --project=<PROJECT> --region=<REGION>
 # Later releases (release.py) keep these settings and change only the images and release label.
 apiVersion: serving.knative.dev/v1
@@ -11,10 +12,7 @@ spec:
   template:
     metadata:
       annotations:
-        # The replayer is a background role: it needs CPU between requests and an instance that
-        # stays up. One backend replays at a time (a PostgreSQL lease); a second instance only
-        # serves requests while it waits.
-        run.googleapis.com/cpu-throttling: "false"
+        # One instance stays up so a page opens without a cold start.
         autoscaling.knative.dev/minScale: "1"
         autoscaling.knative.dev/maxScale: "3"
         run.googleapis.com/container-dependencies: '{"web":["backend"]}'
@@ -46,6 +44,8 @@ spec:
             - { name: AGENT_TRACES_SCANDAL_URL, value: https://scandal.spiraldb.dev }
             - { name: AGENT_TRACES_SPFS_URL, value: https://spfs.spiraldb.dev }
             - { name: AGENT_TRACES_DATABASE_MIGRATIONS, value: verify }
+            # The replayer runs in its own service, so a page's reads never share its memory.
+            - { name: AGENT_TRACES_REPLAYER, value: "off" }
             - name: AGENT_TRACES_APP_JWK_JSON
               valueFrom: { secretKeyRef: { name: agent-traces-app-jwk, key: "1" } }
             - name: AGENT_TRACES_BROWSER_COOKIE_KEY
@@ -57,4 +57,4 @@ spec:
             periodSeconds: 5
             failureThreshold: 24
           resources:
-            limits: { cpu: "2", memory: 8Gi }
+            limits: { cpu: "2", memory: 2Gi }

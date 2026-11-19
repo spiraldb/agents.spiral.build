@@ -85,19 +85,32 @@ jobs:
       - name: Check whether the service already runs this commit
         id: preflight
         run: python3 deploy/gcp/release.py preflight >> "$GITHUB_OUTPUT"
+      # The replayer's service releases on its own: a rerun after its release failed still
+      # releases it, though the app already runs the commit.
+      - name: Check whether the replayer's service already runs this commit
+        id: replayer
+        env:
+          GCP_CLOUD_RUN_SERVICE: ${{ vars.GCP_CLOUD_RUN_SERVICE }}-replayer
+        run: |
+          if gcloud run services describe "$GCP_CLOUD_RUN_SERVICE" --project="$GCP_PROJECT" --region="$GCP_REGION" >/dev/null 2>&1; then
+            python3 deploy/gcp/release.py preflight >> "$GITHUB_OUTPUT"
+          else
+            echo "No $GCP_CLOUD_RUN_SERVICE service: the app's service runs the replayer." | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-        if: steps.preflight.outputs.deploy == 'true'
+        if: steps.preflight.outputs.deploy == 'true' || steps.replayer.outputs.deploy == 'true'
         with:
           version: v0.38.2
       # Gives build-images.sh the Actions cache's address and token for its layer cache.
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
-        if: steps.preflight.outputs.deploy == 'true'
+        if: steps.preflight.outputs.deploy == 'true' || steps.replayer.outputs.deploy == 'true'
       - name: Build and smoke-test the image pair
-        if: steps.preflight.outputs.deploy == 'true'
+        if: steps.preflight.outputs.deploy == 'true' || steps.replayer.outputs.deploy == 'true'
         id: build
         run: deploy/container/build-images.sh "$RELEASE_SHA" | tail -n 2 >> "$GITHUB_OUTPUT"
       - name: Publish the images by digest
-        if: steps.preflight.outputs.deploy == 'true'
+        if: steps.preflight.outputs.deploy == 'true' || steps.replayer.outputs.deploy == 'true'
         id: images
         env:
           WEB: ${{ steps.build.outputs.web }}
@@ -110,5 +123,11 @@ jobs:
         if: steps.preflight.outputs.deploy == 'true'
         env:
           WEB_IMAGE: ${{ steps.images.outputs.web }}
+          BACKEND_IMAGE: ${{ steps.images.outputs.backend }}
+        run: python3 deploy/gcp/release.py release
+      - name: Stage, probe and promote the replayer's revision
+        if: steps.replayer.outputs.deploy == 'true'
+        env:
+          GCP_CLOUD_RUN_SERVICE: ${{ vars.GCP_CLOUD_RUN_SERVICE }}-replayer
           BACKEND_IMAGE: ${{ steps.images.outputs.backend }}
         run: python3 deploy/gcp/release.py release
