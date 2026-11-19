@@ -10,9 +10,17 @@ backend="agent-traces-backend:$sha"
 native=$(mktemp -d)
 trap 'rm -rf "$native"' EXIT
 deploy/native-runtime.sh x86_64-unknown-linux-gnu "$native" >&2
-docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" -f deploy/container/web.Dockerfile -t "$web" . >&2
-docker build --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" --build-context "native=$native" \
-  -f deploy/container/backend.Dockerfile -t "$backend" . >&2
+# In GitHub Actions the layers live in the Actions cache (the workflow exposes its token), so a
+# build compiles the backend's dependencies again only when Cargo.lock or a manifest changes.
+web_cache=() backend_cache=()
+if [[ -n "${ACTIONS_RUNTIME_TOKEN:-}" ]]; then
+  web_cache=(--cache-from type=gha,scope=web --cache-to type=gha,mode=max,scope=web)
+  backend_cache=(--cache-from type=gha,scope=backend --cache-to type=gha,mode=max,scope=backend)
+fi
+docker buildx build --load --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" ${web_cache[@]+"${web_cache[@]}"} \
+  -f deploy/container/web.Dockerfile -t "$web" . >&2
+docker buildx build --load --platform linux/amd64 --build-arg "RELEASE_SHA=$sha" --build-context "native=$native" \
+  ${backend_cache[@]+"${backend_cache[@]}"} -f deploy/container/backend.Dockerfile -t "$backend" . >&2
 
 # Smoke: the backend binary runs on the target platform. It refuses to serve without its
 # configuration and database, so a busybox httpd stands in for it on 8081, and nginx must serve
