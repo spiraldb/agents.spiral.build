@@ -52,9 +52,8 @@ and return JSON columns:
 
 - `GET /api/live/rows?after=&version=&since_ms=`: what `observations_live` gained after a row ID,
   unless its version is unchanged: one aggregate per session, the prompt and title rows, and the
-  newest 200,000 rows observed since `since_ms`. Only sessions with rows from 30 minutes before
-  `since_ms` on are read, whole, as a replayed session lasts 30 minutes: the table holds every
-  session the replay ever played;
+  newest 200,000 rows, all of rows observed since `since_ms`: the table holds every session the
+  replay ever played, and a session that began before then brings only its later rows;
 - `GET /api/sessions/{id}/events?after=`: one session's rows, found through the bloom filter, and
   the session's outcome once it has ended;
 - `GET /api/insights?since_ms=`: tool calls and failures per tool, Bash commands by kind, prompts

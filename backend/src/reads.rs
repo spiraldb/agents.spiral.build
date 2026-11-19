@@ -6,8 +6,9 @@
 //! `/api/live/rows` returns what the table gained since a row ID: every fold gives the rows it
 //! appends row IDs above all earlier rows, so a reader that remembers the newest row ID it read
 //! sees each row once. Within the new rows it returns one aggregate per session, the prompt and
-//! title rows, and the newest rows of a recent window. Only the sessions with rows in that window
-//! are read, whole: the table holds every session the replay ever played.
+//! title rows, and the newest rows of a recent window, all of rows observed in that window: the
+//! table holds every session the replay ever played. A session that began before the window
+//! brings only its rows in it.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -39,9 +40,6 @@ use crate::server::{ApiError, AppState, query_int};
 
 const ROW_ID: &str = "_row_id";
 const MAX_SESSIONS: u32 = 100_000;
-/// Every replayed session lasts 30 minutes (see `build_pool.py`), so a session with rows in a
-/// window has all of them from this long before it.
-const SESSION_MS: i64 = 30 * 60_000;
 /// The most rows of the window a read returns, the newest: at thousands of sessions a window
 /// holds millions. Folds append rows above all earlier row IDs, so they are the last row IDs.
 const MAX_EVENTS: u64 = 200_000;
@@ -452,14 +450,13 @@ pub async fn live_rows(
         return Ok(Json(json!({"version": version_id, "newestRow": null})));
     };
     let rows = after..newest + 1;
-    let sessions_since = since_ms.saturating_sub(SESSION_MS);
     let newest_rows = rows.start.max((newest + 1).saturating_sub(MAX_EVENTS))..rows.end;
     let started = Instant::now();
     let (sessions, texts, events, outcomes) = tokio::try_join!(
-        timed(sessions(&table, rows.clone(), sessions_since)),
-        timed(texts(&table, rows.clone(), sessions_since)),
+        timed(sessions(&table, rows.clone(), since_ms)),
+        timed(texts(&table, rows.clone(), since_ms)),
         timed(recent(&table, newest_rows, since_ms)),
-        timed(outcomes(&table, rows, sessions_since)),
+        timed(outcomes(&table, rows, since_ms)),
     )
     .map_err(ApiError::internal)?;
     let scanned = started.elapsed();
