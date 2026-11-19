@@ -2502,9 +2502,9 @@ dependencies = [
 
 [[package]]
 name = "spiral-auth"
-version = "0.1.20"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0dad5d534988b964f12786bc82f051368626cbfb7244e1739f12313c7836f28f"
+checksum = "49f9e52db1a6db859b743fc9fc420b50c3777ac2f4ae3c9cd3f0f11149d04250"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2527,9 +2527,9 @@ dependencies = [
 
 [[package]]
 name = "spiral-contract"
-version = "0.1.20"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07ed02193e5b01b7fb728966038e85e6a902b0c0328f23c206d76dac2505e1da"
+checksum = "088035f9cfec047d7e194ca77d5481372a77d9847e75f7822a6eb4afde113b43"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2553,9 +2553,9 @@ dependencies = [
 
 [[package]]
 name = "spiral-sdk"
-version = "0.1.20"
+version = "0.1.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9927ae9a935590279d479e95c9904e62d7dde35f8f20bdf9a9c9ea2a5021b5e9"
+checksum = "ffef7e725a6cb6a4fe54d760cfaf23b231b916cf90c3345275263bc64b76b278"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -2581,6 +2581,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "web-time",
 ]
 
 [[package]]

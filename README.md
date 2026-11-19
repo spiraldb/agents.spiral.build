@@ -225,8 +225,9 @@ Worker pool; without one, ingested rows wait, and a start waits in step 2.
 
 You need Rust (`rust-toolchain.toml` pins the version), [uv](https://docs.astral.sh/uv/), Node 20
 or later, Docker, and the local stack of a spiraldb worktree (`just dev up`) with a Worker for the
-project. The backend uses the Rust `spiral-sdk` 0.1.19, which has `Table::ingest` and reads that
-outlive a storage grant; the scripts use the Python `spiral-sdk` 0.16.67 or later.
+project. The backend uses the Rust `spiral-sdk` 0.1.23, whose embedded client keeps a bounded
+amount of each payload it reads, so the replayer scans with one client for as long as it runs;
+the scripts use the Python `spiral-sdk` 0.16.67 or later.
 
 1. Copy a slice of the source. `export` reads hosted `agent-traces-560644`, so run it in a shell
    without the stack's environment, signed in with `spiral login`; it writes Parquet to `data/`,
