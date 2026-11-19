@@ -213,11 +213,7 @@ impl ReplayerRole {
             self.store.clone(),
             Arc::clone(&fold),
         ));
-        let roller = tokio::spawn(run_roller(
-            client.clone(),
-            project.clone(),
-            Arc::clone(&fold),
-        ));
+        let roller = tokio::spawn(run_roller(config.platform.clone(), Arc::clone(&fold)));
         let served = self
             .replay(
                 lease,
