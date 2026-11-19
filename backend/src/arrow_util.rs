@@ -61,19 +61,10 @@ pub fn plain_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
-/// Every batch a scan returns, as one batch with plain value types, each copied out as it
-/// arrives. A few rows of a scan by row ID can reference the whole chunk decoded for them: view
-/// strings point into its data buffers and sliced arrays keep its buffers, so a scan of many
-/// small ranges would otherwise hold every chunk it touched until the end.
-pub async fn read_compact(scan: Scan) -> Result<RecordBatch> {
-    let schema = Arc::new(Schema::new_with_metadata(
-        scan.schema()
-            .fields()
-            .iter()
-            .map(plain_field)
-            .collect::<Vec<FieldRef>>(),
-        scan.schema().metadata().clone(),
-    ));
+/// Every batch a scan returns, with plain value types, each copied out as it arrives: view strings
+/// point into the data buffers of the chunk decoded for them, and sliced arrays keep its buffers,
+/// so batches kept as the scan returns them would hold every chunk it read.
+pub async fn read_batches(scan: Scan) -> Result<Vec<RecordBatch>> {
     let mut stream = scan.into_stream();
     let mut batches = Vec::new();
     while let Some(batch) = stream.try_next().await? {
@@ -81,7 +72,7 @@ pub async fn read_compact(scan: Scan) -> Result<RecordBatch> {
         let all = UInt32Array::from_iter_values(0..plain.num_rows() as u32);
         batches.push(take_record_batch(&plain, &all)?);
     }
-    Ok(arrow_select::concat::concat_batches(&schema, &batches)?)
+    Ok(batches)
 }
 
 /// Every batch a scan returns, as one batch with plain value types.

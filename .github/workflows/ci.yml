@@ -42,7 +42,7 @@ jobs:
           uvx ruff@0.17.5 check backend deploy
           uvx ruff@0.17.5 format --check backend deploy
       - name: Import the operator scripts
-        run: uv sync --frozen && uv run python -c "import sys; sys.path.insert(0, 'backend'); import build_replay, copy_source, register_app"
+        run: uv sync --frozen && uv run python -c "import sys; sys.path.insert(0, 'backend'); import build_pool, copy_source, register_app"
 
   web:
     runs-on: ubuntu-24.04

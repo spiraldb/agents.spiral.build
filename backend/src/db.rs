@@ -21,10 +21,16 @@ use crate::config::Migrations;
 use crate::engine::ReplayState;
 
 /// The committed migrations, in name order.
-const MIGRATIONS: &[(&str, &str)] = &[(
-    "0001_replayer",
-    include_str!("../migrations/0001_replayer.sql"),
-)];
+const MIGRATIONS: &[(&str, &str)] = &[
+    (
+        "0001_replayer",
+        include_str!("../migrations/0001_replayer.sql"),
+    ),
+    (
+        "0002_active_sessions",
+        include_str!("../migrations/0002_active_sessions.sql"),
+    ),
+];
 const LEASE_RETRY: Duration = Duration::from_secs(5);
 /// How long opening a connection may take; a database that accepts a socket but never answers
 /// fails instead of hanging the caller.
@@ -99,7 +105,8 @@ pub async fn connect(url: &str) -> Result<(Client, JoinHandle<()>)> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     pub running: bool,
-    pub sessions_per_minute: f64,
+    /// How many sessions the replay plays at once.
+    pub active_sessions: u32,
     pub realtime_minutes: f64,
     pub revision: i64,
 }
@@ -108,7 +115,7 @@ impl Settings {
     fn from_row(row: &tokio_postgres::Row) -> Self {
         Self {
             running: row.get(0),
-            sessions_per_minute: row.get(1),
+            active_sessions: row.get::<_, i32>(1).max(1) as u32,
             realtime_minutes: row.get(2),
             revision: row.get(3),
         }
@@ -119,15 +126,15 @@ pub struct LastBatch {
     pub batch_seq: i64,
     pub rows: i32,
     pub ingested_at: DateTime<Utc>,
-    /// How long a replayed session lasts on average, as the replay that wrote the batch measured.
-    pub session_ns: Option<i64>,
     /// How far folds had reached when the replay took the batch, as `FoldStatus` JSON.
     pub fold: Option<serde_json::Value>,
 }
 
 pub struct Status {
     pub last_batch: Option<LastBatch>,
+    /// Rows ingested in the last minute and in the last 15 minutes.
     pub rows_last_minute: i64,
+    pub rows_last_15_minutes: i64,
     /// Whether a backend holds the replay and has checked in within the last half minute.
     pub holder_active: bool,
 }
@@ -183,7 +190,7 @@ impl Store {
             .await?;
         let row = client
             .query_one(
-                "SELECT running, sessions_per_minute, realtime_minutes, revision \
+                "SELECT running, active_sessions, realtime_minutes, revision \
                  FROM replayer_settings WHERE project_id = $1",
                 &[&project],
             )
@@ -196,22 +203,23 @@ impl Store {
         project: &str,
         user: &str,
         running: Option<bool>,
-        sessions_per_minute: Option<f64>,
+        active_sessions: Option<u32>,
         realtime_minutes: Option<f64>,
     ) -> Result<Settings> {
         self.settings(project).await?;
+        let active_sessions = active_sessions.map(|n| i32::try_from(n).unwrap_or(i32::MAX));
         let row = self
             .client()
             .await?
             .query_one(
                 "UPDATE replayer_settings SET running = coalesce($1, running), \
-                 sessions_per_minute = coalesce($2, sessions_per_minute), \
+                 active_sessions = coalesce($2, active_sessions), \
                  realtime_minutes = coalesce($3, realtime_minutes), revision = revision + 1, \
                  updated_at = now(), updated_by = $4 WHERE project_id = $5 \
-                 RETURNING running, sessions_per_minute, realtime_minutes, revision",
+                 RETURNING running, active_sessions, realtime_minutes, revision",
                 &[
                     &running,
-                    &sessions_per_minute,
+                    &active_sessions,
                     &realtime_minutes,
                     &user,
                     &project,
@@ -309,16 +317,19 @@ impl Store {
         let client = self.client().await?;
         let last = client
             .query_opt(
-                "SELECT batch_seq, rows, ingested_at, (state->>'session_ns')::bigint, state->'fold' \
+                "SELECT batch_seq, rows, ingested_at, state->'fold' \
                  FROM replayer_batches \
                  WHERE project_id = $1 AND ingested_at IS NOT NULL ORDER BY batch_seq DESC LIMIT 1",
                 &[&project],
             )
             .await?;
-        let minute = client
+        let recent = client
             .query_one(
-                "SELECT coalesce(sum(rows), 0)::bigint FROM replayer_batches \
-                 WHERE project_id = $1 AND ingested_at > now() - interval '1 minute'",
+                "SELECT \
+                 coalesce(sum(rows) FILTER (WHERE ingested_at > now() - interval '1 minute'), 0)::bigint, \
+                 coalesce(sum(rows), 0)::bigint \
+                 FROM replayer_batches \
+                 WHERE project_id = $1 AND ingested_at > now() - interval '15 minutes'",
                 &[&project],
             )
             .await?;
@@ -334,10 +345,10 @@ impl Store {
                 batch_seq: row.get(0),
                 rows: row.get(1),
                 ingested_at: row.get(2),
-                session_ns: row.get(3),
-                fold: row.get(4),
+                fold: row.get(3),
             }),
-            rows_last_minute: minute.get(0),
+            rows_last_minute: recent.get(0),
+            rows_last_15_minutes: recent.get(1),
             holder_active: holder.is_some_and(|row| row.get(0)),
         })
     }

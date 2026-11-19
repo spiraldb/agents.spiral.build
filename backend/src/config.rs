@@ -90,7 +90,6 @@ pub struct Config {
     pub bind: String,
     pub run_replayer: bool,
     pub interval_seconds: f64,
-    pub backfill_ns: i64,
     pub max_batch_rows: usize,
 }
 
@@ -138,11 +137,6 @@ impl Config {
             bind: optional("AGENT_TRACES_BIND").unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
             run_replayer,
             interval_seconds,
-            backfill_ns: parse_duration(
-                optional("AGENT_TRACES_BACKFILL")
-                    .as_deref()
-                    .unwrap_or("15m"),
-            )?,
             max_batch_rows: optional("AGENT_TRACES_MAX_BATCH_ROWS")
                 .as_deref()
                 .unwrap_or("20000")
@@ -181,19 +175,4 @@ fn origin(value: &str) -> Result<String> {
         bail!("not an origin: {value}");
     }
     Ok(url.origin().ascii_serialization())
-}
-
-/// A duration such as `15m` in nanoseconds; the units are s, m, h and d.
-pub fn parse_duration(text: &str) -> Result<i64> {
-    let unit = match text.chars().last() {
-        Some('s') => 1.0,
-        Some('m') => 60.0,
-        Some('h') => 3600.0,
-        Some('d') => 86400.0,
-        _ => bail!("a duration ends in s, m, h or d: {text}"),
-    };
-    let amount: f64 = text[..text.len() - 1]
-        .parse()
-        .with_context(|| format!("not a duration: {text}"))?;
-    Ok((amount * unit * 1_000_000_000.0) as i64)
 }

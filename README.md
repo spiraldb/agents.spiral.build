@@ -8,8 +8,8 @@ and lets its operators start, stop and pace the replay.
   state in PostgreSQL, and runs the replayer, which turns the
   [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code and Codex sessions
   into a stream that never stops. Python scripts beside it prepare a stack: `copy_source.py`
-  copies the replay source, `build_replay.py` lays it out in replay order, and `register_app.py`
-  registers the Application.
+  copies the replay source, `build_pool.py` picks the sessions the replay plays, and
+  `register_app.py` registers the Application.
 - `app/` is a React app with no Spiral credentials of its own. It calls the backend on its own
   origin.
 - `deploy/` holds the container images, the Cloud Run service and its release script, and a
@@ -20,7 +20,7 @@ and lets its operators start, stop and pace the replay.
  browser ──HTTPS──▶ [ web: nginx :8080 ] ──/api/, /oauth/──▶ [ backend :8081 ] ──▶ PostgreSQL
                                                              │  user's credential: reads, checks
                                                              └─ installation credential: replayer
- observations_replay ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ observations_live
+ observations_pool ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ observations_live
 ```
 
 ## The backend
@@ -66,12 +66,11 @@ and return JSON columns:
 `session` span when a session ends, with its success score, the user's persona and the agent's
 share of the committed lines in `attributes`.
 
-**Controls.** `GET /api/replayer` returns the settings and status: running or stopped, the rate of
-starting sessions, how many sessions that keeps replaying at once and how long a replayed session
-lasts on average, whether a backend holds the replay, the last batch and the rows ingested in the
-last minute. `PUT /api/replayer` changes `running`, and the rate as `activeSessions` (sessions
-replaying at once, which the backend divides by the average session length) or
-`sessionsPerMinute`. Anyone signed in sees the status; a change needs the user's own
+**Controls.** `GET /api/replayer` returns the settings and status: running or stopped, how many
+sessions replay at once (`activeSessions`), whether a backend holds the replay, the last batch,
+and the rows ingested per second over the last minute and the last 15 minutes. `PUT
+/api/replayer` changes `running` and `activeSessions`, from 1 to 100,000. Anyone signed in sees
+the status; a change needs the user's own
 authority over the live table: the user must read `observations_live` and hold `table:write` on
 its Project, as Spiral's permission check reports for that user. So that the check reports the
 user's real permission, sessions request `tables:write`; the backend uses the token only to read
@@ -82,7 +81,7 @@ and sets how many sessions replay at once with a slider.
 it signs in with the Application's private key and never uses a user's token. It needs
 `tables:write` to ingest and `compute:read` and `compute:run` to find and run fold Tasks. Every
 interval it reads its settings: stopped, it ingests nothing; started again, it resumes with its
-lanes shifted by the stop; a new number of sessions applies to the sessions that start from then.
+sessions shifted by the stop; a new number of sessions applies at once.
 
 Only one replayer may run per project, across instances and across the old and new revisions
 during a deploy: each replayer ingests through a writer of its own, so two would store every
@@ -92,33 +91,29 @@ requests while its replayer waits for the lock, and takes over when the first st
 ## How the replay works
 
 The source is `observations_by_arrival`: SWE-chat's observations in the order they arrived, with
-`observed_time` as the arrival time. `build_replay.py` lays it out as `observations_replay`, the
-replay as one lane plays it:
+`observed_time` as the arrival time. `build_pool.py` picks the sessions the replay plays into
+`observations_pool`:
 
-- **Sessions start a spacing apart,** in their original order, and each plays at its original pace,
-  except that a pause between two of its events lasts at most a minute: half the gaps are under a
-  second, while the few over a minute, when the user was away, held about 92% of the time sessions
-  lasted. A replayed session lasts 27.5 minutes on average on the local sample and 40.5 on the
-  hosted source; the spacing keeps 25 of them going at once. Rows without a time are left out.
-- **Rows are stored in replay order,** every timestamp holding when the lane reaches it, from the
-  Unix epoch on, and `replay_session_start` when the row's session starts.
+- **Sessions of 100 to 800 events that lasted 15 to 60 minutes,** about 3,000 of them and a
+  million rows. Each one's events are spread to last 30 minutes: every time since the session's
+  first event is multiplied by 30 minutes over its length. So every session lasts the same, and
+  no session plays more than twice as fast or as slow as it happened. The load a session brings
+  is its events over those 30 minutes, about 11 a minute on average.
+- **Every timestamp holds the time since its session's first event,** from the Unix epoch, and
+  `pool_session` numbers the sessions.
 
-The replayer plays that table in lanes, each at its own point of it, starting over at its end. The
-rows the lanes reach in a stretch of time are one range of row IDs per lane, so a read takes a
-contiguous range per lane with one scan; reading each row where the original order put it took
-about a millisecond a row. A read costs a storage round trip per lane however few rows it takes,
-so it reaches a minute past the batch, up to 50,000 rows, and the next batches take their rows
-from it. The number of lanes follows the sessions asked for, 25 a lane. Lane `j`
-starts at a fraction `j` × 0.618… of the table, wrapped, so any number of lanes is spread evenly
-over it. A lane that a lower number leaves out starts no sessions, and plays those it started for
-at most an hour more (84% of sessions last less in all), so the reads soon shrink too.
+The replayer reads the pool into memory once when it starts, and never reads storage again while
+it plays. It plays the number of sessions asked for with as many players: each player plays one
+pool session after another, back to back. Which sessions a player plays, and how far into the
+first it joins, follow from a hash of the player and of the group of players it joined with. So
+players that join together play different sessions from random points of them, and the replay
+carries the load of that many sessions from its first batch. A lower number stops the players
+that joined last at once; a higher one adds players that join then.
 
-- **Sessions repeat.** Each loop of each lane replays every source session as a new session: every
-  ID gets a `~l<lane>r<loop>` suffix, and `replay_pass` and `source_session_id` name the loop and
-  the original session. Every timestamp moves by when the lane reached the table's start, and
-  `observed_time` is when the row arrived.
-- **A fresh start opens with history**: the first sessions started 15 minutes ago
-  (`AGENT_TRACES_BACKFILL`).
+- **Every session played is a new session.** Every ID gets a `~p<player>g<group>k<turn>` suffix,
+  and `replay_pass` and `source_session_id` name the player's turn and the pool session. Every
+  timestamp moves by when the player started the session, and `observed_time` is when the row
+  arrived.
 - **Subagents become sessions.** Claude Code logs a subagent's messages into its parent's
   transcript, and SWE-chat keeps them as the parent's `progress` rows of type `agent_progress`.
   The replayer writes each of them as a row of the subagent's own session, `<parent>:<call>`,
@@ -173,7 +168,7 @@ That is how `/api/live/rows` tails the table. A session page finds its rows by `
 every fold file spans the whole range of session IDs, so min/max statistics cannot skip files
 for one session, but the bloom filter can.
 
-**Resuming.** The replay's state after a batch (when its lanes started, how many ran from when,
+**Resuming.** The replay's state after a batch (which players play and since when,
 and the end of the emitted rows) cannot be read back from the observations. The backend keeps it
 in PostgreSQL, one row per batch:
 
@@ -208,11 +203,12 @@ outlive a storage grant; the scripts use the Python `spiral-sdk` 0.16.67 or late
    uv run backend/copy_source.py load
    ```
 
-   Then lay it out in replay order, sorting on disk with DuckDB, and load that:
+   Then pick the sessions the replay plays and spread each to 30 minutes, with DuckDB, and load
+   them:
 
    ```bash
-   uv run backend/build_replay.py build
-   uv run backend/build_replay.py load
+   uv run backend/build_pool.py build
+   uv run backend/build_pool.py load
    ```
 
 2. Register the Application, give it a key and install it for the project. It writes

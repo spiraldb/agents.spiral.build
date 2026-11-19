@@ -291,7 +291,7 @@ pub fn as_child_sessions(rows: &RecordBatch, spawns: &Spawns) -> Result<Children
             continue;
         };
         let parent = sessions.value(i);
-        // What the replay appended to the source's IDs for this row's lane and loop.
+        // What the replay appended to the source's IDs for the session this row is played in.
         let suffix = sources
             .is_valid(i)
             .then(|| parent.strip_prefix(sources.value(i)))

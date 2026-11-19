@@ -25,8 +25,8 @@ use crate::log;
 
 /// SWE-chat's sessions in arrival order, whose columns the live table takes.
 pub const SOURCE: &str = "observations_by_arrival";
-/// The source in the order the replay plays it, which `build_replay.py` builds from `SOURCE`.
-pub const REPLAY: &str = "observations_replay";
+/// The sessions the replay plays, which `build_pool.py` picks from `SOURCE`.
+pub const POOL: &str = "observations_pool";
 /// The table the replayer ingests into.
 pub const LIVE: &str = "observations_live";
 /// Folds append only to `main`.

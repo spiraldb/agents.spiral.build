@@ -21,4 +21,4 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
 # The scripts import their sibling modules from backend/ by name.
-known-first-party = ["build_replay", "copy_source", "register_app", "settings", "slices"]
+known-first-party = ["build_pool", "copy_source", "register_app", "settings", "slices"]

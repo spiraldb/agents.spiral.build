@@ -30,8 +30,7 @@ use crate::db::{Lease, Store};
 use crate::engine::{FoldStatus, Replay, ReplayState, now_ns};
 use crate::log;
 use crate::platform::{
-    BRANCH, LIVE, REPLAY, drain, embedded_installation_client, folded_since, main_head,
-    newest_batch,
+    BRANCH, LIVE, POOL, drain, embedded_installation_client, folded_since, main_head, newest_batch,
 };
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 
@@ -188,12 +187,11 @@ impl ReplayerRole {
             &client,
             &config.platform.source_project,
             config.interval_ns(),
-            config.backfill_ns,
         )
         .await?;
+        let (sessions, rows) = replay.pool_size();
         log!(
-            "replayer: opened {REPLAY}: {} rows; {} MB resident",
-            replay.rows(),
+            "replayer: read {POOL}: {sessions} sessions, {rows} rows; {} MB resident",
             resident_mb()
         );
         // One handle for the whole run, so its segments come from one writer, numbered in order.
@@ -241,8 +239,8 @@ impl ReplayerRole {
         let config = &self.config;
         let project = &config.platform.project;
         let interval = Duration::from_secs_f64(config.interval_seconds);
-        // The rate the replay runs at; None until it (re)starts.
-        let mut applied: Option<f64> = None;
+        // The sessions the replay plays at once; None until it (re)starts.
+        let mut applied: Option<u32> = None;
         while !*stopping.borrow() {
             let tick = Instant::now();
             lease.check().await?;
@@ -252,19 +250,18 @@ impl ReplayerRole {
                 wait(stopping, interval).await;
                 continue;
             }
-            if applied != Some(settings.sessions_per_minute) {
+            if applied != Some(settings.active_sessions) {
                 replay.start(
                     state.as_ref(),
-                    settings.sessions_per_minute,
+                    settings.active_sessions,
                     now_ns(),
                     applied.is_none(),
                 );
-                applied = Some(settings.sessions_per_minute);
+                applied = Some(settings.active_sessions);
             }
             while !*stopping.borrow() {
-                let Some((rows, mut next)) = replay
-                    .take(now_ns(), config.max_batch_rows, MAX_BYTES)
-                    .await?
+                let Some((rows, mut next)) =
+                    replay.take(now_ns(), config.max_batch_rows, MAX_BYTES)?
                 else {
                     break;
                 };
@@ -277,17 +274,16 @@ impl ReplayerRole {
                 let writer: String = segment.writer.to_string().chars().take(13).collect();
                 let took = replay.timings();
                 log!(
-                    "replayer: batch {}: {} rows ({:.1} MB) from {} lanes, ingested in {:.2}s \
-                     (segment {} of writer {writer}); plan {:.2}s, read {:.2}s, shape {:.2}s; {:.1}s behind; \
+                    "replayer: batch {}: {} rows ({:.1} MB) from {} sessions, ingested in {:.2}s \
+                     (segment {} of writer {writer}); gather {:.2}s, shape {:.2}s; {:.1}s behind; \
                      {} MB resident",
                     next.batch_seq,
                     rows.num_rows(),
                     took.bytes as f64 / 1e6,
-                    took.lanes,
+                    took.players,
                     started.elapsed().as_secs_f64(),
                     segment.sequence.0,
-                    took.plan.as_secs_f64(),
-                    took.read.as_secs_f64(),
+                    took.gather.as_secs_f64(),
                     took.shape.as_secs_f64(),
                     took.behind.as_secs_f64(),
                     resident_mb(),

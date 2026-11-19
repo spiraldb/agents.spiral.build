@@ -8,17 +8,15 @@ import { ApiError, api } from "../spiral/session.ts";
 /** What `/api/replayer` reports. */
 interface Replayer {
   running: boolean;
-  sessionsPerMinute: number;
-  /** Sessions replaying at once once the rate has held for a session's length. */
+  /** How many sessions the replay plays at once. */
   activeSessions: number;
-  /** How long a replayed session lasts on average, its pauses capped at a minute. */
-  sessionMinutes: number;
   /** Increases with every change to the settings. */
   revision: number;
   /** Whether a backend holds the replay and has checked in within the last half minute. */
   active: boolean;
   lastBatch: { batchSeq: number; rows: number; ingestedAt: number } | null;
-  rowsPerMinute: number;
+  /** Rows ingested per second, over the last minute and the last 15 minutes. */
+  rowsPerSecond: { lastMinute: number; last15Minutes: number };
   /** How far folds had reached when the replay took its last batch. */
   fold: { batch: number | null; waitingBatches: number; lagMs: number; measuredAt: number } | null;
   /** Whether this user may change the settings: they can write `observations_live`. */
@@ -42,11 +40,13 @@ function nearestStop(target: number): number {
   return best;
 }
 
+/** A rate of rows per second, with a decimal while it is small. */
+const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.round(rate)));
+
 /**
  * The replayer's status, and for users who can write the live table, a Start/Stop button and a
- * slider for how many sessions replay at once. The backend turns that into a rate of starting
- * sessions, from how long a replayed session lasts; a change applies to sessions that start after
- * it, so the number settles over a session's length.
+ * slider for how many sessions replay at once. A change applies at once: more sessions join part
+ * way through, and fewer end those that joined last.
  */
 export function ReplayerControls() {
   const [replayer, setReplayer] = useState<Replayer>();
@@ -110,7 +110,6 @@ export function ReplayerControls() {
   const state = !replayer.running ? "Stopped" : replayer.active ? "Running" : "Starting";
   const target = draft ?? replayer.activeSessions;
   const stop = nearestStop(target);
-  const startsPerMinute = target / replayer.sessionMinutes;
   const last = replayer.lastBatch;
   const fold = replayer.fold;
   return (
@@ -119,8 +118,9 @@ export function ReplayerControls() {
         <h2 className="a-section">Replayer</h2>
         <p className="at-section-copy">
           <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>{" "}
-          {compact(replayer.rowsPerMinute)} rows ingested in the last minute
-          {last && <>, the last batch {ago(last.ingestedAt, now)}</>}.
+          {perSecond(replayer.rowsPerSecond.lastMinute)} rows/s over the last minute,{" "}
+          {perSecond(replayer.rowsPerSecond.last15Minutes)} over the last 15 minutes
+          {last && <>; the last batch {ago(last.ingestedAt, now)}</>}.
           {fold && now - fold.measuredAt < FOLD_STALE_MS && (
             <>
               {" "}
@@ -147,10 +147,7 @@ export function ReplayerControls() {
               onChange={(e) => setDraft(TARGETS[Number(e.target.value)])}
             />
             <output htmlFor={sliderId} className={draft !== undefined ? "is-pending" : undefined}>{compact(target)}</output>
-            <p className="at-rate-note">
-              Starts {startsPerMinute < 10 ? startsPerMinute.toFixed(1) : Math.round(startsPerMinute)} sessions a minute; a
-              replayed session lasts {Math.round(replayer.sessionMinutes)} min on average.
-            </p>
+            <p className="at-rate-note">Applies at once: more sessions join part way through, fewer end the newest.</p>
           </div>
           <button
             type="button"

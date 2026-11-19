@@ -1,53 +1,44 @@
-//! The replay: SWE-chat as a live, never-ending stream of coding-agent traces.
+//! The replay: SWE-chat as a live stream of coding-agent sessions, as many at once as asked for.
 //!
-//! `observations_replay` holds the source as one lane plays it from the Unix epoch: sessions start
-//! one after another, a spacing apart, each with its pauses capped, and its rows are stored in the
-//! order the lane reaches them (see `build_replay.py`). The replay plays that table in lanes, each
-//! at its own point of it and starting over at its end, so the rows the replay emits in a stretch
-//! of wall time are one range of row IDs per lane. A lane keeps the table's sessions going at
-//! once; the number of lanes follows the number of sessions the replay is asked for.
+//! `observations_pool` holds SWE-chat sessions of similar size and length, every timestamp the time
+//! since its session's first event (see `build_pool.py`). The replay reads it into memory once and
+//! plays it with players: while the replay runs `n` players, players `0..n` each play one pool
+//! session after another, back to back, at their original pace. Which sessions a player plays, and
+//! how far into the first it joins, follow from a hash of the player and the group it joined with,
+//! so players that join together play different sessions from random points of them, and the
+//! replay carries the steady load of `n` sessions from its first batch. A smaller count stops the
+//! players that joined last at once; a larger one adds a group that joins then.
 //!
-//! Lane `j` reaches table time `t` of loop `m` at wall time `start(j) + m * loop + t`, where
-//! `start(j)` is the replay's origin less the lane's offset into the table: the fractional part of
-//! `j` times the golden ratio, of one loop, so any first `n` lanes are spread evenly over it. While
-//! the replay runs `n` lanes, lanes `0..n` start sessions; a lane a smaller count leaves out starts
-//! none, and plays those it started for at most `DRAIN_NS` more. Each loop of each lane replays a source
-//! session as a new session: its IDs get a `~l<lane>r<loop>` suffix, and `replay_pass` and
-//! `source_session_id` name the loop and the original session. `observed_time` is when the row
-//! arrives.
+//! Each session a player plays is a new session: its IDs get a `~p<player>g<group>k<turn>` suffix,
+//! `replay_pass` holds the turn and `source_session_id` the pool session's own ID. `observed_time`
+//! is when the row arrives.
 //!
-//! A batch holds the rows the lanes reach in a stretch of wall time `(emitted_before, until]`. Its
-//! state (the origin, how many lanes ran from when, and `until`) is what a restart resumes from:
-//! which rows the replay emitted follows from it alone.
+//! A batch holds the rows the players reach in a stretch of wall time `(emitted_before, until]`.
+//! Its state (which players play since when, and `until`) is what a restart resumes from: which
+//! rows the replay emitted follows from it and the pool alone.
 
 use std::collections::HashMap;
-use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
-    UInt64Array,
+    Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
 };
-use arrow_ord::sort::{SortColumn, lexsort_to_indices, sort_to_indices};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use arrow_select::concat::concat_batches;
-use arrow_select::filter::filter_record_batch;
-use arrow_select::take::take_record_batch;
-use futures::TryStreamExt as _;
+use arrow_select::interleave::interleave_record_batch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use spiral::{Client, ScanOptions, Table};
 
-use crate::arrow_util::{batch_bytes, column, i64_values, read_compact, strings, without};
-use crate::platform::{BRANCH, REPLAY};
+use crate::arrow_util::{batch_bytes, cast_to, column, i64_values, read_batches, strings, without};
+use crate::platform::{BRANCH, POOL};
 use crate::subagents::{Children, Spawns, as_child_sessions};
 
 const ROW_ID: &str = "_row_id";
-/// When the row's session starts, in table time.
-const SESSION_START: &str = "replay_session_start";
-/// Columns that identify a session's rows; each loop of each lane gives them new values.
+/// The pool session a row belongs to, numbered from 0.
+const POOL_SESSION: &str = "pool_session";
+/// Columns that identify a session's rows; each session a player plays gives them new values.
 const ID_COLUMNS: [&str; 7] = [
     "id",
     "trace_id",
@@ -68,28 +59,15 @@ const TOKEN_COLUMNS: [&str; 2] = ["input_tokens", "output_tokens"];
 /// A batch stops this long before the interval boundary it reaches, so that a row placed exactly
 /// on it is never emitted by a clock that has barely passed it.
 const DUE_MARGIN_NS: i64 = 1_000_000;
-/// The shortest stretch of wall time a batch narrows to when its rows exceed a cap.
-const MIN_STRETCH_NS: i64 = 1_000_000;
-/// What the replay assumes a row takes before it has emitted one, to size the first batch.
-const ROW_BYTES_GUESS: usize = 8 << 10;
 /// The most a batch may hold: ScanDAL takes at most 128 MiB in one segment.
 const SEGMENT_BYTES: usize = 100 << 20;
-/// Splits a read takes at once: its row ranges spread over the whole table, and each costs a
-/// storage round trip however few rows it holds.
-const READ_STREAMS: usize = 16;
-/// How far ahead of a batch a read reaches. A read costs a round trip per lane, so reading a
-/// minute ahead serves six batches with one.
-const READ_AHEAD_NS: i64 = 60_000_000_000;
-/// The most rows a read keeps for later batches, about 185 MB.
-const READ_AHEAD_ROWS: usize = 50_000;
-/// What the scans that open the replay buffer ahead of the batch they deliver, not the SDK's
-/// default gibibyte: they read the whole table, and the replayer's memory is small.
-const OPEN_READ_AHEAD: u64 = 64 << 20;
-/// How long a lane that stops starting sessions plays those it started: 84% of sessions last less
-/// in all. Its reads end with it, so a lower count soon reads less.
-const DRAIN_NS: i64 = 3_600_000_000_000;
-/// Lane offsets step by this fraction of a loop: any first `n` lanes are evenly spread.
-const GOLDEN: f64 = 0.618_033_988_749_894_9;
+/// What the scans that read the pool buffer ahead of the batch they deliver, not the SDK's
+/// default gibibyte.
+const READ_AHEAD_BYTES: u64 = 64 << 20;
+/// The shortest a pool session lasts for its player, which starts its next session as it ends.
+const MIN_SESSION_NS: i64 = 1_000_000_000;
+/// Salts the hash that places a player in its first session.
+const ENTRY_SALT: u64 = 0x5EED_0FE2_7E00_0000;
 
 /// The replay's state after a batch: what a restart resumes from. It is stored as JSON in
 /// `replayer_batches.state`.
@@ -97,29 +75,28 @@ const GOLDEN: f64 = 0.618_033_988_749_894_9;
 pub struct ReplayState {
     pub batch_seq: i64,
     pub taken_at: i64,
-    /// Every row the lanes reach by this wall time has been emitted, and none after it.
+    /// Every row the players reach by this wall time has been emitted, and none after it.
     pub emitted_before: i64,
-    /// The wall time the lanes count their positions from; absent in the states of the replay
-    /// before lanes, which a new replay continues after.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<i64>,
-    /// How many lanes start sessions, from each wall time on.
+    /// The players, in the groups they joined in; empty in the states of the replays before the
+    /// pool, which a new replay continues after.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub lanes: Vec<LaneCount>,
-    /// How long a replayed session lasts on average. The app turns a number of sessions
-    /// replaying at once into a rate of starting them with it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_ns: Option<i64>,
+    pub players: Vec<PlayerGroup>,
+    /// The number the next group of players takes.
+    #[serde(default)]
+    pub next_group: u64,
     /// How far folds had reached when the batch was taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold: Option<FoldStatus>,
 }
 
-/// From wall time `wall` on, lanes `0..lanes` start sessions.
+/// `count` players that joined the replay together at wall time `since`. `group` numbers the
+/// groups in the order they joined, so that a player's sessions differ from those of the player of
+/// that number before it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct LaneCount {
-    pub wall: i64,
-    pub lanes: u32,
+pub struct PlayerGroup {
+    pub count: u32,
+    pub since: i64,
+    pub group: u64,
 }
 
 /// How far folds have reached: the newest batch in `observations_live`, and the batches ingested
@@ -136,14 +113,12 @@ pub struct FoldStatus {
 /// Where the last batch's time went, and how far the replay trails the clock after it.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BatchTimings {
-    /// Finding the lanes' row ranges.
-    pub plan: Duration,
-    /// Reading them.
-    pub read: Duration,
-    /// Replaying them into the live table's rows.
+    /// Finding the rows the players reach.
+    pub gather: Duration,
+    /// Turning them into the live table's rows.
     pub shape: Duration,
     pub bytes: usize,
-    pub lanes: u32,
+    pub players: u32,
     /// How far behind the last interval boundary the batch ends: rows due that it left for the
     /// next batch.
     pub behind: Duration,
@@ -156,241 +131,245 @@ pub fn now_ns() -> i64 {
         .unwrap_or_default()
 }
 
-/// What the replay knows of `observations_replay`: each row's table time and its sessions' shape.
-#[derive(Debug)]
-struct Layout {
-    /// Each row's `observed_time`, in row ID order, which is the time order.
-    times: Vec<i64>,
-    /// How long one loop of a lane lasts: its sessions, a spacing apart.
-    loop_ns: i64,
-    /// How far apart sessions start in a lane.
-    spacing_ns: i64,
-    /// How long the longest session lasts, so the latest a lane plays a session after its start.
-    longest_ns: i64,
-    mean_session_ns: i64,
+/// `observations_pool` in memory: its rows as the scan returned them, and each session's rows in
+/// the order they arrive.
+struct Pool {
+    batches: Vec<RecordBatch>,
+    sessions: Vec<PoolSession>,
+    /// The bytes a row takes, on average.
+    row_bytes: usize,
 }
 
-/// One lane's rows in a stretch of wall time: rows `rows` of loop `pass`, whose table time 0 the
-/// lane reaches at wall time `base`.
-#[derive(Clone, Debug, PartialEq)]
-struct Run {
-    lane: u32,
-    pass: i64,
-    base: i64,
-    rows: Range<u64>,
+struct PoolSession {
+    /// Its rows, as (batch, row) of the pool's batches.
+    rows: Vec<(usize, usize)>,
+    /// When each row arrives, since the session's first event.
+    observed: Vec<i64>,
+    /// How long the session lasts: its player starts the next one when it ends.
+    length_ns: i64,
 }
 
-impl Layout {
-    /// The layout of rows with these times, in row order, and these session starts and times.
-    fn new(times: Vec<i64>, sessions: &HashMap<i64, i64>) -> Result<Self> {
-        if times.windows(2).any(|pair| pair[1] < pair[0]) {
-            bail!("{REPLAY} is not in replay order; rebuild it with backend/build_replay.py");
+/// One session a player plays: its `turn`th since the player joined, and the wall time of its first
+/// event, which is before the player joined in its first turn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Turn {
+    turn: u64,
+    session: usize,
+    start: i64,
+}
+
+impl Pool {
+    /// The pool of `batches`, which hold `POOL_SESSION`, `observed_time` and the row ID.
+    fn new(read: Vec<RecordBatch>) -> Result<Self> {
+        let Some(first) = read.first() else {
+            bail!("{POOL} is empty; build it with backend/build_pool.py");
+        };
+        let schema = without(&without(first, ROW_ID)?, POOL_SESSION)?.schema();
+        // Each session's rows as (observed, row ID, batch, row): row IDs order rows that arrive
+        // at once as the table stores them.
+        let mut rows: Vec<Vec<(i64, i64, usize, usize)>> = Vec::new();
+        let mut batches = Vec::with_capacity(read.len());
+        for (index, batch) in read.into_iter().enumerate() {
+            let sessions = i64_values(column(&batch, POOL_SESSION)?.as_ref())?;
+            let observed = i64_values(column(&batch, "observed_time")?.as_ref())?;
+            let ids = i64_values(column(&batch, ROW_ID)?.as_ref())?;
+            for (row, ((session, time), id)) in
+                sessions.into_iter().zip(observed).zip(ids).enumerate()
+            {
+                let (Some(session), Some(time), Some(id)) = (session, time, id) else {
+                    bail!("a row of {POOL} lacks its {POOL_SESSION}, observed_time or row ID");
+                };
+                let session = usize::try_from(session).context("a negative pool session")?;
+                if rows.len() <= session {
+                    rows.resize_with(session + 1, Vec::new);
+                }
+                rows[session].push((time, id, index, row));
+            }
+            batches.push(cast_to(
+                &without(&without(&batch, ROW_ID)?, POOL_SESSION)?,
+                &schema,
+            )?);
         }
-        let count = sessions.len() as i64;
-        if count == 0 {
-            bail!("{REPLAY} has no sessions");
-        }
-        let (first, last) = sessions
-            .keys()
-            .fold((i64::MAX, i64::MIN), |(lo, hi), start| {
-                (lo.min(*start), hi.max(*start))
-            });
-        let spacing_ns = if count > 1 {
-            (last - first) / (count - 1)
-        } else {
-            1
-        }
-        .max(1);
-        let lengths = sessions.iter().map(|(start, end)| end - start);
+        let sessions = rows
+            .into_iter()
+            .enumerate()
+            .map(|(session, mut rows)| {
+                rows.sort_unstable();
+                let Some(last) = rows.last() else {
+                    bail!("{POOL} has no rows of pool session {session}; rebuild it with backend/build_pool.py");
+                };
+                Ok(PoolSession {
+                    length_ns: last.0.max(MIN_SESSION_NS),
+                    observed: rows.iter().map(|row| row.0).collect(),
+                    rows: rows.iter().map(|row| (row.2, row.3)).collect(),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
+        let bytes: usize = batches.iter().map(batch_bytes).sum();
         Ok(Self {
-            times,
-            loop_ns: spacing_ns * count,
-            spacing_ns,
-            longest_ns: lengths.clone().max().unwrap_or(0),
-            mean_session_ns: lengths.sum::<i64>() / count,
+            batches,
+            sessions,
+            row_bytes: (bytes / count.max(1)).max(1),
         })
     }
 
-    /// How far into a loop lane `lane` is at the replay's origin.
-    fn offset(&self, lane: u32) -> i64 {
-        ((f64::from(lane) * GOLDEN).fract() * self.loop_ns as f64) as i64
+    fn end(&self, turn: &Turn) -> i64 {
+        turn.start + self.sessions[turn.session].length_ns
     }
 
-    /// The lanes that keep `sessions_per_minute` sessions starting: each starts one a spacing.
-    fn lanes_for(&self, sessions_per_minute: f64) -> u32 {
-        (sessions_per_minute * self.spacing_ns as f64 / 60e9)
-            .round()
-            .clamp(1.0, f64::from(u32::MAX)) as u32
-    }
-
-    /// The rows each lane reaches in wall times `(from, until]`, some of which may be of
-    /// sessions the lane does not play.
-    fn runs(&self, lanes: &Lanes, from: i64, until: i64) -> Vec<Run> {
-        let mut runs = Vec::new();
-        // A lane plays rows for `DRAIN_NS` after it stops starting sessions.
-        for lane in 0..lanes.most_since(from - DRAIN_NS) {
-            let start = lanes.origin - self.offset(lane);
-            let first = ((from - start - self.longest_ns).div_euclid(self.loop_ns) - 1).max(0);
-            let last = (until - start).div_euclid(self.loop_ns);
-            for loop_index in first..=last {
-                let base = start + loop_index * self.loop_ns;
-                let rows = self.rows_between(from - base, until - base);
-                if !rows.is_empty() {
-                    runs.push(Run {
-                        lane,
-                        pass: loop_index + 1,
-                        base,
-                        rows,
-                    });
-                }
-            }
+    /// The session player `player` of `group` plays first: one at random, which it joins at a
+    /// random point when the group joins.
+    fn first_turn(&self, player: u32, group: &PlayerGroup) -> Turn {
+        let seed = seed(player, group.group);
+        let session = self.pick(seed, 0);
+        let length = self.sessions[session].length_ns;
+        let entry = (unit(mix(seed ^ ENTRY_SALT)) * length as f64) as i64;
+        Turn {
+            turn: 0,
+            session,
+            start: group.since - entry,
         }
-        runs
     }
 
-    /// The rows with table times in `(from, until]`.
-    fn rows_between(&self, from: i64, until: i64) -> Range<u64> {
-        let lo = self.times.partition_point(|time| *time <= from);
-        let hi = self.times.partition_point(|time| *time <= until);
-        lo as u64..hi.max(lo) as u64
+    /// The session player `player` of group `group` plays after `turn`, from when `turn` ends.
+    fn next_turn(&self, player: u32, group: u64, turn: &Turn) -> Turn {
+        let next = turn.turn + 1;
+        Turn {
+            turn: next,
+            session: self.pick(seed(player, group), next),
+            start: self.end(turn),
+        }
+    }
+
+    fn pick(&self, seed: u64, turn: u64) -> usize {
+        let hash = mix(seed ^ turn.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        (hash % self.sessions.len() as u64) as usize
     }
 }
 
-/// When the lanes count their positions from, and how many start sessions from when.
-#[derive(Clone, Debug, PartialEq)]
-struct Lanes {
-    origin: i64,
-    counts: Vec<LaneCount>,
+/// splitmix64's finalizer: a well-spread hash of `x`, the same on every platform and release.
+fn mix(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
 }
 
-impl Lanes {
-    /// How many lanes start sessions at `wall`; none before the first count.
-    fn at(&self, wall: i64) -> u32 {
-        let after = self.counts.partition_point(|count| count.wall <= wall);
-        after.checked_sub(1).map_or(0, |i| self.counts[i].lanes)
+fn seed(player: u32, group: u64) -> u64 {
+    mix(mix(group) ^ u64::from(player))
+}
+
+/// A hash as a fraction in `[0, 1)`.
+fn unit(hash: u64) -> f64 {
+    (hash >> 11) as f64 / (1_u64 << 53) as f64
+}
+
+/// The players, in the groups they joined in: players `0..n` in order.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Cast {
+    groups: Vec<PlayerGroup>,
+    next_group: u64,
+}
+
+impl Cast {
+    fn players(&self) -> u32 {
+        self.groups.iter().map(|group| group.count).sum()
     }
 
-    /// The most lanes that start sessions at any time from `wall` on.
-    fn most_since(&self, wall: i64) -> u32 {
-        let after = self.counts.partition_point(|count| count.wall <= wall);
-        self.counts[after.saturating_sub(1)..]
-            .iter()
-            .map(|count| count.lanes)
-            .max()
-            .unwrap_or(0)
-    }
-
-    /// Whether lane `lane` plays a row at wall time `wall` of a session that started at
-    /// `session_start`: the lane started sessions then, and has kept starting them until at most
-    /// `DRAIN_NS` before the row.
-    fn plays(&self, lane: u32, session_start: i64, wall: i64) -> bool {
-        self.at(session_start) > lane && self.fewest_between(session_start, wall - DRAIN_NS) > lane
-    }
-
-    /// The fewest lanes that start sessions at any time in `[from, until]`; no limit when the
-    /// stretch is empty.
-    fn fewest_between(&self, from: i64, until: i64) -> u32 {
-        if until < from {
-            return u32::MAX;
-        }
-        let first = self.counts.partition_point(|count| count.wall <= from);
-        let last = self.counts.partition_point(|count| count.wall <= until);
-        let within = self.counts[first..last].iter().map(|count| count.lanes);
-        within.fold(self.at(from), u32::min)
-    }
-
-    /// These lanes with `lanes` starting sessions from `wall` on, unless they already do.
-    fn changed(mut self, wall: i64, lanes: u32) -> Self {
-        if self.counts.last().map(|count| count.lanes) != Some(lanes) {
-            let wall = self
-                .counts
-                .last()
-                .map_or(wall, |count| count.wall.max(wall));
-            self.counts.push(LaneCount { wall, lanes });
+    /// `players` playing from `wall` on: a larger count adds a group that joins then, a smaller
+    /// one stops the players that joined last.
+    fn changed(mut self, wall: i64, players: u32) -> Self {
+        let playing = self.players();
+        if players > playing {
+            self.groups.push(PlayerGroup {
+                count: players - playing,
+                since: wall,
+                group: self.next_group,
+            });
+            self.next_group += 1;
+        } else {
+            let mut left = players;
+            self.groups.retain_mut(|group| {
+                group.count = group.count.min(left);
+                left -= group.count;
+                group.count > 0
+            });
         }
         self
     }
 
-    /// These lanes `delta_ns` later, as after a stop of that long.
     fn shifted(mut self, delta_ns: i64) -> Self {
-        self.origin += delta_ns;
-        for count in &mut self.counts {
-            count.wall += delta_ns;
+        for group in &mut self.groups {
+            group.since += delta_ns;
         }
         self
     }
 
-    /// These lanes without the counts that ended before `wall`.
-    fn since(mut self, wall: i64) -> Self {
-        let after = self.counts.partition_point(|count| count.wall <= wall);
-        self.counts.drain(..after.saturating_sub(1));
-        self
+    /// Each player, in order, with its group.
+    fn members(&self) -> impl Iterator<Item = (u32, &PlayerGroup)> {
+        self.groups
+            .iter()
+            .scan(0_u32, |first, group| {
+                let players = *first..*first + group.count;
+                *first = players.end;
+                Some(players.map(move |player| (player, group)))
+            })
+            .flatten()
     }
 }
 
-/// A started replay: its lanes, what it has emitted, and the next batch's number.
+/// A started replay: who plays, and how far it has emitted.
 struct Started {
-    lanes: Lanes,
+    cast: Cast,
     emitted_before: i64,
     batch_seq: i64,
-    /// Rows read ahead for these lanes, which later batches take until they pass its end.
-    ahead: Option<ReadAhead>,
+    /// Each player's first session that holds rows after `emitted_before`, in player order.
+    turns: Vec<Turn>,
 }
 
-/// The rows the lanes reach in wall times `(from, until]`, read at once.
-struct ReadAhead {
-    from: i64,
-    until: i64,
-    rows: Rows,
+/// A row a player reaches: when, in which of its sessions, and which row of the pool.
+#[derive(Clone, Copy, Debug)]
+struct Due {
+    wall: i64,
+    player: u32,
+    group: u64,
+    turn: Turn,
+    row: (usize, usize),
 }
 
-/// The replay of `observations_replay` into `observations_live`: which rows each batch holds.
-///
-/// `start` sets it up from a batch's state, or fresh; `take` returns the next due batch, as the
-/// live table's rows, with the state after it.
 pub struct Replay {
-    table: Table,
-    layout: Layout,
+    pool: Pool,
     spawns: Spawns,
-    /// The bytes a replayed row has taken, on average in the last batch.
-    row_bytes: usize,
     timings: BatchTimings,
     interval_ns: i64,
-    backfill_ns: i64,
     run: Option<Started>,
 }
 
 impl Replay {
-    pub async fn open(
-        client: &Client,
-        source_project: &str,
-        interval_ns: i64,
-        backfill_ns: i64,
-    ) -> Result<Self> {
+    pub async fn open(client: &Client, source_project: &str, interval_ns: i64) -> Result<Self> {
         let head = client.project(source_project)?.branch(BRANCH).await?;
         let table = head
-            .table(REPLAY)
+            .table(POOL)
             .await
-            .with_context(|| format!("{REPLAY}; build it with backend/build_replay.py"))?;
-        let layout = read_layout(&table).await?;
+            .with_context(|| format!("{POOL}; build it with backend/build_pool.py"))?;
+        let pool = read_pool(&table).await?;
         let spawns = Spawns::read(&table)
             .await
-            .context("the Task calls of the source")?;
+            .context("the Task calls of the pool")?;
         Ok(Self {
-            table,
-            layout,
+            pool,
             spawns,
-            row_bytes: ROW_BYTES_GUESS,
             timings: BatchTimings::default(),
             interval_ns,
-            backfill_ns,
             run: None,
         })
     }
 
-    /// How many rows the replay table holds.
-    pub fn rows(&self) -> usize {
-        self.layout.times.len()
+    /// How many sessions and rows the pool holds.
+    pub fn pool_size(&self) -> (usize, usize) {
+        let rows = self.pool.sessions.iter().map(|s| s.rows.len()).sum();
+        (self.pool.sessions.len(), rows)
     }
 
     /// Where the last batch's time went.
@@ -398,58 +377,52 @@ impl Replay {
         self.timings
     }
 
-    /// Resume after `state`'s batch, or start fresh when it is None. `stopped` shifts the replay
+    /// Resume after `state`'s batch, or start afresh when it is None. `stopped` shifts the replay
     /// by the time since that batch, as after a stop; otherwise it continues where it is. Either
-    /// way the lanes for `sessions_per_minute` start sessions from now on.
-    pub fn start(
-        &mut self,
-        state: Option<&ReplayState>,
-        sessions_per_minute: f64,
-        now_ns: i64,
-        stopped: bool,
-    ) {
-        let count = self.layout.lanes_for(sessions_per_minute);
-        let (lanes, emitted_before, batch_seq) = match state {
-            Some(
-                state @ ReplayState {
-                    origin: Some(origin),
-                    ..
-                },
-            ) => {
+    /// way `players` play from now on.
+    pub fn start(&mut self, state: Option<&ReplayState>, players: u32, now_ns: i64, stopped: bool) {
+        let (cast, emitted_before, batch_seq) = match state {
+            Some(state) if !state.players.is_empty() => {
                 let shift = if stopped { now_ns - state.taken_at } else { 0 };
-                let lanes = Lanes {
-                    origin: *origin,
-                    counts: state.lanes.clone(),
+                let cast = Cast {
+                    groups: state.players.clone(),
+                    next_group: state.next_group,
                 };
                 (
-                    lanes.shifted(shift).changed(now_ns, count),
+                    cast.shifted(shift).changed(now_ns, players),
                     state.emitted_before + shift,
                     state.batch_seq + 1,
                 )
             }
-            // Afresh, and after the replay before lanes, whose sessions keep their own IDs, the
-            // backfill already has sessions.
-            _ => {
-                let origin = now_ns - self.backfill_ns;
-                let batch_seq = state.map_or(0, |state| state.batch_seq + 1);
-                (
-                    Lanes::empty(origin).changed(origin, count),
-                    origin,
-                    batch_seq,
-                )
-            }
+            // Afresh, and after a replay before the pool, whose sessions keep their own IDs.
+            _ => (
+                Cast::default().changed(now_ns, players),
+                now_ns,
+                state.map_or(0, |state| state.batch_seq + 1),
+            ),
         };
+        let pool = &self.pool;
+        let turns = cast
+            .members()
+            .map(|(player, group)| {
+                let mut turn = pool.first_turn(player, group);
+                while pool.end(&turn) <= emitted_before {
+                    turn = pool.next_turn(player, group.group, &turn);
+                }
+                turn
+            })
+            .collect();
         self.run = Some(Started {
-            lanes,
+            cast,
             emitted_before,
             batch_seq,
-            ahead: None,
+            turns,
         });
     }
 
-    /// The next due batch as `observations_live` rows, and the state after it. A stretch of time
-    /// without rows only moves the replay on.
-    pub async fn take(
+    /// The next due batch as `observations_live` rows, and the state after it; None when no row is
+    /// due yet.
+    pub fn take(
         &mut self,
         now_ns: i64,
         max_rows: usize,
@@ -457,313 +430,185 @@ impl Replay {
     ) -> Result<Option<(RecordBatch, ReplayState)>> {
         // Batches come once an interval: they take the rows due by the last interval boundary.
         let due_by = (now_ns - DUE_MARGIN_NS).div_euclid(self.interval_ns) * self.interval_ns;
-        loop {
-            let run = self
-                .run
-                .as_ref()
-                .ok_or_else(|| anyhow!("start the replay first"))?;
-            let (lanes, from) = (run.lanes.clone(), run.emitted_before);
-            if due_by <= from {
-                return Ok(None);
-            }
-            let started = Instant::now();
-            let row_cap = max_rows.min(max_bytes / self.row_bytes.max(1)).max(1);
-            let (mut until, mut runs) = self.within_cap(&lanes, from, due_by, row_cap);
-            let mut plan = started.elapsed();
-            let reading = Instant::now();
-            let ahead = self.read_ahead(&lanes, from, until).await?;
-            let read = reading.elapsed();
-            // The cap follows the size rows have had; a batch of larger rows narrows until it fits.
-            let (batch, shape) = loop {
-                let shaping = Instant::now();
-                let batch = self.replayed(&ahead.rows, &runs, &lanes)?;
-                let fits = batch
-                    .as_ref()
-                    .is_none_or(|batch| batch_bytes(batch) <= SEGMENT_BYTES);
-                if fits || until - from <= MIN_STRETCH_NS {
-                    break (batch, shaping.elapsed());
-                }
-                let planning = Instant::now();
-                let cap = batch.map_or(1, |batch| (batch.num_rows() / 2).max(1));
-                (until, runs) = self.within_cap(&lanes, from, until, cap);
-                plan += planning.elapsed();
-            };
-            let run = self.run.as_mut().expect("a started replay");
-            run.emitted_before = until;
-            run.lanes = lanes.since(until - self.layout.longest_ns);
-            run.ahead = Some(ahead);
-            let Some(batch) = batch else {
-                continue;
-            };
-            let bytes = batch_bytes(&batch);
-            self.row_bytes = bytes / batch.num_rows();
-            let shaping = Instant::now();
-            let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
-            self.timings = BatchTimings {
-                plan,
-                read,
-                shape: shape + shaping.elapsed(),
-                bytes,
-                lanes: run.lanes.at(until),
-                behind: Duration::from_nanos((due_by - until).max(0) as u64),
-            };
-            let state = ReplayState {
-                batch_seq: run.batch_seq,
-                taken_at: self::now_ns(),
-                emitted_before: until,
-                origin: Some(run.lanes.origin),
-                lanes: run.lanes.counts.clone(),
-                session_ns: Some(self.layout.mean_session_ns),
-                fold: None,
-            };
-            run.batch_seq += 1;
-            return Ok(Some((rows, state)));
+        let run = self
+            .run
+            .as_ref()
+            .ok_or_else(|| anyhow!("start the replay first"))?;
+        if due_by <= run.emitted_before {
+            return Ok(None);
         }
-    }
-
-    /// The end of the longest stretch from `from` to at most `until` whose runs hold at most
-    /// `cap` rows, and those runs; at least `MIN_STRETCH_NS` however many rows that holds.
-    fn within_cap(&self, lanes: &Lanes, from: i64, until: i64, cap: usize) -> (i64, Vec<Run>) {
-        let rows = |runs: &[Run]| -> usize {
-            runs.iter()
-                .map(|run| (run.rows.end - run.rows.start) as usize)
-                .sum()
+        let gathering = Instant::now();
+        let mut due = self.due(run, run.emitted_before, due_by);
+        let cap = max_rows.min(max_bytes / self.pool.row_bytes).max(1);
+        let mut until = if due.len() > cap {
+            narrowed(&mut due, cap)
+        } else {
+            due_by
         };
-        let mut until = until;
-        let mut runs = self.layout.runs(lanes, from, until);
-        while rows(&runs) > cap && until - from > MIN_STRETCH_NS {
-            until = from + ((until - from) / 2).max(MIN_STRETCH_NS);
-            runs = self.layout.runs(lanes, from, until);
-        }
-        (until, runs)
-    }
-
-    /// Rows read ahead that hold every row the lanes reach in `(from, until]`: those already read,
-    /// or a new read from `from` up to `READ_AHEAD_NS` past `until`, of at most `READ_AHEAD_ROWS`.
-    async fn read_ahead(&mut self, lanes: &Lanes, from: i64, until: i64) -> Result<ReadAhead> {
-        let run = self.run.as_mut().expect("a started replay");
-        if let Some(ahead) = run.ahead.take()
-            && ahead.from <= from
-            && until <= ahead.until
+        let gather = gathering.elapsed();
+        let shaping = Instant::now();
+        // The cap follows the rows' average size; a batch of larger rows narrows until it fits.
+        let mut batch = self.replayed(&due)?;
+        while batch
+            .as_ref()
+            .is_some_and(|b| batch_bytes(b) > SEGMENT_BYTES)
+            && due.len() > 1
         {
-            return Ok(ahead);
+            let half = due.len() / 2;
+            until = narrowed(&mut due, half);
+            batch = self.replayed(&due)?;
         }
-        let (mut end, mut runs) =
-            self.within_cap(lanes, from, until + READ_AHEAD_NS, READ_AHEAD_ROWS);
-        if end < until {
-            end = until;
-            runs = self.layout.runs(lanes, from, until);
-        }
-        Ok(ReadAhead {
-            from,
-            until: end,
-            rows: self.read(&runs).await?,
-        })
-    }
-
-    /// The rows of `runs`, each once, in row ID order.
-    async fn read(&self, runs: &[Run]) -> Result<Rows> {
-        let mut ranges: Vec<Range<u64>> = runs.iter().map(|run| run.rows.clone()).collect();
-        ranges.sort_unstable_by_key(|range| range.start);
-        let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            match merged.last_mut() {
-                Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-                _ => merged.push(range),
-            }
-        }
-        if merged.is_empty() {
-            return Ok(Rows::default());
-        }
-        let wanted: u64 = merged.iter().map(|range| range.end - range.start).sum();
-        let scan = self
-            .table
-            .scan(ScanOptions {
-                row_ids: Some(merged),
-                row_id_column: Some(ROW_ID.to_owned()),
-                partitioned: true,
-                max_streams: Some(READ_STREAMS),
-                ..ScanOptions::default()
-            })
-            .await?;
-        let batch = read_compact(scan).await?;
-        if batch.num_rows() as u64 != wanted {
-            bail!("{REPLAY} returned {} of {wanted} rows", batch.num_rows());
-        }
-        let order = sort_to_indices(column(&batch, ROW_ID)?, None, None)?;
-        let batch = take_record_batch(&batch, &order)?;
-        let ids = i64_values(column(&batch, ROW_ID)?.as_ref())?
-            .into_iter()
-            .map(|id| id.map(|id| id as u64))
-            .collect::<Option<Vec<u64>>>()
-            .ok_or_else(|| anyhow!("a row of {REPLAY} has no row ID"))?;
-        Ok(Rows {
-            batch: Some(without(&batch, ROW_ID)?),
-            ids,
-        })
-    }
-
-    /// The rows of `runs` as their lanes replay them, in arrival order: each lane keeps only the
-    /// rows of sessions it started. None when no lane keeps any.
-    fn replayed(&self, rows: &Rows, runs: &[Run], lanes: &Lanes) -> Result<Option<RecordBatch>> {
-        let Some(batch) = &rows.batch else {
+        self.emitted(until);
+        let Some(batch) = batch else {
             return Ok(None);
         };
-        let session_starts = i64_values(column(batch, SESSION_START)?.as_ref())?;
-        let times = i64_values(column(batch, "observed_time")?.as_ref())?;
-        let mut parts = Vec::with_capacity(runs.len());
-        for run in runs {
-            let first = rows.ids.partition_point(|id| *id < run.rows.start);
-            let count = (run.rows.end - run.rows.start) as usize;
-            if rows.ids.get(first + count - 1) != Some(&(run.rows.end - 1)) {
-                bail!("{REPLAY} did not return rows {:?}", run.rows);
-            }
-            let played: BooleanArray = (first..first + count)
-                .map(|i| {
-                    let (start, time) = (session_starts[i]?, times[i]?);
-                    Some(lanes.plays(run.lane, run.base + start, run.base + time))
-                })
-                .collect();
-            let part = filter_record_batch(&batch.slice(first, count), &played)?;
-            if part.num_rows() > 0 {
-                parts.push(replay_rows(&part, run)?);
+        let run = self.run.as_mut().expect("a started replay");
+        let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
+        self.timings = BatchTimings {
+            gather,
+            shape: shaping.elapsed(),
+            bytes: batch_bytes(&batch),
+            players: run.cast.players(),
+            behind: Duration::from_nanos((due_by - until).max(0) as u64),
+        };
+        let state = ReplayState {
+            batch_seq: run.batch_seq,
+            taken_at: self::now_ns(),
+            emitted_before: until,
+            players: run.cast.groups.clone(),
+            next_group: run.cast.next_group,
+            fold: None,
+        };
+        run.batch_seq += 1;
+        Ok(Some((rows, state)))
+    }
+
+    /// The rows the players reach in `(from, until]`, in the order they arrive.
+    fn due(&self, run: &Started, from: i64, until: i64) -> Vec<Due> {
+        let mut due = Vec::new();
+        for ((player, group), first) in run.cast.members().zip(&run.turns) {
+            // A player plays only what arrives after it joined.
+            let after = from.max(group.since);
+            let mut turn = *first;
+            while turn.start <= until {
+                let session = &self.pool.sessions[turn.session];
+                let begin = session
+                    .observed
+                    .partition_point(|t| turn.start + t <= after);
+                let end = session
+                    .observed
+                    .partition_point(|t| turn.start + t <= until);
+                due.extend((begin..end).map(|i| Due {
+                    wall: turn.start + session.observed[i],
+                    player,
+                    group: group.group,
+                    turn,
+                    row: session.rows[i],
+                }));
+                turn = self.pool.next_turn(player, group.group, &turn);
             }
         }
-        if parts.is_empty() {
+        due.sort_unstable_by_key(|due| (due.wall, due.player, due.turn.turn, due.row));
+        due
+    }
+
+    /// Every row the players reach by `until` has been emitted.
+    fn emitted(&mut self, until: i64) {
+        let pool = &self.pool;
+        let run = self.run.as_mut().expect("a started replay");
+        run.emitted_before = until;
+        for ((player, group), turn) in run.cast.members().zip(run.turns.iter_mut()) {
+            while pool.end(turn) <= until {
+                *turn = pool.next_turn(player, group.group, turn);
+            }
+        }
+    }
+
+    /// The pool rows of `due` as their players replay them: timestamps moved to the wall times the
+    /// players reach them, new IDs, and the lineage columns. None when nothing is due.
+    fn replayed(&self, due: &[Due]) -> Result<Option<RecordBatch>> {
+        if due.is_empty() {
             return Ok(None);
         }
-        let batch = concat_batches(&parts[0].schema(), &parts)?;
-        let positions = UInt64Array::from_iter_values(0..batch.num_rows() as u64);
-        let order = lexsort_to_indices(
-            &[
-                SortColumn {
-                    values: Arc::clone(column(&batch, "observed_time")?),
-                    options: None,
-                },
-                SortColumn {
-                    values: Arc::new(positions),
-                    options: None,
-                },
-            ],
-            None,
-        )?;
-        Ok(Some(take_record_batch(&batch, &order)?))
-    }
-}
-
-impl Lanes {
-    fn empty(origin: i64) -> Self {
-        Self {
-            origin,
-            counts: Vec::new(),
+        let batches: Vec<&RecordBatch> = self.pool.batches.iter().collect();
+        let indices: Vec<(usize, usize)> = due.iter().map(|due| due.row).collect();
+        let rows = interleave_record_batch(&batches, &indices)?;
+        let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
+        for name in TIME_COLUMNS {
+            let source = column(&rows, name)?;
+            let timezone = match source.data_type() {
+                DataType::Timestamp(TimeUnit::Nanosecond, timezone) => timezone.clone(),
+                other => bail!("{name} is {other}, not a nanosecond timestamp"),
+            };
+            let placed: TimestampNanosecondArray = i64_values(source.as_ref())?
+                .into_iter()
+                .zip(due)
+                .map(|(time, due)| time.map(|time| time + due.turn.start))
+                .collect();
+            replaced.insert(name, Arc::new(placed.with_timezone_opt(timezone)));
         }
+        let suffixes: Vec<String> = due
+            .iter()
+            .map(|due| format!("~p{}g{}k{}", due.player, due.group, due.turn.turn))
+            .collect();
+        for name in ID_COLUMNS {
+            let ids = strings(column(&rows, name)?.as_ref())?;
+            let suffixed: StringArray = ids
+                .iter()
+                .zip(&suffixes)
+                .map(|(id, suffix)| id.map(|id| format!("{id}{suffix}")))
+                .collect();
+            replaced.insert(
+                name,
+                arrow_cast::cast(&suffixed, column(&rows, name)?.data_type())?,
+            );
+        }
+        let sessions = strings(column(&rows, "session_id")?.as_ref())?;
+
+        let schema = rows.schema();
+        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let mut columns: Vec<ArrayRef> = schema
+            .fields()
+            .iter()
+            .zip(rows.columns())
+            .map(|(field, values)| {
+                replaced
+                    .get(field.name().as_str())
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(values))
+            })
+            .collect();
+        fields.push(Field::new("replay_pass", DataType::Int64, false));
+        columns.push(Arc::new(Int64Array::from_iter_values(
+            due.iter().map(|due| due.turn.turn as i64),
+        )));
+        fields.push(Field::new("source_session_id", DataType::Utf8, true));
+        columns.push(Arc::new(sessions));
+        Ok(Some(RecordBatch::try_new(
+            Arc::new(Schema::new(fields)),
+            columns,
+        )?))
     }
 }
 
-/// Rows read for a batch, with their row IDs, both in row ID order.
-#[derive(Default)]
-struct Rows {
-    batch: Option<RecordBatch>,
-    ids: Vec<u64>,
+/// Keeps the first `count` rows of `due` and those that arrive with the last of them, and returns
+/// when that is.
+fn narrowed(due: &mut Vec<Due>, count: usize) -> i64 {
+    let until = due[count.max(1) - 1].wall;
+    due.truncate(due.partition_point(|due| due.wall <= until));
+    until
 }
 
-/// Every row's table time, and each session's start and last time, read with one linear scan.
-async fn read_layout(table: &Table) -> Result<Layout> {
+/// The whole pool, each scanned batch copied out as it arrives.
+async fn read_pool(table: &Table) -> Result<Pool> {
     let scan = table
         .scan(ScanOptions {
-            columns: Some(vec!["observed_time".to_owned(), SESSION_START.to_owned()]),
             row_id_column: Some(ROW_ID.to_owned()),
-            read_ahead_bytes: Some(OPEN_READ_AHEAD),
+            read_ahead_bytes: Some(READ_AHEAD_BYTES),
             ..ScanOptions::default()
         })
         .await?;
-    let rows: u64 = scan
-        .splits()
-        .iter()
-        .map(|split| split.rows.end - split.rows.start)
-        .sum();
-    let mut stream = scan.into_stream();
-    let mut times: Vec<i64> = Vec::with_capacity(rows as usize);
-    let mut sessions: HashMap<i64, i64> = HashMap::new();
-    while let Some(batch) = stream.try_next().await? {
-        let ids = i64_values(column(&batch, ROW_ID)?.as_ref())?;
-        let observed = i64_values(column(&batch, "observed_time")?.as_ref())?;
-        let starts = i64_values(column(&batch, SESSION_START)?.as_ref())?;
-        for ((id, time), start) in ids.into_iter().zip(observed).zip(starts) {
-            let (Some(id), Some(time), Some(start)) = (id, time, start) else {
-                bail!("a row of {REPLAY} lacks its row ID, observed_time or {SESSION_START}");
-            };
-            let id = id as usize;
-            if times.len() <= id {
-                times.resize(id + 1, i64::MIN);
-            }
-            times[id] = time;
-            let end = sessions.entry(start).or_insert(time);
-            *end = (*end).max(time);
-        }
-    }
-    if times.contains(&i64::MIN) {
-        bail!("{REPLAY} has gaps in its row IDs; rebuild it with backend/build_replay.py");
-    }
-    Layout::new(times, &sessions)
-}
-
-/// The rows of `run` as its lane replays them: timestamps moved to the wall times the lane reaches
-/// them, new IDs, and the lineage columns.
-fn replay_rows(rows: &RecordBatch, run: &Run) -> Result<RecordBatch> {
-    let rows = without(rows, SESSION_START)?;
-    let count = rows.num_rows();
-    let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
-    for name in TIME_COLUMNS {
-        let source = column(&rows, name)?;
-        let timezone = match source.data_type() {
-            DataType::Timestamp(TimeUnit::Nanosecond, timezone) => timezone.clone(),
-            other => bail!("{name} is {other}, not a nanosecond timestamp"),
-        };
-        let placed: Vec<Option<i64>> = i64_values(source.as_ref())?
-            .into_iter()
-            .map(|time| time.map(|time| time + run.base))
-            .collect();
-        replaced.insert(
-            name,
-            Arc::new(TimestampNanosecondArray::from(placed).with_timezone_opt(timezone)),
-        );
-    }
-    let suffix = format!("~l{}r{}", run.lane, run.pass);
-    for name in ID_COLUMNS {
-        let ids = strings(column(&rows, name)?.as_ref())?;
-        let suffixed: StringArray = ids
-            .iter()
-            .map(|id| id.map(|id| format!("{id}{suffix}")))
-            .collect();
-        replaced.insert(
-            name,
-            arrow_cast::cast(&suffixed, column(&rows, name)?.data_type())?,
-        );
-    }
-    let sessions = strings(column(&rows, "session_id")?.as_ref())?;
-
-    let schema = rows.schema();
-    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
-    let mut columns: Vec<ArrayRef> = schema
-        .fields()
-        .iter()
-        .zip(rows.columns())
-        .map(|(field, values)| {
-            replaced
-                .get(field.name().as_str())
-                .cloned()
-                .unwrap_or_else(|| Arc::clone(values))
-        })
-        .collect();
-    fields.push(Field::new("replay_pass", DataType::Int64, false));
-    columns.push(Arc::new(Int64Array::from(vec![run.pass; count])));
-    fields.push(Field::new("source_session_id", DataType::Utf8, true));
-    columns.push(Arc::new(sessions));
-    Ok(RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns,
-    )?)
+    Pool::new(read_batches(scan).await?)
 }
 
 /// A batch's rows as `observations_live` stores them.
@@ -914,6 +759,7 @@ fn python_int(text: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::UInt64Array;
     use serde_json::json;
 
     use super::*;
@@ -944,134 +790,198 @@ mod tests {
     }
 
     #[test]
-    fn states_of_the_replay_before_lanes_read_without_lanes() {
-        let stored = json!({
-            "segments": [{"wall": 1794942307809595000_i64, "position": 0.0, "realtime_ns": 1800000000000_i64, "ns_per_session": 12000000000.0}],
-            "taken_at": 1794944118135615000_i64, "batch_seq": 91, "replay_pass": 1,
-            "source_time": null, "emitted_before": 1794944110000000000_i64, "resume_virtual_row": 145
+    fn states_of_earlier_replays_read_without_players() {
+        let lanes = json!({
+            "batch_seq": 4187, "taken_at": 5_i64, "emitted_before": 4_i64, "origin": 1_i64,
+            "lanes": [{"wall": 1_i64, "lanes": 195}], "session_ns": 2_430_000_000_000_i64
         });
-        let state: ReplayState = serde_json::from_value(stored).unwrap();
-        assert_eq!((state.batch_seq, state.origin), (91, None));
-        assert!(state.lanes.is_empty());
-        let lanes = ReplayState {
-            origin: Some(5),
-            lanes: vec![LaneCount { wall: 5, lanes: 3 }],
+        let state: ReplayState = serde_json::from_value(lanes).unwrap();
+        assert_eq!(state.batch_seq, 4187);
+        assert!(state.players.is_empty());
+        let playing = ReplayState {
+            players: vec![PlayerGroup {
+                count: 3,
+                since: 5,
+                group: 0,
+            }],
+            next_group: 1,
             ..state
         };
         let again: ReplayState =
-            serde_json::from_value(serde_json::to_value(&lanes).unwrap()).unwrap();
-        assert_eq!(again, lanes);
-    }
-
-    /// Three sessions 10 apart, the first 25 long, the others 5: rows at these table times.
-    fn layout() -> Layout {
-        let sessions = HashMap::from([(0, 25), (10, 15), (20, 25)]);
-        Layout::new(vec![0, 5, 10, 12, 15, 20, 25, 25], &sessions).unwrap()
+            serde_json::from_value(serde_json::to_value(&playing).unwrap()).unwrap();
+        assert_eq!(again, playing);
     }
 
     #[test]
-    fn a_layout_measures_its_sessions() {
-        let layout = layout();
-        assert_eq!(
-            (layout.spacing_ns, layout.loop_ns, layout.longest_ns),
-            (10, 30, 25)
-        );
-        assert_eq!(layout.mean_session_ns, (25 + 5 + 5) / 3);
-        // One lane starts a session every 10 ns: 6e9 a minute.
-        assert_eq!(layout.lanes_for(12e9), 2);
-        assert_eq!(layout.lanes_for(0.1), 1);
-        assert!(Layout::new(vec![3, 1], &HashMap::from([(0, 3)])).is_err());
+    fn fewer_players_stop_those_that_joined_last() {
+        let cast = Cast::default().changed(10, 3).changed(20, 5);
+        let members: Vec<(u32, i64)> = cast.members().map(|(p, g)| (p, g.since)).collect();
+        assert_eq!(members, [(0, 10), (1, 10), (2, 10), (3, 20), (4, 20)]);
+        let cast = cast.changed(30, 2);
+        let first = PlayerGroup {
+            count: 2,
+            since: 10,
+            group: 0,
+        };
+        assert_eq!(cast.groups, [first]);
+        let cast = cast.changed(40, 4);
+        let joined = PlayerGroup {
+            count: 2,
+            since: 40,
+            group: 2,
+        };
+        assert_eq!(cast.groups, [first, joined]);
+        assert_eq!(cast.shifted(5).groups[1].since, 45);
     }
 
-    #[test]
-    fn lanes_are_spread_over_a_loop() {
-        let layout = Layout::new(
-            (0..1000).collect(),
-            &(0..100).map(|s| (s * 10, s * 10 + 9)).collect(),
+    const S: i64 = 1_000_000_000;
+
+    /// A pool of sessions with rows at these seconds since their first event, as a partitioned
+    /// scan may return it: in two batches, the second first.
+    fn pool(sessions: &[&[i64]]) -> Pool {
+        let (mut pool_sessions, mut times, mut ids) = (vec![], vec![], vec![]);
+        for (session, seconds) in sessions.iter().enumerate() {
+            for second in *seconds {
+                let id = ids.len() as u64;
+                pool_sessions.push(session as i64);
+                times.push(second * S);
+                ids.push(id);
+            }
+        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(POOL_SESSION, DataType::Int64, false),
+            Field::new(
+                "observed_time",
+                DataType::Timestamp(TimeUnit::Nanosecond, None),
+                true,
+            ),
+            Field::new(ROW_ID, DataType::UInt64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(pool_sessions)),
+                Arc::new(TimestampNanosecondArray::from(times)),
+                Arc::new(UInt64Array::from(ids)),
+            ],
         )
         .unwrap();
-        let mut offsets: Vec<i64> = (0..8).map(|lane| layout.offset(lane)).collect();
-        assert_eq!(offsets[0], 0);
-        offsets.sort_unstable();
-        let gaps: Vec<i64> = offsets
-            .windows(2)
-            .map(|pair| pair[1] - pair[0])
-            .chain([1000 - offsets[7]])
+        let half = batch.num_rows() / 2;
+        Pool::new(vec![
+            batch.slice(half, batch.num_rows() - half),
+            batch.slice(0, half),
+        ])
+        .unwrap()
+    }
+
+    fn replay() -> Replay {
+        Replay {
+            pool: pool(&[&[0, 3, 7, 7, 20], &[0, 1, 2], &[0, 15, 16, 16]]),
+            spawns: Spawns::default(),
+            timings: BatchTimings::default(),
+            interval_ns: 10 * S,
+            run: None,
+        }
+    }
+
+    type Emitted = (i64, u32, u64, u64, (usize, usize));
+
+    /// The rows due up to `until`, which then count as emitted.
+    fn emit(replay: &mut Replay, until: i64) -> Vec<Emitted> {
+        let run = replay.run.as_ref().unwrap();
+        let rows = replay
+            .due(run, run.emitted_before, until)
+            .iter()
+            .map(|due| (due.wall, due.player, due.group, due.turn.turn, due.row))
             .collect();
-        // Golden-ratio steps leave gaps of at most three sizes (the three-gap theorem), none far
-        // below an even share of the loop.
-        assert!(gaps.iter().all(|gap| *gap >= 1000 / 16), "{gaps:?}");
+        replay.emitted(until);
+        rows
     }
 
     #[test]
-    fn a_lane_reaches_one_row_range_per_loop() {
-        let layout = layout();
-        let lanes = Lanes {
-            origin: 1_000,
-            counts: vec![LaneCount {
-                wall: 1_000,
-                lanes: 1,
-            }],
-        };
-        // Lane 0 reaches table time t of loop 0 at 1000 + t, and of loop 1 at 1030 + t.
+    fn a_pool_orders_each_sessions_rows_by_arrival() {
+        let pool = replay().pool;
+        let observed: Vec<&[i64]> = pool
+            .sessions
+            .iter()
+            .map(|s| s.observed.as_slice())
+            .collect();
         assert_eq!(
-            layout.runs(&lanes, 1_004, 1_012),
-            vec![Run {
-                lane: 0,
-                pass: 1,
-                base: 1_000,
-                rows: 1..4
-            }]
-        );
-        let across = layout.runs(&lanes, 1_024, 1_035);
-        assert_eq!(
-            across,
-            vec![
-                Run {
-                    lane: 0,
-                    pass: 1,
-                    base: 1_000,
-                    rows: 6..8
-                },
-                Run {
-                    lane: 0,
-                    pass: 2,
-                    base: 1_030,
-                    rows: 0..2
-                },
+            observed,
+            [
+                &[0, 3 * S, 7 * S, 7 * S, 20 * S][..],
+                &[0, S, 2 * S],
+                &[0, 15 * S, 16 * S, 16 * S]
             ]
         );
+        assert_eq!(pool.sessions[0].length_ns, 20 * S);
+        // The rows of the second batch (rows 6 on) come first.
+        assert_eq!(pool.sessions[0].rows[0], (1, 0));
     }
 
     #[test]
-    fn lane_counts_change_for_sessions_that_start_later() {
-        let lanes = Lanes::empty(100).changed(100, 3).changed(150, 1);
-        assert_eq!((lanes.at(99), lanes.at(100), lanes.at(160)), (0, 3, 1));
-        assert_eq!(lanes.most_since(120), 3);
-        assert_eq!(lanes.most_since(150), 1);
-        assert_eq!(lanes.fewest_between(120, 160), 1);
-        assert_eq!(lanes.fewest_between(100, 140), 3);
-        assert_eq!(lanes.fewest_between(160, 120), u32::MAX);
-        // Lane 2, off from 150, plays its sessions for less than DRAIN_NS more, and starts none
-        // after 150.
-        assert!(lanes.plays(2, 120, 149 + DRAIN_NS));
-        assert!(!lanes.plays(2, 120, 150 + DRAIN_NS));
-        assert!(!lanes.plays(2, 160, 170));
-        assert!(lanes.plays(0, 120, 151 + DRAIN_NS));
-        assert_eq!(lanes.clone().changed(200, 1), lanes);
-        // A change never goes back before the last.
-        assert_eq!(
-            lanes.clone().changed(90, 2).counts.last().unwrap().wall,
-            150
-        );
-        let later = lanes.clone().shifted(50);
-        assert_eq!((later.origin, later.at(160), later.at(200)), (150, 3, 1));
-        assert_eq!(
-            lanes.since(170).counts,
-            vec![LaneCount {
-                wall: 150,
-                lanes: 1
-            }]
-        );
+    fn batches_split_the_replay_without_gaps_or_repeats() {
+        let mut whole = replay();
+        whole.start(None, 4, 100 * S, false);
+        let expected = emit(&mut whole, 300 * S);
+        assert!(expected.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+
+        let mut stepped = replay();
+        stepped.start(None, 4, 100 * S, false);
+        let mut rows = Vec::new();
+        for until in (107..300).step_by(7).chain([300]) {
+            rows.extend(emit(&mut stepped, until * S));
+        }
+        assert_eq!(rows, expected);
+
+        // A replay resumed from a batch's state emits the rest.
+        let mut first = replay();
+        first.start(None, 4, 100 * S, false);
+        let mut rows = emit(&mut first, 150 * S);
+        let run = first.run.as_ref().unwrap();
+        let state = ReplayState {
+            batch_seq: 0,
+            taken_at: 150 * S,
+            emitted_before: run.emitted_before,
+            players: run.cast.groups.clone(),
+            next_group: run.cast.next_group,
+            fold: None,
+        };
+        let mut resumed = replay();
+        resumed.start(Some(&state), 4, 150 * S, false);
+        rows.extend(emit(&mut resumed, 300 * S));
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn players_join_mid_session_and_play_sessions_back_to_back() {
+        let mut replay = replay();
+        replay.start(None, 50, 100 * S, false);
+        let rows = emit(&mut replay, 400 * S);
+        assert!(rows.iter().all(|row| row.0 > 100 * S));
+        let pool = &replay.pool;
+        let group = replay.run.as_ref().unwrap().cast.groups[0];
+        for player in 0..50 {
+            let first = pool.first_turn(player, &group);
+            assert!(first.start <= 100 * S && 100 * S <= pool.end(&first));
+            let second = pool.next_turn(player, group.group, &first);
+            assert_eq!((second.turn, second.start), (1, pool.end(&first)));
+            let played: Vec<u64> = rows
+                .iter()
+                .filter(|row| row.1 == player)
+                .map(|row| row.3)
+                .collect();
+            assert!(played.windows(2).all(|pair| pair[0] <= pair[1]));
+        }
+        // Joining at random points of random sessions, players do not move in step.
+        let starts: std::collections::HashSet<i64> = replay
+            .run
+            .as_ref()
+            .unwrap()
+            .turns
+            .iter()
+            .map(|turn| turn.start)
+            .collect();
+        assert!(starts.len() > 10);
     }
 }

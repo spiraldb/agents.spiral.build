@@ -17,18 +17,12 @@ use serde_json::{Value, json};
 use spiral::api::authorization::PermissionBatchRequest;
 
 use crate::auth::Caller;
-use crate::db::Status;
 use crate::platform::{BRANCH, LIVE};
 use crate::server::{ApiError, AppState};
 
 const PERMISSION: &str = "table:write";
-/// How long a replayed session lasts on average, in minutes, before the replay has reported it:
-/// what SWE-chat's sessions come to with their pauses capped at a minute (see `build_replay.py`).
-const DEFAULT_SESSION_MINUTES: f64 = 27.5;
-/// The most sessions the app may ask to replay at once.
-const MAX_ACTIVE_SESSIONS: f64 = 100_000.0;
-/// The most sessions the replay may start a minute: 100,000 at once at 27.5 minutes each.
-const MAX_SESSIONS_PER_MINUTE: f64 = 5_000.0;
+/// The most sessions the app may ask to replay at once, as the database bounds them.
+const MAX_ACTIVE_SESSIONS: u32 = 100_000;
 /// How long a permission decision serves the same user's later status reads.
 const DECISION_TTL: Duration = Duration::from_secs(30);
 
@@ -36,13 +30,11 @@ const DECISION_TTL: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct Decisions(Mutex<HashMap<String, (Instant, bool)>>);
 
-/// A change of the replayer's settings; absent fields stay as they are. The rate can be asked for
-/// directly or as a number of sessions replaying at once.
+/// A change of the replayer's settings; absent fields stay as they are.
 #[derive(Debug, Default, PartialEq)]
 struct Change {
     running: Option<bool>,
-    sessions_per_minute: Option<f64>,
-    active_sessions: Option<f64>,
+    active_sessions: Option<u32>,
 }
 
 impl Change {
@@ -100,29 +92,28 @@ impl Change {
                 ));
             }
         };
-        let sessions_per_minute = number("sessionsPerMinute")?;
-        if let Some(rate) = sessions_per_minute
-            && !(rate > 0.0 && rate <= MAX_SESSIONS_PER_MINUTE)
-        {
-            return Err(ApiError::unprocessable(
-                "sessionsPerMinute",
-                "range",
-                "Input should be greater than 0 and less than or equal to 5000",
-            ));
-        }
-        let active_sessions = number("activeSessions")?;
-        if let Some(active) = active_sessions
-            && !(1.0..=MAX_ACTIVE_SESSIONS).contains(&active)
-        {
-            return Err(ApiError::unprocessable(
-                "activeSessions",
-                "range",
-                "Input should be at least 1 and at most 100000",
-            ));
-        }
+        let active_sessions = match number("activeSessions")? {
+            None => None,
+            Some(active) if active.fract() != 0.0 => {
+                return Err(ApiError::unprocessable(
+                    "activeSessions",
+                    "int_from_float",
+                    "Input should be a valid integer",
+                ));
+            }
+            Some(active) if (1.0..=f64::from(MAX_ACTIVE_SESSIONS)).contains(&active) => {
+                Some(active as u32)
+            }
+            Some(_) => {
+                return Err(ApiError::unprocessable(
+                    "activeSessions",
+                    "range",
+                    "Input should be at least 1 and at most 100000",
+                ));
+            }
+        };
         Ok(Self {
             running,
-            sessions_per_minute,
             active_sessions,
         })
     }
@@ -173,16 +164,6 @@ async fn check(state: &AppState, caller: &Caller) -> bool {
     }
 }
 
-/// How long a replayed session lasts on average, in minutes: as the replay last reported it.
-fn session_minutes(status: &Status) -> f64 {
-    status
-        .last_batch
-        .as_ref()
-        .and_then(|last| last.session_ns)
-        .filter(|ns| *ns > 0)
-        .map_or(DEFAULT_SESSION_MINUTES, |ns| ns as f64 / 60e9)
-}
-
 async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> {
     let project = &state.config.platform.project;
     let settings = state
@@ -195,7 +176,6 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
         .status(project)
         .await
         .map_err(ApiError::internal)?;
-    let minutes = session_minutes(&status);
     // How far folds had reached when the replay took its last batch.
     let fold = status
         .last_batch
@@ -218,14 +198,15 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
     });
     Ok(json!({
         "running": settings.running,
-        "sessionsPerMinute": settings.sessions_per_minute,
-        // Sessions replaying at once once the rate has held for a session's length.
-        "activeSessions": (settings.sessions_per_minute * minutes).round(),
-        "sessionMinutes": minutes,
+        "activeSessions": settings.active_sessions,
         "revision": settings.revision,
         "active": status.holder_active,
         "lastBatch": last_batch,
-        "rowsPerMinute": status.rows_last_minute,
+        // Rows ingested per second, over the last minute and the last 15 minutes.
+        "rowsPerSecond": {
+            "lastMinute": status.rows_last_minute as f64 / 60.0,
+            "last15Minutes": status.rows_last_15_minutes as f64 / 900.0,
+        },
         "fold": fold,
         "canChange": can_change(state, caller, false).await,
     }))
@@ -256,20 +237,15 @@ pub async fn put_replayer(
         ));
     }
     let project = &state.config.platform.project;
-    let rate = match change.active_sessions {
-        Some(active) => {
-            let status = state
-                .store
-                .status(project)
-                .await
-                .map_err(ApiError::internal)?;
-            Some((active / session_minutes(&status)).min(MAX_SESSIONS_PER_MINUTE))
-        }
-        None => change.sessions_per_minute,
-    };
     state
         .store
-        .update_settings(project, &caller.user, change.running, rate, None)
+        .update_settings(
+            project,
+            &caller.user,
+            change.running,
+            change.active_sessions,
+            None,
+        )
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(describe(&state, &caller).await?))
@@ -281,23 +257,17 @@ mod tests {
 
     #[test]
     fn changes_parse_and_stay_in_bounds() {
-        let change = Change::parse(br#"{"running": true, "sessionsPerMinute": 20}"#).unwrap();
+        let change = Change::parse(br#"{"running": true, "activeSessions": 500}"#).unwrap();
         assert_eq!(
             change,
             Change {
                 running: Some(true),
-                sessions_per_minute: Some(20.0),
-                active_sessions: None
+                active_sessions: Some(500)
             }
         );
-        assert_eq!(
-            Change::parse(br#"{"activeSessions": 500}"#)
-                .unwrap()
-                .active_sessions,
-            Some(500.0)
-        );
-        assert!(Change::parse(br#"{"sessionsPerMinute": 0}"#).is_err());
         assert!(Change::parse(br#"{"activeSessions": 0}"#).is_err());
+        assert!(Change::parse(br#"{"activeSessions": 100001}"#).is_err());
+        assert!(Change::parse(br#"{"activeSessions": 2.5}"#).is_err());
         assert!(Change::parse(b"[]").is_err());
         assert_eq!(Change::parse(b"{}").unwrap(), Change::default());
     }

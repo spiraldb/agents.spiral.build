@@ -57,4 +57,4 @@ spec:
             periodSeconds: 5
             failureThreshold: 24
           resources:
-            limits: { cpu: "2", memory: 4Gi }
+            limits: { cpu: "2", memory: 8Gi }
