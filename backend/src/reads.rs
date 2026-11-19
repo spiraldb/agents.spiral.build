@@ -11,12 +11,13 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int64Type, UInt64Type};
-use arrow_array::{Array, BooleanArray, RecordBatch};
+use arrow_array::{Array, BooleanArray, RecordBatch, StringArray};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::DataType;
 use axum::Json;
@@ -30,7 +31,7 @@ use spiral::emit::{
 use spiral::expr::{self, Expr};
 use spiral::{Expression, NamedExpression, ScanOptions, Table};
 
-use crate::arrow_util::{column, read_all, row_ids, without};
+use crate::arrow_util::{column, read_all, row_ids, strings, without};
 use crate::log;
 use crate::outcomes::{outcomes, session_outcome};
 use crate::platform::{BRANCH, LIVE};
@@ -44,6 +45,10 @@ const SESSION_MS: i64 = 30 * 60_000;
 /// The most rows of the window a read returns, the newest: at thousands of sessions a window
 /// holds millions. Folds append rows above all earlier row IDs, so they are the last row IDs.
 const MAX_EVENTS: u64 = 200_000;
+/// How much of a prompt a read returns. The app names a session by the first line of its first
+/// prompt, and tells harness context from what the user asked by how a prompt starts; prompts run
+/// to tens of kilobytes, and Cloud Run sends at most 32 MiB in a response.
+const PROMPT_CHARS: usize = 600;
 
 /// A table as JSON columns, timestamps as milliseconds since the epoch.
 pub fn json_columns(batch: &RecordBatch) -> Result<Value> {
@@ -359,7 +364,27 @@ async fn texts(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<RecordB
             ..ScanOptions::default()
         })
         .await?;
-    read_all(scan).await
+    with_prompts_cut(&read_all(scan).await?)
+}
+
+/// `texts` with each prompt cut to its first `PROMPT_CHARS` characters.
+fn with_prompts_cut(texts: &RecordBatch) -> Result<RecordBatch> {
+    let index = texts.schema().index_of("prompt_text")?;
+    let prompts = strings(texts.column(index).as_ref())?;
+    let cut: StringArray = prompts
+        .iter()
+        .map(|prompt| {
+            prompt.map(|prompt| {
+                prompt
+                    .char_indices()
+                    .nth(PROMPT_CHARS)
+                    .map_or(prompt, |(end, _)| &prompt[..end])
+            })
+        })
+        .collect();
+    let mut columns = texts.columns().to_vec();
+    columns[index] = Arc::new(cut);
+    Ok(RecordBatch::try_new(texts.schema(), columns)?)
 }
 
 /// The rows of `rows` observed since `since_ms`.
@@ -518,4 +543,34 @@ pub async fn session_events(
 
 fn arrow_arith_max(ids: &arrow_array::UInt64Array) -> Option<u64> {
     ids.iter().flatten().max()
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_schema::{Field, Schema};
+
+    use super::*;
+
+    #[test]
+    fn prompts_are_cut_at_a_character() {
+        let long = "é".repeat(PROMPT_CHARS + 5);
+        let texts = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "prompt_text",
+                DataType::Utf8,
+                true,
+            )])),
+            vec![Arc::new(StringArray::from(vec![
+                Some(long.as_str()),
+                Some("short"),
+                None,
+            ]))],
+        )
+        .unwrap();
+        let cut = with_prompts_cut(&texts).unwrap();
+        let prompts = cut.column(0).as_string::<i32>();
+        assert_eq!(prompts.value(0).chars().count(), PROMPT_CHARS);
+        assert_eq!(prompts.value(1), "short");
+        assert!(prompts.is_null(2));
+    }
 }

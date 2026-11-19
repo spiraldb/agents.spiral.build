@@ -9,6 +9,12 @@ server {
     # The OAuth callback and a session renewal set several cookies at once.
     proxy_buffer_size 16k;
     proxy_buffers 8 16k;
+    # Cloud Run sends at most 32 MiB in a response; the app's JSON repeats its session IDs and
+    # compresses about tenfold.
+    gzip on;
+    gzip_proxied any;
+    gzip_min_length 1024;
+    gzip_types application/json application/javascript text/css image/svg+xml;
     location = /healthz { access_log off; return 204; }
     location /oauth/ {
         proxy_pass ${AGENT_TRACES_BACKEND_ORIGIN};
@@ -20,6 +26,9 @@ server {
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_read_timeout 120s;
+        # Stream responses through: a response past the buffers would go to a temporary file, and
+        # Cloud Run keeps files in the container's memory.
+        proxy_buffering off;
     }
     location /assets/ {
         try_files $uri =404;
