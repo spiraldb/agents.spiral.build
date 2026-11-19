@@ -8,14 +8,16 @@
 //!   its events put it in, its title and first prompt, and its outcome once it ended.
 //!
 //! Pages read these instead of the rows themselves, so what a page reads grows with the seconds
-//! and sessions it shows, not with the events. Each table resumes after the newest batch it holds,
-//! once its own folds are drained, so the roller rolls every batch into each table once.
+//! and sessions it shows, not with the events. The roller starts after the newest batch folded
+//! when it starts: a restart leaves a gap that passes out of the pages' windows rather than a
+//! backlog to catch up on, and since it only rolls batches folded after it started, it never
+//! rolls a batch twice.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -30,7 +32,7 @@ use crate::engine::{FoldStatus, json_object};
 use crate::insights::is_failure;
 use crate::log;
 use crate::outcomes::{brief, is_session_span};
-use crate::platform::{ACTIVITY, LIVE, SESSIONS, drain, main_head, newest_batch};
+use crate::platform::{ACTIVITY, LIVE, SESSIONS, main_head};
 use crate::reads::{expression, named};
 use crate::role::ingest;
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
@@ -39,10 +41,8 @@ use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 const ROLL_CHECK: Duration = Duration::from_secs(5);
 /// The most batches one read of the live table covers: half a minute at the replay's 10 s
 /// interval. A read decodes every row's output to find failed tools, and the replayer's memory
-/// holds the pool too: at 5,000 sessions a backfill reading 9 batches at a time grew it by 3 GB.
+/// holds the pool too: at 5,000 sessions, reads of 9 batches at a time grew it by 3 GB a minute.
 const BATCHES_PER_READ: i64 = 3;
-/// How far back an empty rollup table starts: two hours of batches, more than any page shows.
-const BACKFILL_BATCHES: i64 = 720;
 /// How much of a prompt a rollup keeps; the app shows a prompt's first line.
 const PROMPT_CHARS: usize = 600;
 /// Slash commands that only operate the harness, unless they pass arguments: as the app's
@@ -551,8 +551,7 @@ async fn read_live(live: &Table, from: i64, to: i64) -> Result<Rolled> {
     roll(&rows, &outcomes)
 }
 
-/// Rolls the batches folds reach into the rollup tables, from where each table left off, until
-/// the task is aborted.
+/// Rolls the batches folds reach after it starts into the rollup tables, until the task is aborted.
 pub async fn run_roller(client: Client, project: String, folds: Arc<Mutex<Option<FoldStatus>>>) {
     // The newest batch each rollup table holds, activity's then sessions': each moves on as soon
     // as a segment of it is stored, so a step that fails part way repeats nothing it stored.
@@ -566,18 +565,20 @@ pub async fn run_roller(client: Client, project: String, folds: Arc<Mutex<Option
         let step = async {
             let mut at = match rolled {
                 Some(at) => at,
-                None => resume(&client, &project, folded).await?,
+                None => {
+                    log!("roller: starts after batch {folded}");
+                    [folded; 2]
+                }
             };
             rolled = Some(at);
-            if folded <= at[0].min(at[1]) {
-                return Ok(());
-            }
-            let head = main_head(&client, &project).await?;
-            let live = head.table(LIVE).await?;
-            let tables = [head.table(ACTIVITY).await?, head.table(SESSIONS).await?];
             while at[0].min(at[1]) < folded {
                 let from = at[0].min(at[1]);
                 let to = folded.min(from + BATCHES_PER_READ);
+                // Fresh handles for each read: the embedded engine appears to keep what a
+                // handle's scans decode for as long as the handle lives.
+                let head = main_head(&client, &project).await?;
+                let live = head.table(LIVE).await?;
+                let tables = [head.table(ACTIVITY).await?, head.table(SESSIONS).await?];
                 let rolled_up = read_live(&live, from, to).await?;
                 for (i, rows) in [&rolled_up.activity, &rolled_up.sessions]
                     .into_iter()
@@ -651,25 +652,6 @@ fn segments(rows: &RecordBatch) -> Result<Vec<Vec<RecordBatch>>> {
     }
     close(segment_start, start, &mut segments)?;
     Ok(segments)
-}
-
-/// Where each rollup table left off: the newest batch it holds once its folds are drained, or,
-/// for an empty table, `BACKFILL_BATCHES` before the newest folded batch.
-async fn resume(client: &Client, project: &str, folded: i64) -> Result<[i64; 2]> {
-    let mut at = Vec::new();
-    for table in [ACTIVITY, SESSIONS] {
-        drain(client, project, table)
-            .await
-            .with_context(|| format!("fold {table} before rolling into it"))?;
-        let head = main_head(client, project).await?;
-        let newest = newest_batch(&head, table).await?;
-        at.push(newest.unwrap_or(folded - BACKFILL_BATCHES));
-    }
-    let [activity, sessions] = at[..] else {
-        return Err(anyhow!("two rollup tables"));
-    };
-    log!("roller: {ACTIVITY} resumes after batch {activity}, {SESSIONS} after {sessions}");
-    Ok([activity, sessions])
 }
 
 /// The rollup tables' names, schemas, sort orders and lookup columns, for `setup`.

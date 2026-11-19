@@ -164,8 +164,9 @@ rows themselves (`backend/src/rollup.rs`):
 
 Whenever folds reach new batches, the roller reads those batches of `observations_live`, a few
 batches at a time, rolls them up and ingests the rollups like any table, whole batches per
-segment. Each rollup table resumes after the newest batch it holds once its own folds are
-drained, so every batch is rolled into each table once; an empty table starts two hours back.
+segment. The roller starts after the newest batch folded when it starts, so it rolls each batch
+once and never catches up: a restart leaves a gap of the minute it was down, which passes out of
+the pages' windows.
 The Live page's flow strip, rates and session field, the Sessions list, a session's header and the
 Insights outcomes read these, so a page's reads grow with the seconds and sessions it shows, not
 with the events: about ten thousand rows a minute at 5,000 sessions become a few hundred cells and
