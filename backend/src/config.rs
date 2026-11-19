@@ -21,6 +21,9 @@ pub struct Platform {
     /// The SPFS endpoint that signs the replayer's storage requests: it runs its Table operations
     /// in its own ScanDAL, in this process.
     pub spfs_url: Url,
+    /// Whether users' and the operator's Table operations also run in this process's ScanDAL
+    /// rather than on the ScanDAL server: for a local stack that runs none.
+    pub read_in_process: bool,
     pub project: String,
     pub source_project: String,
     pub installation_id: Option<String>,
@@ -48,6 +51,7 @@ impl Platform {
             scandal_url: required("AGENT_TRACES_SCANDAL_URL")?,
             spfs_url: Url::parse(&required("AGENT_TRACES_SPFS_URL")?)
                 .context("AGENT_TRACES_SPFS_URL")?,
+            read_in_process: optional("AGENT_TRACES_READ_IN_PROCESS").as_deref() == Some("on"),
             source_project: optional("AGENT_TRACES_SOURCE_PROJECT")
                 .unwrap_or_else(|| project.clone()),
             project,
@@ -89,6 +93,8 @@ pub struct Config {
     pub migrations: Migrations,
     pub bind: String,
     pub run_replayer: bool,
+    /// Whether to serve the app's routes; a backend that only replays serves its readiness alone.
+    pub serve_app: bool,
     pub interval_seconds: f64,
     pub max_batch_rows: usize,
 }
@@ -106,6 +112,12 @@ impl Config {
                 )
             })?;
         let run_replayer = optional("AGENT_TRACES_REPLAYER").as_deref().unwrap_or("on") == "on";
+        let serve_app = optional("AGENT_TRACES_APP").as_deref().unwrap_or("on") == "on";
+        if !run_replayer && !serve_app {
+            bail!(
+                "AGENT_TRACES_REPLAYER and AGENT_TRACES_APP are both off: the backend would do nothing"
+            );
+        }
         if run_replayer && platform.installation().is_err() {
             bail!(
                 "the replayer needs AGENT_TRACES_INSTALLATION_ID and the Application key \
@@ -136,6 +148,7 @@ impl Config {
             migrations,
             bind: optional("AGENT_TRACES_BIND").unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
             run_replayer,
+            serve_app,
             interval_seconds,
             max_batch_rows: optional("AGENT_TRACES_MAX_BATCH_ROWS")
                 .as_deref()

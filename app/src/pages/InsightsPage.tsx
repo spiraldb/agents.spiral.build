@@ -5,8 +5,6 @@ import { Icon } from "../components/Icon.tsx";
 import { MeterList, type Meter } from "../components/MeterList.tsx";
 import { RANGES, rangeByKey } from "../components/TimeControls.tsx";
 import { loadInsights, type Insights } from "../data/insights.ts";
-import { useLive } from "../data/live.tsx";
-import type { Session } from "../data/liveStore.ts";
 import { compact, modelName, repoName } from "../format.ts";
 
 /** The range the page reads unless its URL names another. */
@@ -22,7 +20,6 @@ const PUSHBACK: Record<string, string> = {
 const percent = (part: number, whole: number) => `${whole ? Math.round((part / whole) * 100) : 0}%`;
 
 export function InsightsPage() {
-  const live = useLive();
   const [params, setParams] = useSearchParams();
   const range = params.get("range") ? rangeByKey(params.get("range")) : DEFAULT_RANGE;
   const [insights, setInsights] = useState<Insights>();
@@ -40,7 +37,7 @@ export function InsightsPage() {
     return () => controller.abort();
   }, [range]);
 
-  const outcomes = useMemo(() => outcomeMeters(live.sessions, live.subagents), [live.sessions, live.subagents]);
+  const outcomes = useMemo(() => outcomeMeters(insights?.outcomes), [insights]);
 
   return (
     <div className="at-page">
@@ -49,7 +46,7 @@ export function InsightsPage() {
           <h1 className="a-title">Insights</h1>
           <p className="app-title-meta">
             What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the past{" "}
-            {range.span}, counted inside Spiral's scan; outcomes cover every session that has ended.
+            {range.span}, counted inside Spiral's scan; outcomes cover the sessions that ended in it.
           </p>
         </div>
         <label className="app-select at-filter at-insights-range">
@@ -67,8 +64,7 @@ export function InsightsPage() {
         <div>
           <h2 className="a-section">Outcomes</h2>
           <p className="at-section-copy">
-            SWE-chat's success score, out of 100, for the {compact(outcomes.ended)} sessions that have ended, across every replay
-            pass. The average is {Math.round(outcomes.mean)}.
+            SWE-chat's success score, out of 100, for the {compact(outcomes.ended)} sessions that ended in the past {range.span}. The average is {Math.round(outcomes.mean)}.
           </p>
         </div>
         <div className="at-insight-grid">
@@ -234,12 +230,12 @@ function shortPath(path: string): string {
   return parts.length > 3 ? `…/${parts.slice(-3).join("/")}` : path;
 }
 
-/** Outcome meters from the sessions in the store; only ended sessions have an outcome. */
-function outcomeMeters(sessions: readonly Session[], subagents: ReadonlyMap<string, readonly Session[]>) {
-  const ended = sessions.filter((s) => !s.parentId && s.outcome?.success !== undefined);
-  const score = (s: Session) => s.outcome!.success!;
-  const mean = (group: readonly Session[]) => (group.length ? group.reduce((sum, s) => sum + score(s), 0) / group.length : 0);
-  const averages = (groups: Map<string, Session[]>, limit: number): Meter[] =>
+/** Outcome meters from the window's ended sessions, as the rollups report them. */
+function outcomeMeters(outcomes: Insights["outcomes"] | undefined) {
+  type Ended = Insights["outcomes"]["ended"][number];
+  const ended = outcomes?.ended ?? [];
+  const mean = (group: readonly Ended[]) => (group.length ? group.reduce((sum, s) => sum + s.success, 0) / group.length : 0);
+  const averages = (groups: Map<string, Ended[]>, limit: number): Meter[] =>
     [...groups]
       .filter(([, group]) => group.length > 0)
       .sort((a, b) => b[1].length - a[1].length)
@@ -250,8 +246,8 @@ function outcomeMeters(sessions: readonly Session[], subagents: ReadonlyMap<stri
         value: mean(group),
         figure: `${Math.round(mean(group))}, ${compact(group.length)} sessions`,
       }));
-  const groupBy = (key: (s: Session) => string | undefined) => {
-    const groups = new Map<string, Session[]>();
+  const groupBy = (key: (s: Ended) => string | undefined) => {
+    const groups = new Map<string, Ended[]>();
     for (const s of ended) {
       const k = key(s);
       if (k) groups.set(k, [...(groups.get(k) ?? []), s]);
@@ -260,21 +256,16 @@ function outcomeMeters(sessions: readonly Session[], subagents: ReadonlyMap<stri
   };
 
   const bands: Meter[] = [80, 60, 40, 20, 0].map((low) => {
-    const count = ended.filter((s) => score(s) >= low && (low === 80 || score(s) < low + 20)).length;
+    const count = ended.filter((s) => s.success >= low && (low === 80 || s.success < low + 20)).length;
     return { key: String(low), label: low === 80 ? "80 to 100" : `${low} to ${low + 19}`, value: count, figure: `${compact(count)}, ${percent(count, ended.length)}` };
   });
-  const types = new Map<string, number>();
-  for (const s of sessions) if (s.parentId) types.set(s.agentType ?? "Unknown", (types.get(s.agentType ?? "Unknown") ?? 0) + 1);
   return {
     ended: ended.length,
     mean: mean(ended),
     bands,
-    personas: averages(groupBy((s) => s.outcome?.persona), 6),
-    subagents: averages(groupBy((s) => (subagents.has(s.id) ? "Used subagents" : "No subagents")), 2),
-    models: averages(groupBy((s) => modelName(s.model)), 6),
-    subagentTypes: [...types]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10)
-      .map(([type, count]) => ({ key: type, label: type, value: count, figure: compact(count) })),
+    personas: averages(groupBy((s) => s.persona ?? undefined), 6),
+    subagents: averages(groupBy((s) => (s.usedSubagents ? "Used subagents" : "No subagents")), 2),
+    models: averages(groupBy((s) => modelName(s.model ?? undefined)), 6),
+    subagentTypes: (outcomes?.subagentTypes ?? []).map(({ type, count }) => ({ key: type, label: type, value: count, figure: compact(count) })),
   };
 }

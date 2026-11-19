@@ -4,7 +4,7 @@ import { Link, useSearchParams } from "react-router-dom";
 import { Icon } from "../components/Icon.tsx";
 import { SubagentTag } from "../components/Subagents.tsx";
 import { search, type SearchMatch } from "../data/insights.ts";
-import { useLive } from "../data/live.tsx";
+import type { Session } from "../data/liveStore.ts";
 import { clock } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 
@@ -21,12 +21,12 @@ const DEFAULT_WINDOW = WINDOWS[1];
  * and patterns. Spiral's scan filters the rows; the newest matches come back.
  */
 export function SearchPage() {
-  const live = useLive();
   const [params, setParams] = useSearchParams();
   const query = params.get("q") ?? "";
   const reach = WINDOWS.find((w) => w.key === params.get("window")) ?? DEFAULT_WINDOW;
   const [draft, setDraft] = useState(query);
   const [matches, setMatches] = useState<SearchMatch[]>();
+  const [sessions, setSessions] = useState<Map<string, Session>>(new Map());
   const [error, setError] = useState<string>();
   const [searching, setSearching] = useState(false);
 
@@ -42,7 +42,12 @@ export function SearchPage() {
     const controller = new AbortController();
     setSearching(true);
     search(query, Date.now() - reach.ms, controller.signal)
-      .then(setMatches, (e: unknown) => !controller.signal.aborted && setError(e instanceof Error ? e.message : String(e)))
+      .then(
+        (found) => {
+          setMatches(found.matches);
+          setSessions(found.sessions);
+        },
+        (e: unknown) => !controller.signal.aborted && setError(e instanceof Error ? e.message : String(e)))
       .finally(() => !controller.signal.aborted && setSearching(false));
     return () => controller.abort();
   }, [query, reach]);
@@ -104,7 +109,7 @@ export function SearchPage() {
           {matches.length > 0 && (
             <ol className="at-list at-matches">
               {matches.map((m, i) => {
-                const session = m.sessionId ? live.byId.get(m.sessionId) : undefined;
+                const session = m.sessionId ? sessions.get(m.sessionId) : undefined;
                 return (
                   <li key={`${m.sessionId}:${m.at}:${i}`}>
                     <time>{clock(m.at)}</time>

@@ -29,6 +29,10 @@ pub const SOURCE: &str = "observations_by_arrival";
 pub const POOL: &str = "observations_pool";
 /// The table the replayer ingests into.
 pub const LIVE: &str = "observations_live";
+/// Per batch, second and kind of event, the events and tokens of `LIVE` (see `rollup`).
+pub const ACTIVITY: &str = "activity_rollup";
+/// Per batch and session, what `LIVE` holds of each session (see `rollup`).
+pub const SESSIONS: &str = "session_rollup";
 /// Folds append only to `main`.
 pub const BRANCH: &str = "main";
 
@@ -84,10 +88,18 @@ async fn as_installation(platform: &Platform, builder: ClientBuilder) -> Result<
 
 /// A client with a fixed bearer token, and nothing else.
 pub fn bearer_client(platform: &Platform, token: &str) -> Result<Client> {
-    Ok(Client::builder()
+    let builder = if platform.read_in_process {
+        Client::builder().embedded_scandal(ScandalConfig {
+            spfs_endpoint: Some(platform.spfs_url.clone()),
+            provider_roots: true,
+            ..ScandalConfig::default()
+        })
+    } else {
+        Client::builder().scandal_url(&platform.scandal_url)
+    };
+    Ok(builder
         .api_url(&platform.api_url)
         .auth_url(&platform.auth_url)
-        .scandal_url(&platform.scandal_url)
         .bearer_token(token)
         .build()?)
 }
@@ -261,9 +273,9 @@ pub async fn folded_since(head: &BranchHead, from: u64) -> Result<(Option<i64>, 
     Ok((batch, Some(newest_row)))
 }
 
-/// The newest `batch_seq` in the folded table, or None when it holds no rows.
-pub async fn newest_batch(head: &BranchHead) -> Result<Option<i64>> {
-    let table = head.table(LIVE).await?;
+/// The newest `batch_seq` in folded `table`, or None when it holds no rows.
+pub async fn newest_batch(head: &BranchHead, table: &str) -> Result<Option<i64>> {
+    let table = head.table(table).await?;
     let scan = table
         .scan(ScanOptions {
             columns: Some(vec!["batch_seq".to_owned()]),

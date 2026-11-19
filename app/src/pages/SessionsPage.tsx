@@ -1,50 +1,58 @@
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { Icon } from "../components/Icon.tsx";
 import { SuccessScore } from "../components/Outcome.tsx";
 import { SubagentTag } from "../components/Subagents.tsx";
-import { useLive, useNow } from "../data/live.tsx";
-import type { Session } from "../data/liveStore.ts";
+import { RANGES } from "../components/TimeControls.tsx";
+import { useNow } from "../data/live.tsx";
+import { fromWire, type Session, type WireSession } from "../data/liveStore.ts";
+import { pollLoop } from "../data/poll.ts";
 import { ago, compact, duration, harnessKey, modelName, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
+import { api } from "../spiral/session.ts";
 
-const PAGE = 300;
 const COLUMNS = 11;
-/** The most values a filter offers, most sessions first. */
-const MAX_OPTIONS = 100;
-/** The agent a session ran in, as the agent filter names it. */
-const agentOf = (s: Session) => s.harness ?? "Unknown";
+/** How often the list reads again while it is open. */
+const REFRESH_MS = 10_000;
+/** How long the search waits for typing to pause before it reads. */
+const TYPING_MS = 300;
+/** The windows the list covers; an hour unless the URL asks for another. */
+const WINDOWS = RANGES;
+const DEFAULT_WINDOW = WINDOWS[WINDOWS.length - 1];
 
 /** Filters that pick one value of a session's field; each keeps its value in the URL as `param`. */
 const FACETS = [
-  { param: "repo", all: "All repositories", label: "Repository", value: (s: Session) => repoName(s.repo) },
-  { param: "user", all: "All users", label: "User", value: (s: Session) => s.user },
-  { param: "model", all: "All models", label: "Model", value: (s: Session) => modelName(s.model) },
-  { param: "persona", all: "All personas", label: "User persona", value: (s: Session) => s.outcome?.persona },
+  { param: "repo", all: "All repositories", label: "Repository", show: repoName },
+  { param: "user", all: "All users", label: "User", show: (v: string) => v },
+  { param: "model", all: "All models", label: "Model", show: modelName },
+  { param: "persona", all: "All personas", label: "User persona", show: (v: string) => v },
 ] as const;
 
 /** What a session came to, as the outcome filter offers it. */
-const OUTCOMES: readonly { key: string; label: string; test: (s: Session) => boolean }[] = [
-  { key: "", label: "Any outcome", test: () => true },
-  { key: "working", label: "Still working", test: (s) => !s.outcome },
-  { key: "ended", label: "Ended", test: (s) => s.outcome !== undefined },
-  { key: "high", label: "Success 80 or more", test: (s) => (s.outcome?.success ?? -1) >= 80 },
-  { key: "low", label: "Success under 50", test: (s) => s.outcome?.success !== undefined && s.outcome.success < 50 },
-];
+const OUTCOMES = [
+  { key: "", label: "Any outcome" },
+  { key: "working", label: "Still working" },
+  { key: "ended", label: "Ended" },
+  { key: "high", label: "Success 80 or more" },
+  { key: "low", label: "Success under 50" },
+] as const;
 
-/** A filter's values among `sessions`, most sessions first. */
-function optionsOf(sessions: readonly Session[], value: (s: Session) => string | undefined): string[] {
-  const counts = new Map<string, number>();
-  for (const s of sessions) {
-    const v = value(s);
-    if (v) counts.set(v, (counts.get(v) ?? 0) + 1);
-  }
-  return [...counts].sort((a, b) => b[1] - a[1]).slice(0, MAX_OPTIONS).map(([v]) => v);
+/** What `/api/sessions` returns: one page of the matching sessions, and each filter's values. */
+interface SessionList {
+  sessions: number;
+  subagents: number;
+  matching: number;
+  offset: number;
+  page: number;
+  rows: { session: WireSession; subagents: WireSession[]; isOpen: boolean }[];
+  /** Each filter's values among the window's sessions, as `[value, sessions]`, most first. */
+  facets: Record<string, [string, number][]>;
 }
 
+type Row = { session: Session; subagents: Session[]; isOpen: boolean };
+
 export function SessionsPage() {
-  const live = useLive();
   const now = useNow(5_000);
   const navigate = useNavigate();
   // Filters live in the URL, so a filtered list can be shared and survives a reload.
@@ -56,16 +64,20 @@ export function SessionsPage() {
         const next = new URLSearchParams(prev);
         if (value) next.set(name, value);
         else next.delete(name);
+        if (name !== "offset") next.delete("offset");
         return next;
       },
       { replace: true },
     );
   const query = param("q");
   const agent = param("agent");
-  const outcome = OUTCOMES.find((o) => o.key === param("outcome")) ?? OUTCOMES[0];
+  const outcome = param("outcome");
   const withSubagents = param("subagents") === "1";
-  const filtering = [...params.keys()].some((name) => name !== "q");
+  const reach = WINDOWS.find((w) => w.key === param("window")) ?? DEFAULT_WINDOW;
+  const filtering = [...params.keys()].some((name) => !["q", "window", "offset"].includes(name));
 
+  const [list, setList] = useState<{ rows: Row[]; body: SessionList }>();
+  const [error, setError] = useState<string>();
   const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
   const open = (id: string) => navigate(`/sessions/${encodeURIComponent(id)}`);
   const toggle = (id: string) =>
@@ -75,37 +87,55 @@ export function SessionsPage() {
       return next;
     });
 
-  const roots = useMemo(() => live.sessions.filter((s) => !s.parentId), [live.sessions]);
-  const agents = useMemo(() => optionsOf(roots, agentOf), [roots]);
-  const facets = useMemo(() => FACETS.map((facet) => ({ ...facet, options: optionsOf(roots, facet.value) })), [roots]);
+  // The server filters, sorts and pages the window's sessions; the list reads its page again
+  // every REFRESH_MS, and at once, after typing pauses, when a filter changes.
+  const request = new URLSearchParams(params);
+  request.delete("window");
+  const requestKey = `${request}|${reach.ms}`;
+  useEffect(() => {
+    let cancelled = false;
+    let stop: (() => void) | undefined;
+    const timer = setTimeout(() => {
+      stop = pollLoop(
+        async () => {
+          const search = new URLSearchParams(requestKey.split("|")[0]);
+          search.set("since_ms", String(Date.now() - reach.ms));
+          try {
+            const body = await api<SessionList>(`/api/sessions?${search}`);
+            if (cancelled) return;
+            setError(undefined);
+            setList({
+              body,
+              rows: body.rows.map((r) => ({ session: fromWire(r.session), subagents: r.subagents.map(fromWire), isOpen: r.isOpen })),
+            });
+          } catch (e) {
+            if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+            throw e;
+          }
+        },
+        { minIntervalMs: REFRESH_MS },
+      );
+    }, TYPING_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+      stop?.();
+    };
+  }, [requestKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Subagents list under the session that started them. A search that matches a subagent shows
-  // its parent, opened.
-  const matching = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    const matches = (s: Session) => [sessionTitle(s), s.repo, s.model, s.id, s.agentType, s.user].some((v) => v?.toLowerCase().includes(q));
-    const chosen = FACETS.map((facet) => [facet.value, params.get(facet.param)] as const).filter(([, v]) => v);
-    const rows: { session: Session; subagents: readonly Session[]; isOpen: boolean }[] = [];
-    for (const s of roots) {
-      if (agent && agentOf(s) !== agent) continue;
-      if (!chosen.every(([value, wanted]) => value(s) === wanted) || !outcome.test(s)) continue;
-      const subagents = live.subagents.get(s.id) ?? [];
-      if (withSubagents && subagents.length === 0) continue;
-      const subagentMatches = q !== "" && subagents.some(matches);
-      if (q && !matches(s) && !subagentMatches) continue;
-      rows.push({ session: s, subagents, isOpen: subagentMatches || opened.has(s.id) });
-    }
-    return rows;
-  }, [roots, live.subagents, query, agent, params, outcome, withSubagents, opened]);
-  const subagentCount = live.sessions.length - roots.length;
+  const body = list?.body;
+  const rows = list?.rows ?? [];
+  const agents = body?.facets.agent ?? [];
+  const shownTo = body ? Math.min(body.matching, body.offset + body.rows.length) : 0;
 
   return (
     <div className="at-page">
       <header className="at-page-head">
         <h1 className="a-title">Sessions</h1>
         <p className="app-title-meta">
-          {compact(roots.length)} recent sessions, newest activity first, with {compact(subagentCount)} subagents listed under the
-          sessions that started them. Each replays a recorded SWE-chat session under a new ID.
+          {body
+            ? `${compact(body.sessions)} sessions active in the past ${reach.span}, newest activity first, with ${compact(body.subagents)} subagents listed under the sessions that started them. Each replays a recorded SWE-chat session under a new ID.`
+            : `Reading the sessions of the past ${reach.span}…`}
         </p>
       </header>
 
@@ -122,7 +152,7 @@ export function SessionsPage() {
             />
           </label>
           <div className="at-pills" role="radiogroup" aria-label="Agent">
-            {["", ...agents].map((h) => (
+            {["", ...agents.map(([value]) => value)].map((h) => (
               <button
                 key={h}
                 type="button"
@@ -137,13 +167,22 @@ export function SessionsPage() {
           </div>
         </div>
         <div className="at-filter-row" role="group" aria-label="Filters">
-          {facets.map((facet) => (
+          <label className="app-select at-filter">
+            <span className="sr-only">Window</span>
+            <select className="app-input" value={reach.key} onChange={(e) => setParam("window", e.target.value === DEFAULT_WINDOW.key ? "" : e.target.value)}>
+              {WINDOWS.map((w) => (
+                <option key={w.key} value={w.key}>{w.label}</option>
+              ))}
+            </select>
+            <Icon name="expand_more" className="app-icon-sm" />
+          </label>
+          {FACETS.map((facet) => (
             <label key={facet.param} className="app-select at-filter">
               <span className="sr-only">{facet.label}</span>
               <select className="app-input" value={param(facet.param)} onChange={(e) => setParam(facet.param, e.target.value)}>
                 <option value="">{facet.all}</option>
-                {facet.options.map((option) => (
-                  <option key={option} value={option}>{option}</option>
+                {(body?.facets[facet.param] ?? []).map(([value, count]) => (
+                  <option key={value} value={value}>{`${facet.show(value) ?? value} (${compact(count)})`}</option>
                 ))}
               </select>
               <Icon name="expand_more" className="app-icon-sm" />
@@ -151,7 +190,7 @@ export function SessionsPage() {
           ))}
           <label className="app-select at-filter">
             <span className="sr-only">Outcome</span>
-            <select className="app-input" value={outcome.key} onChange={(e) => setParam("outcome", e.target.value)}>
+            <select className="app-input" value={outcome} onChange={(e) => setParam("outcome", e.target.value)}>
               {OUTCOMES.map((o) => (
                 <option key={o.key} value={o.key}>{o.label}</option>
               ))}
@@ -172,9 +211,12 @@ export function SessionsPage() {
               <span className="text-box-cap">Clear filters</span>
             </button>
           )}
-          <p className="at-note at-filter-count">{matching.length === roots.length ? "" : `${compact(matching.length)} of ${compact(roots.length)} sessions`}</p>
+          <p className="at-note at-filter-count">
+            {body && body.matching !== body.sessions ? `${compact(body.matching)} of ${compact(body.sessions)} sessions` : ""}
+          </p>
         </div>
       </div>
+      {error && <p className="at-error">Reading the sessions failed: {error}</p>}
 
       <div className="at-table-scroll">
         <table className="app-table at-sessions">
@@ -194,62 +236,87 @@ export function SessionsPage() {
             </tr>
           </thead>
           <tbody>
-            {matching.slice(0, PAGE).map(({ session: s, subagents, isOpen }) => (
-              <Fragment key={s.id}>
-                <tr tabIndex={0} onClick={() => open(s.id)} onKeyDown={(e) => e.key === "Enter" && open(s.id)}>
-                  <td className="is-name">
-                    <div className="at-title-line">
-                      {subagents.length > 0 ? (
-                        <button
-                          type="button"
-                          className="at-subagent-toggle"
-                          aria-expanded={isOpen}
-                          aria-label={`${isOpen ? "Hide" : "Show"} ${subagents.length === 1 ? "its subagent" : `its ${subagents.length} subagents`}`}
-                          title={subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggle(s.id);
-                          }}
-                          onKeyDown={(e) => e.stopPropagation()}
-                        >
-                          <Icon name="expand_more" className="app-icon-sm" />
-                          {subagents.length}
-                        </button>
-                      ) : (
-                        <span className="at-subagent-toggle is-empty" aria-hidden="true" />
-                      )}
-                      <span className="at-title-text">{sessionTitle(s)}</span>
-                    </div>
-                  </td>
-                  <SessionCells session={s} now={now} />
-                </tr>
-                {isOpen &&
-                  subagents.map((child) => (
-                    <tr key={child.id} className="at-subagent-row" tabIndex={0} onClick={() => open(child.id)}
-                      onKeyDown={(e) => e.key === "Enter" && open(child.id)}>
-                      <td className="is-name">
-                        <div className="at-title-line">
-                          <SubagentTag session={child} />
-                          <span className="at-title-text">{sessionTitle(child)}</span>
-                        </div>
-                      </td>
-                      <SessionCells session={child} now={now} />
-                    </tr>
-                  ))}
-              </Fragment>
-            ))}
-            {matching.length === 0 && live.status === "live" && (
+            {rows.map(({ session: s, subagents, isOpen: matched }) => {
+              const isOpen = matched || opened.has(s.id);
+              return (
+                <Fragment key={s.id}>
+                  <tr tabIndex={0} onClick={() => open(s.id)} onKeyDown={(e) => e.key === "Enter" && open(s.id)}>
+                    <td className="is-name">
+                      <div className="at-title-line">
+                        {subagents.length > 0 ? (
+                          <button
+                            type="button"
+                            className="at-subagent-toggle"
+                            aria-expanded={isOpen}
+                            aria-label={`${isOpen ? "Hide" : "Show"} ${subagents.length === 1 ? "its subagent" : `its ${subagents.length} subagents`}`}
+                            title={subagents.length === 1 ? "1 subagent" : `${subagents.length} subagents`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggle(s.id);
+                            }}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            <Icon name="expand_more" className="app-icon-sm" />
+                            {subagents.length}
+                          </button>
+                        ) : (
+                          <span className="at-subagent-toggle is-empty" aria-hidden="true" />
+                        )}
+                        <span className="at-title-text">{sessionTitle(s)}</span>
+                      </div>
+                    </td>
+                    <SessionCells session={s} now={now} />
+                  </tr>
+                  {isOpen &&
+                    subagents.map((child) => (
+                      <tr key={child.id} className="at-subagent-row" tabIndex={0} onClick={() => open(child.id)}
+                        onKeyDown={(e) => e.key === "Enter" && open(child.id)}>
+                        <td className="is-name">
+                          <div className="at-title-line">
+                            <SubagentTag session={child} />
+                            <span className="at-title-text">{sessionTitle(child)}</span>
+                          </div>
+                        </td>
+                        <SessionCells session={child} now={now} />
+                      </tr>
+                    ))}
+                </Fragment>
+              );
+            })}
+            {body && body.matching === 0 && (
               <tr>
                 <td className="app-table-empty" colSpan={COLUMNS}>
                   <strong>No session matches.</strong>
-                  Clear the search or the filters.
+                  Clear the search or the filters, or widen the window.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
-      {matching.length > PAGE && <p className="app-table-foot">Showing {PAGE} of {compact(matching.length)}. Search to narrow the list.</p>}
+      {body && body.matching > body.page && (
+        <div className="app-table-foot at-pager">
+          <span>
+            Showing {compact(body.offset + 1)} to {compact(shownTo)} of {compact(body.matching)}
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost btn-app btn-sm"
+            disabled={body.offset === 0}
+            onClick={() => setParam("offset", String(Math.max(0, body.offset - body.page)))}
+          >
+            <span className="text-box-cap">Newer</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-ghost btn-app btn-sm"
+            disabled={shownTo >= body.matching}
+            onClick={() => setParam("offset", String(body.offset + body.page))}
+          >
+            <span className="text-box-cap">Older</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 }

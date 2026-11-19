@@ -1,4 +1,5 @@
 import { api } from "../spiral/session.ts";
+import { fromWire, type Session, type WireSession } from "./liveStore.ts";
 
 /** What `/api/insights` reports for the rows observed since a time. */
 export interface Insights {
@@ -8,6 +9,12 @@ export interface Insights {
   bash: { category: string | null; count: number }[];
   prompts: { intent: string | null; pushback: string | null; count: number }[];
   files: { repo: string | null; file: string; reads: number; changes: number }[];
+  /** What the window's sessions came to. */
+  outcomes: {
+    /** Each ended session: its score, user persona, model and whether it started subagents. */
+    ended: { success: number; persona: string | null; model: string | null; usedSubagents: boolean }[];
+    subagentTypes: { type: string; count: number }[];
+  };
 }
 
 export interface SearchMatch {
@@ -21,7 +28,13 @@ export function loadInsights(sinceMs: number, signal?: AbortSignal): Promise<Ins
   return api<Insights>(`/api/insights?since_ms=${Math.floor(sinceMs)}`, { signal });
 }
 
-export async function search(query: string, sinceMs: number, signal?: AbortSignal): Promise<SearchMatch[]> {
+/** The newest matches, and the sessions they are in. */
+export async function search(
+  query: string,
+  sinceMs: number,
+  signal?: AbortSignal,
+): Promise<{ matches: SearchMatch[]; sessions: Map<string, Session> }> {
   const params = new URLSearchParams({ q: query, since_ms: String(Math.floor(sinceMs)) });
-  return (await api<{ matches: SearchMatch[] }>(`/api/search?${params}`, { signal })).matches;
+  const got = await api<{ matches: SearchMatch[]; sessions: Record<string, WireSession> }>(`/api/search?${params}`, { signal });
+  return { matches: got.matches, sessions: new Map(Object.entries(got.sessions ?? {}).map(([id, s]) => [id, fromWire(s)])) };
 }

@@ -105,7 +105,7 @@ function IngestStatus({ project }: { project: string }) {
   return (
     <div className="at-ingest">
       <p className={`app-status ${tone}`} role="status">{line}</p>
-      {live.replayPass !== undefined && <ReplayNote />}
+      {live.status === "live" && <ReplayNote />}
       <p className="at-ingest-project"><span>Project</span>{project}</p>
     </div>
   );

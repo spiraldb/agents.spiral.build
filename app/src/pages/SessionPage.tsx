@@ -4,7 +4,8 @@ import { Link, useParams } from "react-router-dom";
 import { Icon } from "../components/Icon.tsx";
 import { SubagentTag, SubagentTimeline, subagentWork } from "../components/Subagents.tsx";
 import { useLive, useNow } from "../data/live.tsx";
-import type { Session } from "../data/liveStore.ts";
+import { fromWire, type Session, type WireSession } from "../data/liveStore.ts";
+import { pollLoop } from "../data/poll.ts";
 import {
   isConversation,
   isFailure,
@@ -19,6 +20,42 @@ import {
 import { OutcomeCard } from "../components/Outcome.tsx";
 import { ago, compact, duration, harnessKey, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
+import { api } from "../spiral/session.ts";
+
+/** How often an open session reads the rows it gained. */
+const TAIL_MS = 3_000;
+/** How often an open session reads its summary again. */
+const SUMMARY_MS = 5_000;
+
+type Summary = { session?: Session; parent?: Session; subagents: Session[] };
+
+/** A session, its parent and its subagents, as the rollups add them up, read every SUMMARY_MS. */
+function useSummary(id: string): Summary | undefined {
+  const [summary, setSummary] = useState<Summary>();
+  useEffect(() => {
+    setSummary(undefined);
+    let cancelled = false;
+    const stop = pollLoop(
+      async () => {
+        const got = await api<{ session: WireSession | null; parent: WireSession | null; subagents: WireSession[] }>(
+          `/api/sessions/${encodeURIComponent(id)}/summary`,
+        );
+        if (cancelled) return;
+        setSummary({
+          session: got.session ? fromWire(got.session) : undefined,
+          parent: got.parent ? fromWire(got.parent) : undefined,
+          subagents: got.subagents.map(fromWire),
+        });
+      },
+      { minIntervalMs: SUMMARY_MS },
+    );
+    return () => {
+      cancelled = true;
+      stop();
+    };
+  }, [id]);
+  return summary;
+}
 
 type Loaded = { events: TraceEvent[]; through: number | undefined; firstReadMs: number; outcome?: SessionOutcome };
 
@@ -34,7 +71,8 @@ export function SessionPage() {
 export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boolean }) {
   const live = useLive();
   const now = useNow(5_000);
-  const session = live.byId.get(id);
+  const summary = useSummary(id);
+  const session = summary?.session ?? live.byId.get(id);
   const [loaded, setLoaded] = useState<Loaded>();
   const [error, setError] = useState<string>();
   const [showAll, setShowAll] = useState(false);
@@ -56,27 +94,31 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
     // Only a different session restarts the read; growth is handled below.
   }, [id, known]);
 
-  // A live session grows: once a fold appends rows of it that the live view has seen, read only
-  // the session's rows after the last read.
-  const newestRow = live.newestEventRow.get(id);
+  // A live session grows: every TAIL_MS, read only the session's rows after the last read, unless
+  // it has ended.
+  const ended = session?.outcome !== undefined;
   useEffect(() => {
-    if (!loaded || newestRow === undefined || tailing.current) return;
-    if (loaded.through !== undefined && newestRow <= loaded.through) return;
-    tailing.current = true;
-    loadSessionEvents(id, loaded.through)
-      .then(({ events: added, through, outcome }) =>
-        setLoaded(
-          (prev) =>
-            prev && { ...prev, events: bySeq(prev.events.concat(added)), through: through ?? prev.through, outcome: outcome ?? prev.outcome },
-        ),
-      )
-      .catch((e: unknown) => setError(String(e)))
-      .finally(() => (tailing.current = false));
-  }, [id, newestRow, loaded]);
+    if (!loaded || ended) return;
+    const timer = setInterval(() => {
+      if (tailing.current) return;
+      tailing.current = true;
+      loadSessionEvents(id, loaded.through)
+        .then(({ events: added, through, outcome }) =>
+          setLoaded(
+            (prev) =>
+              prev && { ...prev, events: bySeq(prev.events.concat(added)), through: through ?? prev.through, outcome: outcome ?? prev.outcome },
+          ),
+        )
+        .catch((e: unknown) => setError(String(e)))
+        .finally(() => (tailing.current = false));
+    }, TAIL_MS);
+    return () => clearInterval(timer);
+  }, [id, loaded, ended]);
 
   const shown = useMemo(() => (loaded ? steps(loaded.events, showAll ? () => true : isConversation) : []), [loaded, showAll]);
-  const parent = session?.parentId ? live.byId.get(session.parentId) : undefined;
-  const subagents = live.subagents.get(id) ?? [];
+  const parent = summary?.parent ?? (session?.parentId ? live.byId.get(session.parentId) : undefined);
+  const subagents = summary?.subagents ?? live.subagents.get(id) ?? [];
+  const subagentById = useMemo(() => new Map(subagents.map((s) => [s.id, s])), [subagents]);
   const origin = useMemo(() => loaded?.events.reduce<number | undefined>((min, e) => (e.at !== undefined && (min === undefined || e.at < min) ? e.at : min), undefined), [loaded]);
   const end = useMemo(() => loaded?.events.reduce((max, e) => (e.at !== undefined && e.at > max ? e.at : max), origin ?? 0) ?? 0, [loaded, origin]);
   const replay = useReplay(origin === undefined ? 0 : end - origin);
@@ -92,7 +134,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
       <div className="at-page">
         <header className="at-page-head">
           {!isPanel && <Link to="/sessions" className="at-back">← All sessions</Link>}
-          <p className="at-note">{live.status === "live" ? "This session has not been replayed yet." : "Loading sessions…"}</p>
+          <p className="at-note">{summary ? "This session has not been replayed yet." : "Loading the session…"}</p>
         </header>
       </div>
     );
@@ -167,7 +209,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
                   key={step.event.seq}
                   step={step}
                   origin={origin}
-                  subagent={child ? live.byId.get(child) : undefined}
+                  subagent={child ? (subagentById.get(child) ?? live.byId.get(child)) : undefined}
                   rowRef={i === visible.length - 1 ? last : undefined}
                 />
               );

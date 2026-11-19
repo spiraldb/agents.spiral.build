@@ -16,23 +16,31 @@ and lets its operators start, stop and pace the replay.
   local PostgreSQL. It mirrors [o11y.spiral.build](https://github.com/spiraldb/o11y.spiral.build).
 
 ```
-                     one Cloud Run service
+                     Cloud Run service agent-traces (the app)
  browser ──HTTPS──▶ [ web: nginx :8080 ] ──/api/, /oauth/──▶ [ backend :8081 ] ──▶ PostgreSQL
-                                                             │  user's credential: reads, checks
-                                                             └─ installation credential: replayer
+                                                               user's credential: reads, checks
+                     Cloud Run service agent-traces-replayer
+                     [ backend :8081, replayer and roller ] ──▶ PostgreSQL
+                       installation credential
  observations_pool ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ observations_live
+ observations_live ──roller, after each fold──▶ activity_rollup, session_rollup ──▶ the pages
 ```
 
 ## The backend
 
 The backend is a Rust crate on the [Spiral Rust SDK](https://crates.io/crates/spiral-sdk), like
 o11y's. It has three commands: `serve` (the default) runs the HTTP server and the replayer, `setup`
-creates the live table and its Automations, and `status` checks the folded table.
+creates the live table, its rollups and their Automations, and `status` checks the folded table.
+In production the app and the replayer run as two services of the same image: the app's backend
+sets `AGENT_TRACES_REPLAYER=off`, and the replayer's sets `AGENT_TRACES_APP=off` and answers only
+`/api/readiness`, so a page's reads never share the replayer's memory.
 
 The users' reads and the operator commands run their Table operations on a ScanDAL server
 (`AGENT_TRACES_SCANDAL_URL`). The replayer, which reads and writes every row it ingests, runs its
 own ScanDAL in the process: the SDK's `embedded` feature links libspiral, which has SPFS
-(`AGENT_TRACES_SPFS_URL`) sign its storage requests and moves the bytes itself.
+(`AGENT_TRACES_SPFS_URL`) sign its storage requests and moves the bytes itself. A local stack
+without a ScanDAL server sets `AGENT_TRACES_READ_IN_PROCESS=on`, and the users' reads and the
+operator commands run in the process too.
 `deploy/native-runtime.sh` downloads the SDK release's libspiral archive and checks it against the
 checksum the release pins; run it once before building, as CI and the image build do.
 
@@ -50,10 +58,17 @@ Spiral credential in the browser unless the proxy also took over storage resolut
 run the same scans in the backend with the user's credential, on one pinned table version each,
 and return JSON columns:
 
-- `GET /api/live/rows?after=&version=&since_ms=`: what `observations_live` gained after a row ID,
-  unless its version is unchanged: one aggregate per session, the prompt and title rows, and the
-  newest 200,000 rows, all of rows observed since `since_ms`: the table holds every session the
-  replay ever played, and a session that began before then brings only its later rows;
+- `GET /api/live?since_ms=&after_activity=&after_sessions=`: what the rollups gained after each
+  cursor: events and tokens per second and kind since `since_ms`, and each session's counts,
+  state, title, first prompt and outcome added up. A first read takes the window's activity and
+  the sessions active in the last five minutes. What it sends grows with the window and the
+  sessions on screen, never with the events;
+- `GET /api/live/ticks?ids=&since_ms=&after=`: the events of up to 20 followed sessions and their
+  subagents in `observations_live`, from a row ID on, for the session lanes;
+- `GET /api/sessions?since_ms=&q=&agent=&repo=&user=&model=&persona=&outcome=&subagents=&offset=`:
+  the sessions active in a window, filtered, newest activity first, one page of 300 with their
+  subagents, and each filter's values;
+- `GET /api/sessions/{id}/summary`: a session, its parent and its subagents, added up;
 - `GET /api/sessions/{id}/events?after=`: one session's rows, found through the bloom filter, and
   the session's outcome once it has ended;
 - `GET /api/insights?since_ms=`: tool calls and failures per tool, Bash commands by kind, prompts
@@ -63,9 +78,10 @@ and return JSON columns:
 - `GET /api/search?q=&since_ms=`: the newest prompts and tool calls whose text contains `q`,
   matched by `spql.str.contains` in the scan.
 
-`/api/live/rows` also returns the outcome of each session that ended: SWE-chat writes a
-`session` span when a session ends, with its success score, the user's persona and the agent's
-share of the committed lines in `attributes`.
+Sessions carry the outcome of each session that ended: SWE-chat writes a `session` span when a
+session ends, with its success score, the user's persona and the agent's share of the committed
+lines in `attributes`, which the roller reads. `/api/insights` adds the window's outcomes, and
+`/api/search` the sessions its matches are in.
 
 **Controls.** `GET /api/replayer` returns the settings and status: running or stopped, how many
 sessions replay at once (`activeSessions`), whether a backend holds the replay, the last batch,
@@ -134,6 +150,27 @@ caught up, and logs how far behind it is. `observations_live` holds the source's
 `replay_pass`, `source_session_id`, the `batch_seq` that ingested the row, `repo_id`,
 `prompt_text` and `ai_title`. It is sorted by `session_id`, `observed_time`, and keeps a bloom
 filter on `session_id`.
+
+## Rollups
+
+The pages read two small tables the replayer's roller appends after each fold, instead of the
+rows themselves (`backend/src/rollup.rs`):
+
+- `activity_rollup`: per batch, second and kind of event (prompt, thinking, reply, tool call, tool
+  result, tool failure, other), how many events and tokens came;
+- `session_rollup`: per batch and session, its counts, first and last event, its latest state,
+  first prompt and newest title, and its outcome once it ended. State, prompt and title lead with
+  the time they came, so an aggregate's max and min find the latest and the first.
+
+Whenever folds reach new batches, the roller reads those batches of `observations_live`, a few
+batches at a time, rolls them up and ingests the rollups like any table, whole batches per
+segment. Each rollup table resumes after the newest batch it holds once its own folds are
+drained, so every batch is rolled into each table once; an empty table starts two hours back.
+The Live page's flow strip, rates and session field, the Sessions list, a session's header and the
+Insights outcomes read these, so a page's reads grow with the seconds and sessions it shows, not
+with the events: about ten thousand rows a minute at 5,000 sessions become a few hundred cells and
+one row per session and batch. `setup` creates both tables, sorted (`session_rollup` by session,
+with a bloom filter), and their fold and maintenance Automations.
 
 ## Writing through ingest and folds
 
@@ -286,5 +323,5 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
   `provided_model_name`: aggregates offer min and max, not the most common value.
 - Unlike o11y, tabs do not coordinate session renewal through Web Locks: two tabs renewing at
   once can each redeem the same rotating refresh grant, and the loser signs in again.
-- The replayer needs CPU between requests and one instance that stays up (the Cloud Run service
-  disables CPU throttling and keeps one minimum instance).
+- The replayer needs CPU between requests and one instance that stays up: its Cloud Run service
+  disables CPU throttling and keeps one instance.

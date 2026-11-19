@@ -25,9 +25,11 @@ use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::db::Store;
 use crate::insights;
+use crate::live;
 use crate::log;
 use crate::reads;
 use crate::role::ReplayerRole;
+use crate::sessions;
 
 /// An HTTP error with the `detail` the app shows.
 #[derive(Debug)]
@@ -122,7 +124,16 @@ async fn no_store(request: Request, next: Next) -> Response {
     response
 }
 
+/// The app's routes, or, for a backend that only replays, its readiness alone: a replayer runs as
+/// its own service, which answers nothing else.
 pub fn router(state: AppState) -> Router {
+    if !state.config.serve_app {
+        return Router::new()
+            .route("/api/readiness", get(readiness))
+            .fallback(|| async { ApiError::new(404, "Not Found") })
+            .layer(middleware::from_fn(no_store))
+            .with_state(state);
+    }
     Router::new()
         .route("/oauth/cookie/login", post(auth::login))
         .route("/oauth/callback", get(auth::callback))
@@ -130,7 +141,10 @@ pub fn router(state: AppState) -> Router {
             "/api/browser/session",
             get(auth::session).delete(auth::logout),
         )
-        .route("/api/live/rows", get(reads::live_rows))
+        .route("/api/live", get(live::poll))
+        .route("/api/live/ticks", get(live::ticks))
+        .route("/api/sessions", get(sessions::list))
+        .route("/api/sessions/{session_id}/summary", get(sessions::summary))
         .route("/api/insights", get(insights::insights))
         .route("/api/search", get(insights::search))
         .route(
@@ -165,7 +179,8 @@ async fn shutdown_signal() {
     let _ = interrupt.await;
 }
 
-/// Serve the app's routes and, unless it is off, run the replayer role beside them.
+/// Serve the app's routes unless `AGENT_TRACES_APP` is off, and run the replayer role beside them
+/// unless `AGENT_TRACES_REPLAYER` is: in production each runs in a service of its own.
 pub async fn serve(config: Config) -> Result<()> {
     let store = Store::new(&config.database_url)?;
     store

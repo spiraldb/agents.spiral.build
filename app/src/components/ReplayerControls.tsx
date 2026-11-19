@@ -44,11 +44,12 @@ function nearestStop(target: number): number {
 const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.round(rate)));
 
 /**
- * The replayer's status, and for users who can write the live table, a Start/Stop button and a
- * slider for how many sessions replay at once. A change applies at once: more sessions join part
- * way through, and fewer end those that joined last.
+ * The scoreboard of the system under test: sessions asked for and playing, rows ingested a second,
+ * how far folds trail ingest, and how long this page's own read takes. For users who can write the
+ * live table, a Start/Stop button and a slider for how many sessions replay at once; a change
+ * applies at once: more sessions join part way through, and fewer end those that joined last.
  */
-export function ReplayerControls() {
+export function ReplayerControls({ playing, readMs }: { playing?: number; readMs?: number }) {
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
   /** A number the slider rests on that is not saved yet. */
@@ -117,18 +118,8 @@ export function ReplayerControls() {
       <div className="at-replayer-status">
         <h2 className="a-section">Replayer</h2>
         <p className="at-section-copy">
-          <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>{" "}
-          {perSecond(replayer.rowsPerSecond.lastMinute)} rows/s over the last minute,{" "}
-          {perSecond(replayer.rowsPerSecond.last15Minutes)} over the last 15 minutes
-          {last && <>; the last batch {ago(last.ingestedAt, now)}</>}.
-          {fold && now - fold.measuredAt < FOLD_STALE_MS && (
-            <>
-              {" "}
-              {fold.waitingBatches === 0
-                ? "Folds have reached every ingested batch."
-                : `Folds trail ingest by ${duration(fold.lagMs)}, ${fold.waitingBatches} ${fold.waitingBatches === 1 ? "batch" : "batches"} waiting.`}
-            </>
-          )}
+          <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>
+          {last && <> The last batch was ingested {ago(last.ingestedAt, now)}.</>}
         </p>
       </div>
       {replayer.canChange ? (
@@ -164,6 +155,46 @@ export function ReplayerControls() {
           can change it.
         </p>
       )}
+      <dl className="at-scoreboard">
+        <div>
+          <dt>Sessions</dt>
+          <dd>
+            {playing === undefined ? "–" : compact(playing)} <small>playing of {compact(replayer.activeSessions)}</small>
+          </dd>
+        </div>
+        <div>
+          <dt>Ingest</dt>
+          <dd>
+            {perSecond(replayer.rowsPerSecond.lastMinute)} <small>rows/s, last minute</small>
+          </dd>
+        </div>
+        <div>
+          <dt>Ingest, 15 minutes</dt>
+          <dd>
+            {perSecond(replayer.rowsPerSecond.last15Minutes)} <small>rows/s</small>
+          </dd>
+        </div>
+        <div>
+          <dt>Freshness</dt>
+          <dd>
+            {fold && now - fold.measuredAt < FOLD_STALE_MS ? (
+              fold.waitingBatches === 0 ? (
+                "Caught up"
+              ) : (
+                <>
+                  {duration(fold.lagMs)} <small>folds trail ingest</small>
+                </>
+              )
+            ) : (
+              "–"
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>This page's read</dt>
+          <dd>{readMs === undefined ? "–" : readMs < 1_000 ? `${Math.round(readMs)} ms` : `${(readMs / 1_000).toFixed(1)} s`}</dd>
+        </div>
+      </dl>
       {error && <p className="at-error at-replayer-error">{error}</p>}
     </section>
   );

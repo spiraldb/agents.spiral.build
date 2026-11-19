@@ -32,6 +32,7 @@ use crate::log;
 use crate::platform::{
     BRANCH, LIVE, POOL, drain, embedded_installation_client, folded_since, main_head, newest_batch,
 };
+use crate::rollup::run_roller;
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 
 const RETRY: Duration = Duration::from_secs(30);
@@ -109,7 +110,10 @@ async fn watch_folds(
 
 /// Ingest `batches` as one segment, retrying with the same rows after an error: the handle's
 /// writer then stores them once.
-async fn ingest(table: &Table, batches: &[RecordBatch]) -> Result<spiral::scandal::api::Segment> {
+pub(crate) async fn ingest(
+    table: &Table,
+    batches: &[RecordBatch],
+) -> Result<spiral::scandal::api::Segment> {
     let schema = batches
         .first()
         .ok_or_else(|| anyhow!("an empty batch"))?
@@ -165,7 +169,7 @@ impl ReplayerRole {
         let project = &self.config.platform.project;
         log!("replayer: folding what earlier runs ingested");
         drain(client, project, LIVE).await?;
-        let Some(newest) = newest_batch(&main_head(client, project).await?).await? else {
+        let Some(newest) = newest_batch(&main_head(client, project).await?, LIVE).await? else {
             self.store.forget_after(project, -1).await?;
             return Ok(None);
         };
@@ -209,6 +213,11 @@ impl ReplayerRole {
             self.store.clone(),
             Arc::clone(&fold),
         ));
+        let roller = tokio::spawn(run_roller(
+            client.clone(),
+            project.clone(),
+            Arc::clone(&fold),
+        ));
         let served = self
             .replay(
                 lease,
@@ -221,6 +230,7 @@ impl ReplayerRole {
             )
             .await;
         watcher.abort();
+        roller.abort();
         served
     }
 

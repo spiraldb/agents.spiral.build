@@ -1,17 +1,21 @@
-import { isBoilerplate } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
+import { isKind, type Kind } from "./kinds.ts";
 import { Playhead } from "./playhead.ts";
 import { pollLoop } from "./poll.ts";
 
-/** How far before the shown time the store keeps rows, unless a view asks for more (`retain`). */
+/** How far before the shown time the store keeps activity, unless a view asks for more (`retain`). */
 const DEFAULT_RETAIN_MS = 30 * 60_000;
 /** Throughput is counted in buckets this long; a view sums them into its own steps. */
 export const BUCKET_MS = 10_000;
+/** A session quiet this long before the kept range ends is forgotten. */
+const FORGET_AFTER_MS = 5 * 60_000;
+/** The most feed items the store keeps. */
+const FEED_ITEMS = 80;
 
+/** A session as the backend adds up its rollup rows. */
 export interface Session {
   id: string;
-  /** The replay pass that produced this session, and the SWE-chat session it repeats. */
-  replayPass: number;
+  /** The SWE-chat session it replays. */
   sourceSessionId?: string;
   /** For a subagent: the session whose `Task` call started it. */
   parentId?: string;
@@ -22,6 +26,9 @@ export interface Session {
   repo?: string;
   /** The SWE-chat user who ran the session. */
   user?: string;
+  /** What the session's latest telling event put it to, and when. */
+  state?: Kind;
+  stateAt?: number;
   /** SWE-chat's verdict, once the session has ended. */
   outcome?: Outcome;
   aiTitle?: string;
@@ -31,6 +38,7 @@ export interface Session {
   events: number;
   toolCalls: number;
   llmTurns: number;
+  errors: number;
   tokensIn: number;
   tokensOut: number;
 }
@@ -53,6 +61,13 @@ export interface Bucket {
   tokens: number;
 }
 
+/** Events of one second, by kind. */
+export interface Second {
+  at: number;
+  counts: Partial<Record<Kind, number>>;
+}
+
+/** One event of a followed session. */
 export interface LiveEvent {
   rowId: number;
   sessionId: string;
@@ -63,25 +78,36 @@ export interface LiveEvent {
   turn?: string;
 }
 
+/** Something a session did that the feed tells. */
+export interface FeedItem {
+  key: string;
+  at: number;
+  sessionId: string;
+  what: "started" | "prompted" | "failed" | "ended";
+  /** The prompt's text, or the outcome's score. */
+  detail?: string;
+}
+
 export interface LiveSnapshot {
   status: "connecting" | "waiting" | "live" | "error";
   error?: string;
-  /** Wall time this page last read new rows, after its first read. */
+  /** Wall time this page last read new rollup rows, after its first read. */
   rowsSeenAt?: number;
-  /** The newest event time in the table: how far the folds reach. */
+  /** The newest event time the rollups hold: how far folds and the roller reach. */
   foldedThrough?: number;
-  /** The newest replay pass in the table. */
-  replayPass?: number;
+  /** How long the last read took, in milliseconds. */
+  readMs?: number;
+  /** The sessions active in the kept range, most recently active first. */
   sessions: Session[];
   byId: ReadonlyMap<string, Session>;
   /** Each parent's subagents, in the order they started. */
   subagents: ReadonlyMap<string, readonly Session[]>;
-  /** The newest `observations_live` row ID this page has read for each recently active session. */
-  newestEventRow: ReadonlyMap<string, number>;
-  /** Throughput of the kept rows, in time order. */
+  /** Throughput in BUCKET_MS buckets, in time order. */
   buckets: Bucket[];
-  /** The kept rows, in time order. */
-  events: LiveEvent[];
+  /** Events per second and kind, in time order. */
+  seconds: Second[];
+  /** What sessions did lately, newest first. */
+  feed: FeedItem[];
 }
 
 export const EMPTY: LiveSnapshot = {
@@ -89,15 +115,13 @@ export const EMPTY: LiveSnapshot = {
   sessions: [],
   byId: new Map(),
   subagents: new Map(),
-  newestEventRow: new Map(),
   buckets: [],
-  events: [],
+  seconds: [],
+  feed: [],
 };
 
-type Columns = Record<string, unknown[]>;
-
 /** How many of `events`, sorted by time, happened at or before `at`. */
-export function countThrough(events: readonly LiveEvent[], at: number): number {
+export function countThrough(events: readonly { at: number }[], at: number): number {
   let lo = 0;
   let hi = events.length;
   while (lo < hi) {
@@ -108,23 +132,32 @@ export function countThrough(events: readonly LiveEvent[], at: number): number {
   return lo;
 }
 
-/** What `observations_live` gained since a row ID, as the backend reads it for this user. */
-type LiveRows =
-  | { version: string; unchanged: true }
-  | { version: string; newestRow: null }
-  | { version: string; newestRow: number; sessions: Columns; texts: Columns; events: Columns; outcomes: Columns };
+/** What `/api/live` returns: the rollups gained after each cursor. */
+interface LivePoll {
+  afterActivity: number;
+  afterSessions: number;
+  /** `[second (ms), kind, events, tokens]`. */
+  activity: [number, string, number, number][];
+  sessions: WireSession[];
+}
 
-const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
-const num = (value: unknown): number => (typeof value === "number" ? value : 0);
+export type WireSession = Omit<Session, "state" | "outcome"> & { state?: string | null; outcome?: Outcome | null };
+
+/** A session as the backend sends it, with the fields it gives as null absent. */
+export function fromWire(wire: WireSession): Session {
+  const session = { ...wire } as Record<string, unknown>;
+  for (const [key, value] of Object.entries(session)) if (value === null) delete session[key];
+  const s = session as unknown as Session;
+  if (!isKind(wire.state)) delete s.state;
+  return s;
+}
 
 /**
- * Follows `observations_live` through the backend: polls it back to back, at most once a second,
- * and whenever a fold has appended to the table, reads only the rows appended since the last read
- * (by row ID). The backend returns one aggregate per session, the prompt and title rows, and the
- * rows the store keeps: those of the last half hour, or of a longer range a view asks for.
- *
- * Each fold gives the rows it appends row IDs above every row already in the table, so reading
- * from the last row ID seen never misses a row.
+ * Follows the rollups of `observations_live` through the backend: polls back to back, at most
+ * once a second. Each read takes only what the rollup tables gained after the batches it has, so
+ * what it reads grows with the seconds and sessions on screen, never with the events. It keeps
+ * the activity per second of the last half hour, or of a longer range a view asks for, and the
+ * sessions active in it.
  */
 export class LiveStore {
   /** The time the Live page shows, trailing the newest folded row. */
@@ -132,14 +165,13 @@ export class LiveStore {
   private snapshot = EMPTY;
   private readonly listeners = new Set<() => void>();
   private readonly sessions = new Map<string, Session>();
-  private readonly buckets = new Map<number, Bucket>();
-  private readonly newestEventRow = new Map<string, number>();
-  private events: LiveEvent[] = [];
-  private nextRow = 0;
-  private version = "";
+  /** Events per kind and tokens, by the second they came in. */
+  private readonly seconds = new Map<number, Partial<Record<Kind, number>>>();
+  private readonly tokens = new Map<number, number>();
+  private feed: FeedItem[] = [];
+  private afterActivity = -1;
+  private afterSessions = -1;
   private foldedThrough: number | undefined;
-  private replayPass: number | undefined;
-  private firstRead = true;
   private retainMs = DEFAULT_RETAIN_MS;
   private heldAt: number | undefined;
   /** Increases when the store starts over, so a read begun before then is dropped. */
@@ -163,31 +195,24 @@ export class LiveStore {
   }
 
   /**
-   * Keeps at least `ms` of rows before the shown time. The store has read only the rows it kept,
-   * so a longer range reads the table again from its first row; the current snapshot stays until
-   * that read lands.
+   * Keeps at least `ms` of activity before the shown time. A longer range reads the activity of
+   * the whole range again; the current snapshot stays until that read lands.
    */
   retain(ms: number): void {
     if (ms <= this.retainMs) return;
     this.retainMs = ms;
     this.generation++;
-    this.sessions.clear();
-    this.buckets.clear();
-    this.newestEventRow.clear();
-    this.events = [];
-    this.nextRow = 0;
-    this.version = "";
-    this.foldedThrough = undefined;
-    this.replayPass = undefined;
-    this.firstRead = true;
+    this.seconds.clear();
+    this.tokens.clear();
+    this.afterActivity = -1;
   }
 
-  /** While a paused page shows time `at`, keeps the rows before it too; undefined releases them. */
+  /** While a paused page shows time `at`, keeps the activity before it too; undefined releases it. */
   hold(at: number | undefined): void {
     this.heldAt = at;
   }
 
-  /** The oldest row time the store keeps. */
+  /** The oldest time the store keeps. */
   private cutoff(): number {
     return Math.min(Date.now(), this.heldAt ?? Infinity) - this.retainMs;
   }
@@ -195,7 +220,7 @@ export class LiveStore {
   private async read(): Promise<void> {
     const started = Date.now();
     try {
-      await this.poll();
+      await this.poll(started);
       if (this.foldedThrough !== undefined) this.playhead.observe(this.foldedThrough, started, Date.now());
     } catch (error) {
       this.publish({ status: "error", error: error instanceof Error ? error.message : String(error) });
@@ -203,119 +228,92 @@ export class LiveStore {
     }
   }
 
-  private async poll(): Promise<void> {
+  private async poll(started: number): Promise<void> {
     const generation = this.generation;
-    const params = new URLSearchParams({ after: String(this.nextRow), version: this.version, since_ms: String(this.cutoff()) });
-    const rows = await api<LiveRows>(`/api/live/rows?${params}`);
-    if (generation !== this.generation || "unchanged" in rows) return;
-    this.version = rows.version;
-    let added = 0;
-    if (rows.newestRow !== null) {
-      added = this.addSessions(rows.sessions);
-      this.addTexts(rows.texts);
-      this.addEvents(rows.events);
-      this.addOutcomes(rows.outcomes);
-      this.nextRow = rows.newestRow + 1;
+    const firstRead = this.afterSessions < 0;
+    const params = new URLSearchParams({
+      since_ms: String(this.cutoff()),
+      after_activity: String(this.afterActivity),
+      after_sessions: String(this.afterSessions),
+    });
+    const got = await api<LivePoll>(`/api/live?${params}`);
+    if (generation !== this.generation) return;
+    for (const [second, kind, events, tokens] of got.activity) {
+      if (!isKind(kind)) continue;
+      const counts = this.seconds.get(second) ?? {};
+      counts[kind] = (counts[kind] ?? 0) + events;
+      this.seconds.set(second, counts);
+      this.tokens.set(second, (this.tokens.get(second) ?? 0) + tokens);
     }
-    const firstRead = this.firstRead;
-    this.firstRead = false;
-    this.publish({ status: "live", rowsSeenAt: !firstRead && added > 0 ? Date.now() : undefined });
+    for (const wire of got.sessions) this.merge(fromWire(wire), firstRead);
+    const gained = got.afterActivity > this.afterActivity || got.afterSessions > this.afterSessions;
+    this.afterActivity = got.afterActivity;
+    this.afterSessions = got.afterSessions;
+    this.forget();
+    this.publish({ status: "live", readMs: Date.now() - started, rowsSeenAt: !firstRead && gained ? Date.now() : undefined });
   }
 
-  /** Adds per-session aggregates of new rows to their sessions; returns the rows they cover. */
-  private addSessions(c: Columns): number {
-    const ids = c.session_id ?? [];
-    let added = 0;
-    for (let i = 0; i < ids.length; i++) {
-      const count = num(c["scandal.rows"][i]);
-      added += count;
-      const id = text(ids[i]);
-      if (!id) continue;
-      const seenFirst = num(c.first_observed_time[i]);
-      const seenLast = num(c.last_observed_time[i]) || seenFirst;
-      let s = this.sessions.get(id);
-      if (!s) {
-        s = {
-          id, replayPass: num(c.replay_pass[i]), sourceSessionId: text(c.source_session_id[i]),
-          firstSeen: seenFirst, lastSeen: seenLast,
-          events: 0, toolCalls: 0, llmTurns: 0, tokensIn: 0, tokensOut: 0,
-        };
-        this.sessions.set(id, s);
-      }
-      s.parentId ??= text(c.parent_session_id[i]);
-      s.agentType ??= text(c.agent_type[i]);
-      // SWE-chat names the harness "unknown" on some rows of sessions whose other rows name it.
-      const named = text(c.harness[i]);
-      if (named !== "unknown") s.harness ??= named;
-      s.repo ??= text(c.repo_id[i]);
-      s.user ??= text(c.user_id?.[i]);
-      s.model = text(c.model[i]) ?? s.model;
-      s.firstSeen = Math.min(s.firstSeen, seenFirst);
-      s.lastSeen = Math.max(s.lastSeen, seenLast);
-      s.events += count;
-      s.toolCalls += num(c.tool_calls[i]);
-      s.llmTurns += num(c.llm_turns[i]);
-      s.tokensIn += num(c.input_tokens[i]);
-      s.tokensOut += num(c.output_tokens[i]);
-      this.foldedThrough = Math.max(this.foldedThrough ?? seenLast, seenLast);
-      this.replayPass = Math.max(this.replayPass ?? s.replayPass, s.replayPass);
+  /** Adds what a session gained to what the store has of it, and tells the feed what changed. */
+  private merge(delta: Session, firstRead: boolean): void {
+    const s = this.sessions.get(delta.id);
+    this.foldedThrough = Math.max(this.foldedThrough ?? delta.lastSeen, delta.lastSeen);
+    if (!s) {
+      this.sessions.set(delta.id, delta);
+      if (!firstRead && !delta.parentId) this.tell(delta.id, "started", delta.firstSeen);
+      if (!firstRead) this.tellChanges(delta, delta);
+      return;
     }
-    return added;
+    s.events += delta.events;
+    s.toolCalls += delta.toolCalls;
+    s.llmTurns += delta.llmTurns;
+    s.errors += delta.errors;
+    s.tokensIn += delta.tokensIn;
+    s.tokensOut += delta.tokensOut;
+    s.firstSeen = Math.min(s.firstSeen, delta.firstSeen);
+    s.lastSeen = Math.max(s.lastSeen, delta.lastSeen);
+    if (delta.state && (s.stateAt === undefined || (delta.stateAt ?? 0) >= s.stateAt)) {
+      s.state = delta.state;
+      s.stateAt = delta.stateAt;
+    }
+    s.parentId ??= delta.parentId;
+    s.agentType ??= delta.agentType;
+    s.harness ??= delta.harness;
+    s.repo ??= delta.repo;
+    s.user ??= delta.user;
+    s.sourceSessionId ??= delta.sourceSessionId;
+    s.model = delta.model ?? s.model;
+    s.firstPrompt ??= delta.firstPrompt;
+    s.aiTitle = delta.aiTitle ?? s.aiTitle;
+    const ended = !s.outcome && delta.outcome;
+    s.outcome = delta.outcome ?? s.outcome;
+    if (!firstRead) this.tellChanges(s, { ...delta, outcome: ended ? delta.outcome : undefined });
   }
 
-  /**
-   * Gives sessions the newest title and the first prompt that states intent. A session's title
-   * is its AI title, or for a subagent, the description of the `Task` call that started it, which
-   * its prompt row carries.
-   */
-  private addTexts(c: Columns): void {
-    const ids = c.session_id ?? [];
-    const order = Array.from({ length: ids.length }, (_, i) => i).sort((a, b) => num(c.session_seq[a]) - num(c.session_seq[b]));
-    for (const i of order) {
-      const s = this.sessions.get(text(ids[i]) ?? "");
-      if (!s) continue;
-      s.aiTitle = text(c.ai_title[i]) ?? s.aiTitle;
-      if (c.name[i] === "ai_title") continue;
-      const p = text(c.prompt_text[i]);
-      // A later prompt replaces harness boilerplate.
-      if (p && (!s.firstPrompt || (isBoilerplate(s.firstPrompt) && !isBoilerplate(p)))) s.firstPrompt = p;
+  /** Tells the feed a new prompt, failed tools and an ending among what `delta` brought. */
+  private tellChanges(s: Session, delta: Session): void {
+    if (delta.firstPrompt) this.tell(s.id, "prompted", delta.stateAt ?? delta.lastSeen, delta.firstPrompt);
+    if (delta.errors > 0) this.tell(s.id, "failed", delta.lastSeen, delta.errors === 1 ? undefined : `${delta.errors} tools`);
+    if (delta.outcome) {
+      const score = delta.outcome.success;
+      this.tell(s.id, "ended", delta.outcome.endedAt ?? delta.lastSeen, score === undefined ? undefined : `success ${Math.round(score)}`);
     }
   }
 
-  /** Gives sessions that ended their outcome. */
-  private addOutcomes(c: Columns | undefined): void {
-    const ids = c?.session_id ?? [];
-    for (let i = 0; i < ids.length; i++) {
-      const s = this.sessions.get(text(ids[i]) ?? "");
-      if (!s || !c) continue;
-      const value = (column: string) => (typeof c[column][i] === "number" ? (c[column][i] as number) : undefined);
-      s.outcome = { endedAt: value("ended_at"), success: value("success"), persona: text(c.persona[i]), agentShare: value("agent_share") };
-    }
+  private tell(sessionId: string, what: FeedItem["what"], at: number, detail?: string): void {
+    this.feed.push({ key: `${sessionId}|${what}|${at}`, at, sessionId, what, detail });
   }
 
-  /** Adds the new rows the store keeps to the throughput buckets and the events. */
-  private addEvents(c: Columns): void {
+  /** Drops activity before the kept range, sessions long quiet, and the feed's oldest items. */
+  private forget(): void {
     const cutoff = this.cutoff();
-    const ids = c.session_id ?? [];
-    const added: LiveEvent[] = [];
-    for (let i = 0; i < ids.length; i++) {
-      const id = text(ids[i]);
-      const when = c.observed_time[i];
-      if (!id || typeof when !== "number") continue;
-      const rowId = num(c._row_id[i]);
-      if (rowId > (this.newestEventRow.get(id) ?? -1)) this.newestEventRow.set(id, rowId);
-      if (when < cutoff) continue;
-      const start = Math.floor(when / BUCKET_MS) * BUCKET_MS;
-      const bucket = this.buckets.get(start) ?? { start, events: 0, toolCalls: 0, tokens: 0 };
-      bucket.events += 1;
-      bucket.toolCalls += c.type[i] === "TOOL" ? 1 : 0;
-      bucket.tokens += num(c.input_tokens[i]) + num(c.output_tokens[i]);
-      this.buckets.set(start, bucket);
-      added.push({ rowId, sessionId: id, at: when, type: text(c.type[i]) ?? "", name: text(c.name[i]) ?? "", turn: text(c.event_name?.[i]) });
+    for (const second of this.seconds.keys()) {
+      if (second < cutoff) {
+        this.seconds.delete(second);
+        this.tokens.delete(second);
+      }
     }
-    // In time order: a fold numbers its rows in the table's sort order, by session.
-    this.events = this.events.concat(added).filter((e) => e.at >= cutoff).sort((a, b) => a.at - b.at);
-    for (const start of this.buckets.keys()) if (start + BUCKET_MS <= cutoff) this.buckets.delete(start);
+    for (const [id, s] of this.sessions) if (s.lastSeen < cutoff - FORGET_AFTER_MS) this.sessions.delete(id);
+    this.feed = this.feed.sort((a, b) => b.at - a.at).slice(0, FEED_ITEMS);
   }
 
   private publish(patch: Partial<LiveSnapshot>): void {
@@ -328,19 +326,28 @@ export class LiveStore {
       else subagents.set(s.parentId, [s]);
     }
     for (const siblings of subagents.values()) siblings.sort((a, b) => a.firstSeen - b.firstSeen);
-    const buckets = [...this.buckets.values()].sort((a, b) => a.start - b.start);
+    const seconds: Second[] = [...this.seconds].map(([at, counts]) => ({ at, counts })).sort((a, b) => a.at - b.at);
+    const buckets = new Map<number, Bucket>();
+    for (const { at, counts } of seconds) {
+      const start = Math.floor(at / BUCKET_MS) * BUCKET_MS;
+      const bucket = buckets.get(start) ?? { start, events: 0, toolCalls: 0, tokens: 0 };
+      for (const count of Object.values(counts)) bucket.events += count ?? 0;
+      bucket.toolCalls += counts.tool ?? 0;
+      bucket.tokens += this.tokens.get(at) ?? 0;
+      buckets.set(start, bucket);
+    }
     this.snapshot = {
       ...this.snapshot,
       ...patch,
       rowsSeenAt: patch.rowsSeenAt ?? this.snapshot.rowsSeenAt,
+      readMs: patch.readMs ?? this.snapshot.readMs,
       foldedThrough: this.foldedThrough,
-      replayPass: this.replayPass,
       sessions,
       byId: new Map(this.sessions),
       subagents,
-      newestEventRow: new Map(this.newestEventRow),
-      buckets,
-      events: this.events,
+      buckets: [...buckets.values()].sort((a, b) => a.start - b.start),
+      seconds,
+      feed: this.feed,
     };
     if (patch.status !== "error") delete this.snapshot.error;
     for (const listener of this.listeners) listener();

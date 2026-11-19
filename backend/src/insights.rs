@@ -6,7 +6,7 @@
 //! field of SWE-chat's JSON `attributes` or a tool's input inside the scan, and aggregates count
 //! groups, so only counts and matches leave ScanDAL.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use arrow_array::Array;
@@ -20,8 +20,10 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::engine::content;
-use crate::reads::{expression, live_table, named, timestamp_literal};
+use crate::platform::LIVE;
+use crate::reads::{expression, named, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
+use crate::sessions::{Session, active_since, by_id, rollup_table, sessions};
 
 /// Groups an insight keeps; a window has far fewer distinct tools, categories or files.
 const MAX_GROUPS: u32 = 50_000;
@@ -103,7 +105,7 @@ fn counted(
 }
 
 /// Whether a tool result reports a failure: a tool error, or a command's nonzero exit code.
-fn is_failure() -> Expr {
+pub(crate) fn is_failure() -> Expr {
     let output = payload("output");
     expr::or(
         expr::call(
@@ -125,75 +127,81 @@ pub async fn insights(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let since_ms = query_int(&query, "since_ms", 0)?;
-    let table = live_table(&state, &headers).await?;
+    let (table, rollup) = tokio::try_join!(
+        user_table(&state, &headers, LIVE),
+        rollup_table(&state, &headers)
+    )?;
     let read = async {
         let window = since(since_ms)?;
         let is_tool = expr::eq(expr::col("type"), expr::lit("TOOL"));
-        let (tools, failures, bash, prompts, files) = tokio::try_join!(
-            count_by(
-                &table,
-                all([window.clone(), is_tool.clone()]),
-                vec![("name", expr::col("name"))],
-            ),
-            count_by(
-                &table,
-                all([
-                    window.clone(),
-                    expr::eq(expr::col("event_name"), expr::lit("tool_result")),
-                    is_failure(),
-                ]),
-                vec![("name", expr::col("name"))],
-            ),
-            count_by(
-                &table,
-                all([
-                    window.clone(),
-                    is_tool.clone(),
-                    expr::eq(expr::col("name"), expr::lit("Bash")),
-                ]),
-                vec![(
-                    "category",
-                    json_member(expr::col("attributes"), "bash_category")
-                )],
-            ),
-            count_by(
-                &table,
-                all([
-                    window.clone(),
-                    expr::eq(expr::col("name"), expr::lit("user_prompt")),
-                    expr::is_null(expr::col("parent_session_id")),
-                ]),
-                vec![
-                    (
-                        "intent",
-                        json_member(expr::col("attributes"), "prompt_intent")
+        let (window_sessions, (tools, failures, bash, prompts, files)) =
+            tokio::try_join!(sessions(&rollup, active_since(since_ms)?), async {
+                tokio::try_join!(
+                    count_by(
+                        &table,
+                        all([window.clone(), is_tool.clone()]),
+                        vec![("name", expr::col("name"))],
                     ),
-                    (
-                        "pushback",
-                        json_member(expr::col("attributes"), "prompt_pushback")
+                    count_by(
+                        &table,
+                        all([
+                            window.clone(),
+                            expr::eq(expr::col("event_name"), expr::lit("tool_result")),
+                            is_failure(),
+                        ]),
+                        vec![("name", expr::col("name"))],
                     ),
-                ],
-            ),
-            count_by(
-                &table,
-                all([
-                    window,
-                    is_tool,
-                    expr::or(
-                        expr::or(
-                            expr::eq(expr::col("name"), expr::lit("Read")),
-                            expr::eq(expr::col("name"), expr::lit("Edit")),
-                        ),
-                        expr::eq(expr::col("name"), expr::lit("Write")),
+                    count_by(
+                        &table,
+                        all([
+                            window.clone(),
+                            is_tool.clone(),
+                            expr::eq(expr::col("name"), expr::lit("Bash")),
+                        ]),
+                        vec![(
+                            "category",
+                            json_member(expr::col("attributes"), "bash_category")
+                        )],
                     ),
-                ]),
-                vec![
-                    ("repo", expr::col("repo_id")),
-                    ("file", json_member(payload("input"), "file_path")),
-                    ("tool", expr::col("name")),
-                ],
-            ),
-        )?;
+                    count_by(
+                        &table,
+                        all([
+                            window.clone(),
+                            expr::eq(expr::col("name"), expr::lit("user_prompt")),
+                            expr::is_null(expr::col("parent_session_id")),
+                        ]),
+                        vec![
+                            (
+                                "intent",
+                                json_member(expr::col("attributes"), "prompt_intent")
+                            ),
+                            (
+                                "pushback",
+                                json_member(expr::col("attributes"), "prompt_pushback")
+                            ),
+                        ],
+                    ),
+                    count_by(
+                        &table,
+                        all([
+                            window,
+                            is_tool,
+                            expr::or(
+                                expr::or(
+                                    expr::eq(expr::col("name"), expr::lit("Read")),
+                                    expr::eq(expr::col("name"), expr::lit("Edit")),
+                                ),
+                                expr::eq(expr::col("name"), expr::lit("Write")),
+                            ),
+                        ]),
+                        vec![
+                            ("repo", expr::col("repo_id")),
+                            ("file", json_member(payload("input"), "file_path")),
+                            ("tool", expr::col("name")),
+                        ],
+                    ),
+                )
+            })?;
         let failed: HashMap<Option<String>, i64> = counted(&failures, &["name"])?
             .into_iter()
             .map(|(mut values, count)| (values.remove(0), count))
@@ -221,9 +229,40 @@ pub async fn insights(
             "bash": bash,
             "prompts": prompts,
             "files": top_files(counted(&files, &["repo", "file", "tool"])?),
+            "outcomes": outcomes(&window_sessions),
         }))
     };
     Ok(Json(read.await.map_err(ApiError::internal)?))
+}
+
+/// What the window's sessions came to: each ended session's score, user persona and model, and
+/// whether it started subagents; and the subagents by type, most first.
+fn outcomes(window: &[Session]) -> Value {
+    let parents: HashSet<&str> = window.iter().filter_map(|s| s.parent.as_deref()).collect();
+    let ended: Vec<Value> = window
+        .iter()
+        .filter(|s| s.parent.is_none() && s.success.is_some())
+        .map(|s| {
+            json!({
+                "success": s.success,
+                "persona": s.persona,
+                "model": s.model,
+                "usedSubagents": parents.contains(s.id.as_str()),
+            })
+        })
+        .collect();
+    let mut types: HashMap<&str, i64> = HashMap::new();
+    for subagent in window.iter().filter(|s| s.parent.is_some()) {
+        *types
+            .entry(subagent.agent_type.as_deref().unwrap_or("Unknown"))
+            .or_default() += 1;
+    }
+    let mut types: Vec<_> = types.into_iter().collect();
+    types.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    json!({
+        "ended": ended,
+        "subagentTypes": types.into_iter().take(10).map(|(t, n)| json!({ "type": t, "count": n })).collect::<Vec<_>>(),
+    })
 }
 
 /// The files touched most, with how often tools read and changed each.
@@ -316,7 +355,10 @@ pub async fn search(
     if q.chars().count() < 2 {
         return Err(ApiError::new(422, "Search for at least two characters."));
     }
-    let table = live_table(&state, &headers).await?;
+    let (table, rollup) = tokio::try_join!(
+        user_table(&state, &headers, LIVE),
+        rollup_table(&state, &headers)
+    )?;
     let read = async {
         let pattern = format!("(?i){}", literal_pattern(&q));
         let contains = |column: &str| {
@@ -395,9 +437,15 @@ pub async fn search(
             })
             .collect();
         matches.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-        Ok::<_, anyhow::Error>(
-            json!({ "matches": matches.into_iter().map(|(_, m)| m).collect::<Vec<_>>() }),
-        )
+        let ids: HashSet<String> = matches
+            .iter()
+            .filter_map(|(_, m)| m["sessionId"].as_str().map(str::to_owned))
+            .collect();
+        let found = by_id(&rollup, &ids).await?;
+        Ok::<_, anyhow::Error>(json!({
+            "matches": matches.into_iter().map(|(_, m)| m).collect::<Vec<_>>(),
+            "sessions": found,
+        }))
     };
     Ok(Json(read.await.map_err(ApiError::internal)?))
 }

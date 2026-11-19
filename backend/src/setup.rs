@@ -1,4 +1,5 @@
-//! `setup`: create `observations_live`, empty, and the Automations that fold and maintain it.
+//! `setup`: create `observations_live` and its rollups, empty, and the Automations that fold and
+//! maintain them.
 //!
 //! The table takes the source's schema plus the replay's columns. It is sorted by session and
 //! time, so each fold writes a session's rows together, and keeps a bloom filter on `session_id`,
@@ -6,8 +7,10 @@
 //! session IDs, which min/max statistics cannot rule out. Both are set right after creating the
 //! table, before any rows, because files written earlier never get them.
 //!
+//! The rollup tables (see `rollup`) are created the same way, with their own sort orders.
+//!
 //! Each fold appends a file, and every scan pays a request per file, so a maintenance Automation
-//! merges them. An existing table and Automations are kept, so this is safe to rerun; `--reset`
+//! merges them. Existing tables and Automations are kept, so this is safe to rerun; `--reset`
 //! drops them first, and the replayer then starts the replay afresh.
 
 use std::sync::Arc;
@@ -20,14 +23,17 @@ use spiral::{Client, SchemaChange, SortColumn};
 use crate::config::Platform;
 use crate::log;
 use crate::platform::{
-    FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, SOURCE, automations, create_automation,
-    delete_automation, fold_name, has_table, main_head, maintenance_name,
+    ACTIVITY, FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, SESSIONS, SOURCE, automations,
+    create_automation, delete_automation, fold_name, has_table, main_head, maintenance_name,
 };
+use crate::rollup;
 
 /// A session's rows sit together, so a scan for one session reads few zones of each file.
 const LIVE_ORDERING: [&str; 2] = ["session_id", "observed_time"];
 /// The column a reader looks sessions up by, which gets a bloom filter.
 const LIVE_LOOKUP: &str = "session_id";
+/// Every table setup creates, which the replayer writes and folds.
+const TABLES: [&str; 3] = [LIVE, ACTIVITY, SESSIONS];
 pub const FOLD_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const MAINTAIN_EVERY: u32 = 900;
 
@@ -54,18 +60,20 @@ pub struct Intervals {
 }
 
 async fn reset(client: &Client, project: &str) -> Result<()> {
-    for name in [fold_name(LIVE), maintenance_name(LIVE)] {
-        delete_automation(client, project, &name).await?;
-    }
-    let head = main_head(client, project).await?;
-    if has_table(&head, LIVE).await? {
-        let table = head.table(LIVE).await?;
-        let mut commit = head
-            .commit()
-            .message(format!("Reset the live replay: drop {LIVE}"));
-        commit.drop_table(&table)?;
-        let published = commit.publish().await?;
-        log!("dropped {LIVE} in commit {}", published.commit_id().0);
+    for table in TABLES {
+        for name in [fold_name(table), maintenance_name(table)] {
+            delete_automation(client, project, &name).await?;
+        }
+        let head = main_head(client, project).await?;
+        if has_table(&head, table).await? {
+            let handle = head.table(table).await?;
+            let mut commit = head
+                .commit()
+                .message(format!("Reset the live replay: drop {table}"));
+            commit.drop_table(&handle)?;
+            let published = commit.publish().await?;
+            log!("dropped {table} in commit {}", published.commit_id().0);
+        }
     }
     Ok(())
 }
@@ -88,49 +96,92 @@ async fn create_table(client: &Client, platform: &Platform) -> Result<()> {
     let mut fields: Vec<Field> = source.fields().iter().map(|f| f.as_ref().clone()).collect();
     fields.extend(live_columns());
     let schema = Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));
+    create_empty(client, &project, project_id, LIVE, schema).await?;
+    order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
+}
+
+/// Create each rollup table, empty, sorted and with its lookup column's bloom filter, where it is
+/// missing.
+async fn create_rollups(client: &Client, platform: &Platform) -> Result<()> {
+    let project_id = &platform.project;
+    let project = client.project(project_id)?;
+    for (name, schema, ordering, lookup) in rollup::tables() {
+        if has_table(&main_head(client, project_id).await?, name).await? {
+            log!("kept {name}");
+            continue;
+        }
+        create_empty(client, &project, project_id, name, schema).await?;
+        order(client, project_id, name, ordering, lookup).await?;
+    }
+    Ok(())
+}
+
+async fn create_empty(
+    client: &Client,
+    project: &spiral::Project,
+    project_id: &str,
+    name: &str,
+    schema: arrow_schema::SchemaRef,
+) -> Result<()> {
     let empty: Vec<RecordBatch> = Vec::new();
     let table = project.write_table((schema, empty)).await?;
-    let mut commit = head.commit().message(format!("Create {LIVE}"));
-    commit.create_table(LIVE, &table)?;
-    let published = commit.publish().await?;
-    log!("created {LIVE} in commit {}", published.commit_id().0);
-
     let head = main_head(client, project_id).await?;
-    let table = head.table(LIVE).await?;
-    let altered = table
-        .alter_schema([
-            SchemaChange::SetOrdering {
-                ordering: LIVE_ORDERING
-                    .iter()
-                    .map(|c| SortColumn::ascending(*c))
-                    .collect(),
-            },
-            SchemaChange::AddBloomFilter {
-                column: LIVE_LOOKUP.to_owned(),
-            },
-        ])
-        .await?;
-    let mut commit = head.commit().message(format!(
-        "Sort {LIVE} by {} and filter {LIVE_LOOKUP} lookups",
-        LIVE_ORDERING.join(", ")
-    ));
+    let mut commit = head.commit().message(format!("Create {name}"));
+    commit.create_table(name, &table)?;
+    let published = commit.publish().await?;
+    log!("created {name} in commit {}", published.commit_id().0);
+    Ok(())
+}
+
+/// Sort `name` by `ordering` and give `lookup` a bloom filter: before any rows, as files written
+/// earlier never get them.
+async fn order(
+    client: &Client,
+    project_id: &str,
+    name: &str,
+    ordering: &[&str],
+    lookup: Option<&str>,
+) -> Result<()> {
+    let head = main_head(client, project_id).await?;
+    let table = head.table(name).await?;
+    let mut changes = vec![SchemaChange::SetOrdering {
+        ordering: ordering.iter().map(|c| SortColumn::ascending(*c)).collect(),
+    }];
+    if let Some(column) = lookup {
+        changes.push(SchemaChange::AddBloomFilter {
+            column: column.to_owned(),
+        });
+    }
+    let altered = table.alter_schema(changes).await?;
+    let mut commit = head
+        .commit()
+        .message(format!("Sort {name} by {}", ordering.join(", ")));
     commit.update_table(&altered)?;
     let published = commit.publish().await?;
-    log!(
-        "sorted {LIVE} and gave {LIVE_LOOKUP} a bloom filter in commit {}",
-        published.commit_id().0
-    );
+    log!("sorted {name} in commit {}", published.commit_id().0);
     Ok(())
 }
 
 async fn create_automations(client: &Client, project: &str, intervals: &Intervals) -> Result<()> {
+    for table in TABLES {
+        create_table_automations(client, project, table, intervals).await?;
+    }
+    Ok(())
+}
+
+async fn create_table_automations(
+    client: &Client,
+    project: &str,
+    table_name: &str,
+    intervals: &Intervals,
+) -> Result<()> {
     let existing = automations(client, project).await?;
     let head = main_head(client, project).await?;
-    let table = head.table(LIVE).await?;
+    let table = head.table(table_name).await?;
     for (name, spec, every) in [
-        (fold_name(LIVE), FOLD, intervals.fold_every),
+        (fold_name(table_name), FOLD, intervals.fold_every),
         (
-            maintenance_name(LIVE),
+            maintenance_name(table_name),
             MAINTENANCE,
             intervals.maintain_every,
         ),
@@ -167,5 +218,6 @@ pub async fn ensure_live(
         reset(client, &platform.project).await?;
     }
     create_table(client, platform).await?;
+    create_rollups(client, platform).await?;
     create_automations(client, &platform.project, intervals).await
 }

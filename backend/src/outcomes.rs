@@ -14,10 +14,9 @@ use spiral::{Expression, ScanOptions, Table, expr};
 
 use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
 use crate::engine::json_object;
-use crate::reads::observed_since;
 
 /// The span SWE-chat writes when a session ends.
-fn is_session_span() -> expr::Expr {
+pub(crate) fn is_session_span() -> expr::Expr {
     expr::and(
         expr::eq(expr::col("type"), expr::lit("SPAN")),
         expr::eq(expr::col("name"), expr::lit("session")),
@@ -58,7 +57,7 @@ fn list(value: Option<&Value>) -> Vec<String> {
 }
 
 /// The few numbers the live view shows per session.
-fn brief(attributes: &Map<String, Value>) -> [Value; 3] {
+pub(crate) fn brief(attributes: &Map<String, Value>) -> [Value; 3] {
     [
         json!(number(attributes.get("session_success"))),
         json!(text(attributes.get("user_persona"))),
@@ -88,51 +87,6 @@ pub fn outcome(attributes: &Map<String, Value>, ended_at_ms: Option<i64>) -> Val
         "openItems": list(get("summary_open_items")),
         "source": text(get("viewer_url_hf")),
     })
-}
-
-/// The outcomes of sessions that ended in `rows` since `since_ms`: per session, when it ended, its
-/// success score, the user's persona and the agent's share of the committed lines, as JSON columns.
-pub async fn outcomes(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<Value> {
-    let scan = table
-        .scan(ScanOptions {
-            columns: Some(
-                ["session_id", "observed_time", "attributes"]
-                    .map(str::to_owned)
-                    .to_vec(),
-            ),
-            filter: Some(expression(expr::and(
-                observed_since(since_ms)?,
-                is_session_span(),
-            ))?),
-            row_ids: row_ids(rows),
-            ..ScanOptions::default()
-        })
-        .await?;
-    let batch = read_all(scan).await?;
-    let sessions = strings(column(&batch, "session_id")?.as_ref())?;
-    let ended = i64_values(column(&batch, "observed_time")?.as_ref())?;
-    let attributes = strings(column(&batch, "attributes")?.as_ref())?;
-    let mut columns: [Vec<Value>; 5] = Default::default();
-    for (i, ended_ns) in ended.into_iter().enumerate() {
-        if !sessions.is_valid(i) {
-            continue;
-        }
-        let parsed = json_object(attributes.is_valid(i).then(|| attributes.value(i)));
-        let [success, persona, agent_share] = brief(&parsed);
-        columns[0].push(json!(sessions.value(i)));
-        columns[1].push(json!(ended_ns.map(|ns| ns / 1_000_000)));
-        columns[2].push(success);
-        columns[3].push(persona);
-        columns[4].push(agent_share);
-    }
-    let [session_id, ended_at, success, persona, agent_share] = columns;
-    Ok(json!({
-        "session_id": session_id,
-        "ended_at": ended_at,
-        "success": success,
-        "persona": persona,
-        "agent_share": agent_share,
-    }))
 }
 
 /// The outcome of session `session_id` if it ended in `rows`.

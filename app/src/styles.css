@@ -354,3 +354,46 @@ h1, h2, p, dl, dd, figure { margin: 0; }
   .at-rate { grid-column: 1 / -1; grid-row: 2; }
   .at-rate-readonly { grid-column: 1 / -1; }
 }
+
+/* The replayer's scoreboard: the numbers a stress test reads. */
+.at-scoreboard { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 0; padding-top: 12px; border-top: 1px solid var(--line-raised); }
+.at-scoreboard div { display: grid; gap: 2px; }
+.at-scoreboard dt { font: 400 11px/1.2 var(--font-mono); letter-spacing: 0.36px; text-transform: uppercase; color: var(--ink-muted); }
+.at-scoreboard dd { margin: 0; font: 500 18px/1.2 var(--font-sans); font-variant-numeric: tabular-nums; color: var(--ink); }
+.at-scoreboard small { font-size: 12px; font-weight: 400; color: var(--ink-muted); }
+
+/* Every event: one stacked column per pixel of the window. */
+.at-flow { display: grid; gap: 10px; margin: 0; }
+.at-flow-plot, .at-field-plot { position: relative; padding: 12px; border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.at-flow-plot canvas, .at-field-plot canvas { display: block; }
+.at-flow-tip { position: absolute; top: 12px; z-index: 2; display: grid; gap: 4px; min-width: 180px; max-width: 260px; padding: 8px 10px; border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); box-shadow: 0 4px 16px color-mix(in srgb, var(--ink) 12%, transparent); font-size: 12px; color: var(--ink-body); pointer-events: none; }
+.at-flow-tip strong { font-weight: 500; color: var(--ink); overflow-wrap: anywhere; }
+.at-flow-tip span { display: flex; align-items: center; gap: 6px; }
+.at-flow-tip b { margin-left: auto; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--ink); }
+.at-flow-tip i, .at-flow-legend i { display: inline-block; width: 8px; height: 8px; flex: none; border-radius: var(--radius-xs); }
+.at-flow-legend { display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.at-flow-legend span { display: inline-flex; align-items: center; gap: 6px; font: 400 12px/1.2 var(--font-mono); letter-spacing: 0.36px; text-transform: uppercase; color: var(--ink-muted); }
+.at-flow-legend b { font-weight: 500; font-variant-numeric: tabular-nums; color: var(--ink); }
+.at-flow-legend i.is-quiet { background: var(--ink-muted); opacity: 0.35; }
+
+/* Every session: a field of cells beside what happened across them. */
+.at-field-section { display: grid; grid-template-columns: minmax(0, 1fr) minmax(260px, 340px); gap: 16px 24px; align-items: start; }
+.at-field-main { display: grid; gap: 12px; min-width: 0; }
+.at-field-main .at-section-copy { margin-top: -8px; }
+.at-field { display: grid; gap: 10px; margin: 0; }
+.at-happenings { display: grid; gap: 8px; min-width: 0; }
+.at-happenings-title { margin: 0; font: 400 12px/1.2 var(--font-mono); letter-spacing: 0.36px; text-transform: uppercase; color: var(--ink-muted); }
+.at-happenings ol { margin: 0; padding: 0; list-style: none; border: 1px solid var(--edge); border-radius: var(--radius-xs); background: var(--surface-raised); }
+.at-happenings li { display: grid; grid-template-columns: 64px minmax(0, 1fr); gap: 8px; padding: 8px 12px; font-size: 13px; }
+.at-happenings li + li { border-top: 1px solid var(--line-raised); }
+.at-happenings time { font-variant-numeric: tabular-nums; color: var(--ink-muted); }
+.at-happening { display: grid; gap: 2px; min-width: 0; padding: 0; border: 0; background: none; text-align: left; color: inherit; font: inherit; cursor: pointer; }
+.at-happening-what { font-weight: 500; color: var(--ink); }
+.at-happening-session { overflow: hidden; color: var(--ink-body); text-overflow: ellipsis; white-space: nowrap; }
+.at-happening:hover .at-happening-session, .at-happening:focus-visible .at-happening-session { text-decoration: underline; }
+.at-happenings li.is-failed .at-happening-what { color: var(--error-ink, var(--status-error)); }
+@media (max-width: 900px) { .at-field-section { grid-template-columns: minmax(0, 1fr); } }
+
+/* The Sessions list's pages. */
+.at-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.at-pager span { margin-right: auto; }
