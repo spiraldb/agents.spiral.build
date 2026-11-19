@@ -25,15 +25,14 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parking_lot::Mutex;
 use serde_json::{Map, Value};
-use spiral::{ScanOptions, Table, expr};
+use spiral::{Client, ScanOptions, Table, expr};
 
 use crate::arrow_util::{batch_bytes, column, i64_values, read_all, strings};
-use crate::config::Platform;
 use crate::engine::{FoldStatus, json_object};
 use crate::insights::is_failure;
 use crate::log;
 use crate::outcomes::{brief, is_session_span};
-use crate::platform::{ACTIVITY, LIVE, SESSIONS, embedded_installation_client, main_head};
+use crate::platform::{ACTIVITY, LIVE, SESSIONS, main_head};
 use crate::reads::{expression, named};
 use crate::role::ingest;
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
@@ -553,7 +552,7 @@ async fn read_live(live: &Table, from: i64, to: i64) -> Result<Rolled> {
 }
 
 /// Rolls the batches folds reach after it starts into the rollup tables, until the task is aborted.
-pub async fn run_roller(platform: Platform, folds: Arc<Mutex<Option<FoldStatus>>>) {
+pub async fn run_roller(client: Client, project: String, folds: Arc<Mutex<Option<FoldStatus>>>) {
     // The newest batch each rollup table holds, activity's then sessions': each moves on as soon
     // as a segment of it is stored, so a step that fails part way repeats nothing it stored.
     let mut rolled: Option<[i64; 2]> = None;
@@ -568,7 +567,7 @@ pub async fn run_roller(platform: Platform, folds: Arc<Mutex<Option<FoldStatus>>
             [folded; 2]
         });
         if at[0].min(at[1]) < folded
-            && let Err(error) = roll_next(&platform, at, folded).await
+            && let Err(error) = roll_next(&client, &project, at, folded).await
         {
             let message: String = format!("{error:#}").chars().take(300).collect();
             log!("roller: {message}");
@@ -578,13 +577,8 @@ pub async fn run_roller(platform: Platform, folds: Arc<Mutex<Option<FoldStatus>>
 
 /// Rolls the batches after `at` up to `folded`, at most `BATCHES_PER_READ` of them, moving each
 /// table's entry of `at` on as it stores them.
-///
-/// It reads with a client of its own: the embedded engine keeps the payload files a client's
-/// scans open, with the dictionaries and filter results they decoded, until the client is
-/// dropped.
-async fn roll_next(platform: &Platform, at: &mut [i64; 2], folded: i64) -> Result<()> {
-    let client = embedded_installation_client(platform).await?;
-    let head = main_head(&client, &platform.project).await?;
+async fn roll_next(client: &Client, project: &str, at: &mut [i64; 2], folded: i64) -> Result<()> {
+    let head = main_head(client, project).await?;
     let from = at[0].min(at[1]);
     let to = folded.min(from + BATCHES_PER_READ);
     let rolled_up = read_live(&head.table(LIVE).await?, from, to).await?;
