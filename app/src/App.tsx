@@ -105,17 +105,17 @@ function IngestStatus({ project }: { project: string }) {
   return (
     <div className="at-ingest">
       <p className={`app-status ${tone}`} role="status">{line}</p>
-      {live.replayPass !== undefined && <ReplayNote pass={live.replayPass} />}
+      {live.replayPass !== undefined && <ReplayNote />}
       <p className="at-ingest-project"><span>Project</span>{project}</p>
     </div>
   );
 }
 
 /** The live table is a replay: say how it repeats sessions. */
-function ReplayNote({ pass }: { pass: number }) {
+function ReplayNote() {
   return (
     <p className="at-ingest-replay">
-      A live replay of SWE-chat, in pass {pass}. Each pass starts every recorded session again under a new ID.
+      A live replay of SWE-chat. Every session plays a recorded one again under a new ID, its events spread over 30 minutes.
     </p>
   );
 }

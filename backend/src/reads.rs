@@ -6,7 +6,8 @@
 //! `/api/live/rows` returns what the table gained since a row ID: every fold gives the rows it
 //! appends row IDs above all earlier rows, so a reader that remembers the newest row ID it read
 //! sees each row once. Within the new rows it returns one aggregate per session, the prompt and
-//! title rows, and the rows of a recent window.
+//! title rows, and the newest rows of a recent window. Only the sessions with rows in that window
+//! are read, whole: the table holds every session the replay ever played.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -37,6 +38,12 @@ use crate::server::{ApiError, AppState, query_int};
 
 const ROW_ID: &str = "_row_id";
 const MAX_SESSIONS: u32 = 100_000;
+/// Every replayed session lasts 30 minutes (see `build_pool.py`), so a session with rows in a
+/// window has all of them from this long before it.
+const SESSION_MS: i64 = 30 * 60_000;
+/// The most rows of the window a read returns, the newest: at thousands of sessions a window
+/// holds millions. Folds append rows above all earlier row IDs, so they are the last row IDs.
+const MAX_EVENTS: u64 = 200_000;
 
 /// A table as JSON columns, timestamps as milliseconds since the epoch.
 pub fn json_columns(batch: &RecordBatch) -> Result<Value> {
@@ -233,7 +240,15 @@ async fn newest_row(table: &Table, start: u64) -> Result<Option<u64>> {
     Ok((!ids.is_empty() && ids.is_valid(0)).then(|| ids.value(0)))
 }
 
-async fn sessions(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
+/// Rows observed at or after `since_ms`; the filter skips older folds' files by their statistics.
+pub(crate) fn observed_since(since_ms: i64) -> Result<Expr> {
+    Ok(expr::gt_eq(
+        expr::col("observed_time"),
+        timestamp_literal(since_ms.wrapping_mul(1_000_000))?,
+    ))
+}
+
+async fn sessions(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<RecordBatch> {
     let projection = vec![
         named("session_id", expr::col("session_id"))?,
         named("replay_pass", expr::col("replay_pass"))?,
@@ -299,6 +314,7 @@ async fn sessions(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
     let scan = table
         .scan(ScanOptions {
             projection: Some(projection),
+            filter: Some(expression(observed_since(since_ms)?)?),
             row_ids: row_ids(rows),
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates,
@@ -317,10 +333,13 @@ async fn sessions(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
     Ok(arrow_select::filter::filter_record_batch(&rows, &keep)?)
 }
 
-async fn texts(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
-    let filter = expr::or(
-        expr::eq(expr::col("name"), expr::lit("user_prompt")),
-        expr::eq(expr::col("name"), expr::lit("ai_title")),
+async fn texts(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<RecordBatch> {
+    let filter = expr::and(
+        observed_since(since_ms)?,
+        expr::or(
+            expr::eq(expr::col("name"), expr::lit("user_prompt")),
+            expr::eq(expr::col("name"), expr::lit("ai_title")),
+        ),
     );
     let scan = table
         .scan(ScanOptions {
@@ -343,12 +362,8 @@ async fn texts(table: &Table, rows: Range<u64>) -> Result<RecordBatch> {
     read_all(scan).await
 }
 
+/// The rows of `rows` observed since `since_ms`.
 async fn recent(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<RecordBatch> {
-    // The time filter skips older folds' files by their statistics.
-    let filter = expr::gt_eq(
-        expr::col("observed_time"),
-        timestamp_literal(since_ms.wrapping_mul(1_000_000))?,
-    );
     let scan = table
         .scan(ScanOptions {
             columns: Some(
@@ -364,7 +379,7 @@ async fn recent(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<Record
                 .map(str::to_owned)
                 .to_vec(),
             ),
-            filter: Some(expression(filter)?),
+            filter: Some(expression(observed_since(since_ms)?)?),
             row_ids: row_ids(rows),
             row_id_column: Some(ROW_ID.to_owned()),
             ..ScanOptions::default()
@@ -412,12 +427,14 @@ pub async fn live_rows(
         return Ok(Json(json!({"version": version_id, "newestRow": null})));
     };
     let rows = after..newest + 1;
+    let sessions_since = since_ms.saturating_sub(SESSION_MS);
+    let newest_rows = rows.start.max((newest + 1).saturating_sub(MAX_EVENTS))..rows.end;
     let started = Instant::now();
     let (sessions, texts, events, outcomes) = tokio::try_join!(
-        timed(sessions(&table, rows.clone())),
-        timed(texts(&table, rows.clone())),
-        timed(recent(&table, rows.clone(), since_ms)),
-        timed(outcomes(&table, rows)),
+        timed(sessions(&table, rows.clone(), sessions_since)),
+        timed(texts(&table, rows.clone(), sessions_since)),
+        timed(recent(&table, newest_rows, since_ms)),
+        timed(outcomes(&table, rows, sessions_since)),
     )
     .map_err(ApiError::internal)?;
     let scanned = started.elapsed();

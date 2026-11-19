@@ -104,9 +104,8 @@ export function SessionsPage() {
       <header className="at-page-head">
         <h1 className="a-title">Sessions</h1>
         <p className="app-title-meta">
-          {compact(roots.length)} sessions so far, newest activity first, with {compact(subagentCount)} subagents listed under the
-          sessions that started them. A session's replay number says which pass of SWE-chat started it. Each pass repeats every
-          session under a new ID.
+          {compact(roots.length)} recent sessions, newest activity first, with {compact(subagentCount)} subagents listed under the
+          sessions that started them. Each replays a recorded SWE-chat session under a new ID.
         </p>
       </header>
 
@@ -220,7 +219,6 @@ export function SessionsPage() {
                         <span className="at-subagent-toggle is-empty" aria-hidden="true" />
                       )}
                       <span className="at-title-text">{sessionTitle(s)}</span>
-                      <span className="app-count">replay {s.replayPass}</span>
                     </div>
                   </td>
                   <SessionCells session={s} now={now} />

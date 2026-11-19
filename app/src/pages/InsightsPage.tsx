@@ -186,7 +186,7 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
             <MeterList label="Prompts by pushback" meters={share(byPushback)} />
           </Panel>
           {subagentTypes.length > 0 && (
-            <Panel title="Subagents by type, across every replay pass">
+            <Panel title="Subagents by type">
               <MeterList label="Subagents by type" meters={subagentTypes} />
             </Panel>
           )}

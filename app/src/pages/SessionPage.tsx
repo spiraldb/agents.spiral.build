@@ -115,7 +115,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
             </div>
           )}
           {session.parentId && <div><dt>Type</dt><dd><SubagentTag session={session} /></dd></div>}
-          <div><dt>Replay</dt><dd title={session.sourceSessionId}>Pass {session.replayPass} of SWE-chat session <span className="at-mono">{shortId(session.sourceSessionId)}</span></dd></div>
+          <div><dt>Replay</dt><dd title={session.sourceSessionId}>SWE-chat session <span className="at-mono">{shortId(session.sourceSessionId)}</span></dd></div>
           <div><dt>Agent</dt><dd><span className={`at-agent at-harness-${harnessKey(session.harness)}`}><span className="at-swatch" aria-hidden="true" />{session.harness ?? "Unknown"}</span></dd></div>
           {session.repo && <div><dt>Repository</dt><dd className="at-mono">{repoName(session.repo)}</dd></div>}
           {session.model && <div><dt>Model</dt><dd className="at-mono">{session.model}</dd></div>}

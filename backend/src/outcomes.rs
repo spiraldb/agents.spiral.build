@@ -14,6 +14,7 @@ use spiral::{Expression, ScanOptions, Table, expr};
 
 use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
 use crate::engine::json_object;
+use crate::reads::observed_since;
 
 /// The span SWE-chat writes when a session ends.
 fn is_session_span() -> expr::Expr {
@@ -89,9 +90,9 @@ pub fn outcome(attributes: &Map<String, Value>, ended_at_ms: Option<i64>) -> Val
     })
 }
 
-/// The outcomes of sessions that ended in `rows`: per session, when it ended, its success score,
-/// the user's persona and the agent's share of the committed lines, as JSON columns.
-pub async fn outcomes(table: &Table, rows: Range<u64>) -> Result<Value> {
+/// The outcomes of sessions that ended in `rows` since `since_ms`: per session, when it ended, its
+/// success score, the user's persona and the agent's share of the committed lines, as JSON columns.
+pub async fn outcomes(table: &Table, rows: Range<u64>, since_ms: i64) -> Result<Value> {
     let scan = table
         .scan(ScanOptions {
             columns: Some(
@@ -99,7 +100,10 @@ pub async fn outcomes(table: &Table, rows: Range<u64>) -> Result<Value> {
                     .map(str::to_owned)
                     .to_vec(),
             ),
-            filter: Some(expression(is_session_span())?),
+            filter: Some(expression(expr::and(
+                observed_since(since_ms)?,
+                is_session_span(),
+            ))?),
             row_ids: row_ids(rows),
             ..ScanOptions::default()
         })

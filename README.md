@@ -52,7 +52,9 @@ and return JSON columns:
 
 - `GET /api/live/rows?after=&version=&since_ms=`: what `observations_live` gained after a row ID,
   unless its version is unchanged: one aggregate per session, the prompt and title rows, and the
-  rows of a recent window;
+  newest 200,000 rows observed since `since_ms`. Only sessions with rows from 30 minutes before
+  `since_ms` on are read, whole, as a replayed session lasts 30 minutes: the table holds every
+  session the replay ever played;
 - `GET /api/sessions/{id}/events?after=`: one session's rows, found through the bloom filter, and
   the session's outcome once it has ended;
 - `GET /api/insights?since_ms=`: tool calls and failures per tool, Bash commands by kind, prompts
@@ -281,10 +283,6 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 
 ## Known gaps
 
-- The app's first load aggregates the whole table: 560 sessions from 220,000 rows in 4 files took
-  0.4–0.7 s on a local stack, but an aggregate keeps at most 100,000 sessions exactly, which a
-  hosted replay passes in about two weeks. A long-running deployment should bound the sessions
-  list to a recent window.
 - A session's harness is the least `service_name` among its rows and its model the greatest
   `provided_model_name`: aggregates offer min and max, not the most common value.
 - Unlike o11y, tabs do not coordinate session renewal through Web Locks: two tabs renewing at
