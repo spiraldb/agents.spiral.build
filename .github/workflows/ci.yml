@@ -18,8 +18,11 @@ jobs:
       - name: Install the pinned toolchain
         # rust-toolchain.toml names the version and its rustfmt and clippy components.
         run: rustup toolchain install
-      # After the toolchain, which keys the cache.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Runners come with different stable toolchains besides the pinned one, which would
+          # change the key from runner to runner; rust-toolchain.toml keys the cache instead.
+          add-rust-environment-hash-key: false
       - name: Prepare libspiral for the embedded ScanDAL
         run: deploy/native-runtime.sh
       - name: Format
