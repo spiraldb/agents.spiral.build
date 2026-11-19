@@ -37,9 +37,10 @@ use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 
 /// How often the roller looks whether folds have reached new batches.
 const ROLL_CHECK: Duration = Duration::from_secs(5);
-/// The most batches one read of the live table covers: a minute and a half at the replay's
-/// 10 s interval.
-const BATCHES_PER_READ: i64 = 9;
+/// The most batches one read of the live table covers: half a minute at the replay's 10 s
+/// interval. A read decodes every row's output to find failed tools, and the replayer's memory
+/// holds the pool too: at 5,000 sessions a backfill reading 9 batches at a time grew it by 3 GB.
+const BATCHES_PER_READ: i64 = 3;
 /// How far back an empty rollup table starts: two hours of batches, more than any page shows.
 const BACKFILL_BATCHES: i64 = 720;
 /// How much of a prompt a rollup keeps; the app shows a prompt's first line.
