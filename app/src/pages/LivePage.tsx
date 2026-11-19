@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { FlowStrip } from "../components/FlowStrip.tsx";
@@ -6,7 +6,6 @@ import { LiveFeed } from "../components/LiveFeed.tsx";
 import { SessionPanel } from "../components/SessionPanel.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
-import { SessionField } from "../components/SessionField.tsx";
 import { Sparkline } from "../components/Sparkline.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
@@ -15,11 +14,12 @@ import { BUCKET_MS, type Bucket, type FeedItem, type Session } from "../data/liv
 import { clock, compact, duration, harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 
+// three.js arrives in a chunk of its own, so the page and its numbers draw first.
+const SpiralField = lazy(() => import("../components/SpiralField.tsx").then((module) => ({ default: module.SpiralField })));
+
 /** Points in each throughput line, whatever the range. */
 const SERIES_POINTS = 30;
 const ACTIVE_MS = 2 * 60_000;
-/** The field shows the sessions that worked this recently. */
-const FIELD_MS = 5 * 60_000;
 /** The sessions the ribbon follows at once. */
 const FOLLOWED = 14;
 /** The happenings the list beside the field shows. */
@@ -58,10 +58,6 @@ export function LivePage() {
   const active = live.sessions.filter((s) => s.firstSeen <= asOf && s.lastSeen >= asOf - ACTIVE_MS && !s.outcome);
   const subagents = active.filter((s) => s.parentId).length;
   const sessions = active.length - subagents;
-  const fieldSessions = useMemo(
-    () => live.sessions.filter((s) => !s.parentId && s.firstSeen <= asOf && s.lastSeen >= asOf - FIELD_MS),
-    [live.sessions, asOf],
-  );
   const followed = useFollowed(live.sessions, asOf);
   const followedEvents = useFollowedEvents(followed, asOf - range.ms);
   const nowLabel = pausedAt === undefined ? "now" : clock(pausedAt);
@@ -90,6 +86,13 @@ export function LivePage() {
 
       <ReplayerControls playing={active.length} readMs={live.readMs} />
 
+      <section className="at-section at-spiral-section" aria-label="Every session and every event">
+        <Suspense fallback={<div className="at-spiral-plot" style={{ height: 560 }} aria-busy="true" />}>
+          <SpiralField asOf={asOf} pausedAt={pausedAt} onOpen={setPanel} />
+        </Suspense>
+        <Happenings items={live.feed} byId={live.byId} asOf={asOf} onOpen={setPanel} />
+      </section>
+
       <div className="at-metrics" role="group" aria-label={`Throughput per minute, past ${range.span}`}>
         <Rate label="Events per minute" last={minute.events} values={series.events} range={range} nowLabel={nowLabel} />
         <Rate label="Tool calls per minute" last={minute.toolCalls} values={series.toolCalls} range={range} nowLabel={nowLabel} />
@@ -107,18 +110,6 @@ export function LivePage() {
           </div>
         </div>
         <FlowStrip seconds={live.seconds} from={asOf - range.ms} to={asOf} label={`Events per second over the past ${range.span}`} />
-      </section>
-
-      <section className="at-section at-field-section">
-        <div className="at-field-main">
-          <h2 className="a-section">Every session</h2>
-          <p className="at-section-copy">
-            Each cell is a session that worked in the past {duration(FIELD_MS)}, in the order they started, colored by what it is
-            doing. A cell flashes when that changes; open one to read it.
-          </p>
-          <SessionField sessions={fieldSessions} asOf={asOf} onOpen={setPanel} />
-        </div>
-        <Happenings items={live.feed} byId={live.byId} asOf={asOf} onOpen={setPanel} />
       </section>
 
       <section className="at-section">

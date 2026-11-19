@@ -293,6 +293,10 @@ the scripts use the Python `spiral-sdk` 0.16.67 or later.
    cd app && npm install && npm run dev
    ```
 
+   To work on the Live page without a backend, open http://127.0.0.1:3100/live?simulate=5000: the
+   dev server then plays that many sessions in the page itself, at the replay's pace and folded
+   every 15 seconds, up to the replayer's 100,000. Production builds leave the simulation out.
+
 The browser reaches ScanDAL only through the backend. The ScanDAL server it uses must include
 [spiraldb/spiraldb#10575](https://github.com/spiraldb/spiraldb/pull/10575). A local stack's
 object store is plain-HTTP `localhost`, which the server refuses as a custom endpoint: build it

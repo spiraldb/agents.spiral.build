@@ -11,6 +11,10 @@ export const BUCKET_MS = 10_000;
 const FORGET_AFTER_MS = 5 * 60_000;
 /** The most feed items the store keeps. */
 const FEED_ITEMS = 80;
+/** How long merging a read's sessions runs before it lets the page draw a frame. */
+const SLICE_MS = 8;
+
+const nextTask = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
 /** A session as the backend adds up its rollup rows. */
 export interface Session {
@@ -164,6 +168,7 @@ export class LiveStore {
   readonly playhead = new Playhead();
   private snapshot = EMPTY;
   private readonly listeners = new Set<() => void>();
+  private readonly deltaListeners = new Set<(delta: Session) => void>();
   private readonly sessions = new Map<string, Session>();
   /** Events per kind and tokens, by the second they came in. */
   private readonly seconds = new Map<number, Partial<Record<Kind, number>>>();
@@ -183,6 +188,15 @@ export class LiveStore {
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  };
+
+  /**
+   * Calls `listener` with each session's rows as reads after the first bring them: what the
+   * session did in the batches folded since the previous read, for views that show each event.
+   */
+  subscribeDeltas = (listener: (delta: Session) => void): (() => void) => {
+    this.deltaListeners.add(listener);
+    return () => this.deltaListeners.delete(listener);
   };
 
   start(): void {
@@ -223,7 +237,7 @@ export class LiveStore {
       await this.poll(started);
       if (this.foldedThrough !== undefined) this.playhead.observe(this.foldedThrough, started, Date.now());
     } catch (error) {
-      this.publish({ status: "error", error: error instanceof Error ? error.message : String(error) });
+      this.publishStatus({ status: "error", error: error instanceof Error ? error.message : String(error) });
       throw error;
     }
   }
@@ -237,6 +251,7 @@ export class LiveStore {
       after_sessions: String(this.afterSessions),
     });
     const got = await api<LivePoll>(`/api/live?${params}`);
+    const readMs = Date.now() - started;
     if (generation !== this.generation) return;
     for (const [second, kind, events, tokens] of got.activity) {
       if (!isKind(kind)) continue;
@@ -245,12 +260,29 @@ export class LiveStore {
       this.seconds.set(second, counts);
       this.tokens.set(second, (this.tokens.get(second) ?? 0) + tokens);
     }
-    for (const wire of got.sessions) this.merge(fromWire(wire), firstRead);
+    // A fold of many sessions merges in slices, so frames keep coming while it does.
+    let slice = performance.now();
+    for (const wire of got.sessions) {
+      const delta = fromWire(wire);
+      if (!firstRead) for (const listener of this.deltaListeners) listener(delta);
+      this.merge(delta, firstRead);
+      if (performance.now() - slice > SLICE_MS) {
+        await nextTask();
+        slice = performance.now();
+      }
+    }
     const gained = got.afterActivity > this.afterActivity || got.afterSessions > this.afterSessions;
-    this.afterActivity = got.afterActivity;
+    // A longer range asked for while this read merged reads the activity again.
+    if (generation === this.generation) this.afterActivity = got.afterActivity;
     this.afterSessions = got.afterSessions;
-    this.forget();
-    this.publish({ status: "live", readMs: Date.now() - started, rowsSeenAt: !firstRead && gained ? Date.now() : undefined });
+    const patch = { status: "live" as const, readMs, rowsSeenAt: !firstRead && gained ? Date.now() : undefined };
+    // Most reads find no new fold: they change the status alone, not the sessions and counts.
+    if (firstRead || gained || got.activity.length > 0 || got.sessions.length > 0) {
+      this.forget();
+      this.publish(patch);
+    } else {
+      this.publishStatus(patch);
+    }
   }
 
   /** Adds what a session gained to what the store has of it, and tells the feed what changed. */
@@ -314,6 +346,18 @@ export class LiveStore {
     }
     for (const [id, s] of this.sessions) if (s.lastSeen < cutoff - FORGET_AFTER_MS) this.sessions.delete(id);
     this.feed = this.feed.sort((a, b) => b.at - a.at).slice(0, FEED_ITEMS);
+  }
+
+  /** Publishes `patch`, keeping the sessions and counts of the previous snapshot. */
+  private publishStatus(patch: Partial<LiveSnapshot>): void {
+    this.snapshot = {
+      ...this.snapshot,
+      ...patch,
+      rowsSeenAt: patch.rowsSeenAt ?? this.snapshot.rowsSeenAt,
+      readMs: patch.readMs ?? this.snapshot.readMs,
+    };
+    if (patch.status !== "error") delete this.snapshot.error;
+    for (const listener of this.listeners) listener();
   }
 
   private publish(patch: Partial<LiveSnapshot>): void {
