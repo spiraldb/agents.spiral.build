@@ -226,11 +226,14 @@ pub(crate) fn timestamp_literal(nanos: i64) -> Result<Expr> {
     Ok(Expr::decode(literal.encode_to_vec().as_slice())?)
 }
 
-/// The newest row ID at or after `start`, or None when there is none.
-async fn newest_row(table: &Table, start: u64) -> Result<Option<u64>> {
+/// The newest row ID at or after `start` among the rows observed since `since_ms`, or None when
+/// there is none. The newest rows are those of the last fold, which arrived last: the time filter
+/// skips every older fold's files, which a first read would otherwise scan to the table's start.
+async fn newest_row(table: &Table, start: u64, since_ms: i64) -> Result<Option<u64>> {
     let scan = table
         .scan(ScanOptions {
             columns: Some(vec!["batch_seq".to_owned()]),
+            filter: Some(expression(observed_since(since_ms)?)?),
             row_id_column: Some(ROW_ID.to_owned()),
             row_ids: row_ids(start..u64::MAX),
             emit: Some(top_by(ROW_ID, true)),
@@ -443,7 +446,7 @@ pub async fn live_rows(
     if version_id == version {
         return Ok(Json(json!({"version": version, "unchanged": true})));
     }
-    let Some(newest) = newest_row(&table, after)
+    let Some(newest) = newest_row(&table, after, since_ms)
         .await
         .map_err(ApiError::internal)?
     else {
