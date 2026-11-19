@@ -18,6 +18,8 @@ jobs:
       - name: Install the pinned toolchain
         # rust-toolchain.toml names the version and its rustfmt and clippy components.
         run: rustup toolchain install
+      # After the toolchain, which keys the cache.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Prepare libspiral for the embedded ScanDAL
         run: deploy/native-runtime.sh
       - name: Format
@@ -59,11 +61,18 @@ jobs:
       - run: npm ci
       - run: npm run build
 
+  # A push to main deploys, and the deploy builds and smoke-tests the same images first.
   images:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          version: v0.38.2
+      # Gives build-images.sh the Actions cache's address and token for its layer cache.
+      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - name: Build and smoke-test the image pair
         run: deploy/container/build-images.sh "$GITHUB_SHA"
