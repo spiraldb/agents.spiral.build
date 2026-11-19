@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use arrow_array::{
     Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
 };
@@ -428,40 +428,26 @@ impl Replay {
         max_rows: usize,
         max_bytes: usize,
     ) -> Result<Option<(RecordBatch, ReplayState)>> {
+        if self.run.is_none() {
+            bail!("start the replay first");
+        }
         // Batches come once an interval: they take the rows due by the last interval boundary.
         let due_by = (now_ns - DUE_MARGIN_NS).div_euclid(self.interval_ns) * self.interval_ns;
-        let run = self
-            .run
-            .as_ref()
-            .ok_or_else(|| anyhow!("start the replay first"))?;
-        if due_by <= run.emitted_before {
-            return Ok(None);
-        }
         let gathering = Instant::now();
-        let mut due = self.due(run, run.emitted_before, due_by);
         let cap = max_rows.min(max_bytes / self.pool.row_bytes).max(1);
-        let mut until = if due.len() > cap {
-            narrowed(&mut due, cap)
-        } else {
-            due_by
+        let Some((mut due, mut until)) = self.next_due(due_by, cap) else {
+            return Ok(None);
         };
         let gather = gathering.elapsed();
         let shaping = Instant::now();
         // The cap follows the rows' average size; a batch of larger rows narrows until it fits.
         let mut batch = self.replayed(&due)?;
-        while batch
-            .as_ref()
-            .is_some_and(|b| batch_bytes(b) > SEGMENT_BYTES)
-            && due.len() > 1
-        {
+        while batch_bytes(&batch) > SEGMENT_BYTES && due.len() > 1 {
             let half = due.len() / 2;
             until = narrowed(&mut due, half);
             batch = self.replayed(&due)?;
         }
         self.emitted(until);
-        let Some(batch) = batch else {
-            return Ok(None);
-        };
         let run = self.run.as_mut().expect("a started replay");
         let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
         self.timings = BatchTimings {
@@ -481,6 +467,31 @@ impl Replay {
         };
         run.batch_seq += 1;
         Ok(Some((rows, state)))
+    }
+
+    /// The rows of the next batch due by `due_by`, and when they end: at most `cap` rows, and at
+    /// most an interval's, so a replay that fell behind gathers no more than one batch at a time.
+    /// A stretch without rows only moves the replay on. None once every row due has been emitted.
+    fn next_due(&mut self, due_by: i64, cap: usize) -> Option<(Vec<Due>, i64)> {
+        loop {
+            let run = self.run.as_ref().expect("a started replay");
+            let from = run.emitted_before;
+            if due_by <= from {
+                return None;
+            }
+            let end = due_by.min(from + self.interval_ns);
+            let mut due = self.due(run, from, end);
+            if due.is_empty() {
+                self.emitted(end);
+                continue;
+            }
+            let until = if due.len() > cap {
+                narrowed(&mut due, cap)
+            } else {
+                end
+            };
+            return Some((due, until));
+        }
     }
 
     /// The rows the players reach in `(from, until]`, in the order they arrive.
@@ -525,11 +536,8 @@ impl Replay {
     }
 
     /// The pool rows of `due` as their players replay them: timestamps moved to the wall times the
-    /// players reach them, new IDs, and the lineage columns. None when nothing is due.
-    fn replayed(&self, due: &[Due]) -> Result<Option<RecordBatch>> {
-        if due.is_empty() {
-            return Ok(None);
-        }
+    /// players reach them, new IDs, and the lineage columns.
+    fn replayed(&self, due: &[Due]) -> Result<RecordBatch> {
         let batches: Vec<&RecordBatch> = self.pool.batches.iter().collect();
         let indices: Vec<(usize, usize)> = due.iter().map(|due| due.row).collect();
         let rows = interleave_record_batch(&batches, &indices)?;
@@ -584,10 +592,10 @@ impl Replay {
         )));
         fields.push(Field::new("source_session_id", DataType::Utf8, true));
         columns.push(Arc::new(sessions));
-        Ok(Some(RecordBatch::try_new(
+        Ok(RecordBatch::try_new(
             Arc::new(Schema::new(fields)),
             columns,
-        )?))
+        )?)
     }
 }
 
@@ -951,6 +959,31 @@ mod tests {
         resumed.start(Some(&state), 4, 150 * S, false);
         rows.extend(emit(&mut resumed, 300 * S));
         assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn a_replay_behind_the_clock_catches_up_an_interval_at_a_time() {
+        for players in [1, 40] {
+            let mut whole = replay();
+            whole.start(None, players, 100 * S, false);
+            let expected = emit(&mut whole, 300 * S);
+
+            let mut behind = replay();
+            behind.start(None, players, 100 * S, false);
+            let mut rows = Vec::new();
+            while let Some((due, until)) = behind.next_due(300 * S, 7) {
+                // A batch spans less than an interval, however far behind the replay is.
+                assert!(until - due[0].wall < behind.interval_ns);
+                // Past the cap only rows that arrive with the last one it keeps.
+                assert!(due.iter().skip(7).all(|due| due.wall == until));
+                rows.extend(
+                    due.iter()
+                        .map(|due| (due.wall, due.player, due.group, due.turn.turn, due.row)),
+                );
+                behind.emitted(until);
+            }
+            assert_eq!(rows, expected);
+        }
     }
 
     #[test]
