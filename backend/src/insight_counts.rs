@@ -27,11 +27,11 @@ use crate::platform::{LIVE, installation_client, main_head};
 use crate::reads::expression;
 use crate::snapshot::{CURRENT_FOR, FOLLOW_EVERY, KEEP_MS, MAX_FAILURES};
 
-/// Batches the first reads count at once, about ten minutes of them, so no read keeps apart too
-/// many groups of files.
-const LOAD_BATCHES: usize = 60;
-/// Groups a per-batch count keeps: a batch holds a few thousand tool calls.
-const MAX_BATCH_GROUPS: u32 = 200_000;
+/// Batches the first reads count at once, about five minutes of them: a batch touches up to about
+/// a thousand files, so a read's groups stay well within MAX_BATCH_GROUPS.
+const LOAD_BATCHES: usize = 30;
+/// Groups a per-batch count keeps: the most a ScanDAL aggregate allows.
+const MAX_BATCH_GROUPS: u32 = 100_000;
 const NS_PER_MS: i64 = 1_000_000;
 
 /// What one batch adds to each of the page's counts.
