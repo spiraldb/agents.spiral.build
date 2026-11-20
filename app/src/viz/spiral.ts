@@ -141,15 +141,18 @@ const CORE_VERTEX = /* glsl */ `
 const CORE_FRAGMENT = /* glsl */ `
   uniform float uCore;
   uniform float uLevel;
+  uniform float uHot;
   uniform vec3 uInk;
   varying vec2 vUv;
   void main() {
+    // A glow with no rim, so motes fade into it rather than strike a disc.
     float d = length(vUv) / uCore;
-    float body = 1.0 - smoothstep(0.2, 0.32, d);
-    float halo = (1.0 - smoothstep(0.25, 0.95, d)) * (0.06 + 0.22 * uLevel);
-    float alpha = clamp(body * (0.55 + 0.35 * uLevel) + halo, 0.0, 1.0);
+    float glow = pow(max(0.0, 1.0 - d), 2.5);
+    float alpha = glow * (0.35 + 0.55 * uLevel);
     if (alpha < 0.01) discard;
-    gl_FragColor = vec4(uInk, alpha);
+    // On a dark page its center runs hot as events land, like the motes' heads.
+    vec3 color = mix(uInk, vec3(1.0), uHot * glow * glow * (0.2 + 0.5 * uLevel));
+    gl_FragColor = vec4(color, alpha);
   }
 `;
 

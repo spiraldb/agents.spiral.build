@@ -345,7 +345,12 @@ export class LiveStore {
       }
     }
     for (const [id, s] of this.sessions) if (s.lastSeen < cutoff - FORGET_AFTER_MS) this.sessions.delete(id);
-    this.feed = this.feed.sort((a, b) => b.at - a.at).slice(0, FEED_ITEMS);
+    // A fold's items come ahead of the shown time, often more than the cap: keep them all until
+    // they show, and the newest of those already shown.
+    const shownAt = this.heldAt ?? this.playhead.timeAt(Date.now());
+    this.feed.sort((a, b) => b.at - a.at);
+    const ahead = this.feed.findIndex((item) => item.at <= shownAt);
+    this.feed = this.feed.slice(0, (ahead < 0 ? this.feed.length : ahead) + FEED_ITEMS);
   }
 
   /** Publishes `patch`, keeping the sessions and counts of the previous snapshot. */
