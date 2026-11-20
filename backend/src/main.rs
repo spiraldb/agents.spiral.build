@@ -26,6 +26,7 @@ mod server;
 mod sessions;
 mod setup;
 mod slices;
+mod snapshot;
 mod status;
 mod subagents;
 

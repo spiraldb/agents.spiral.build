@@ -4,6 +4,7 @@
 //! The list reads the sessions active in a window, filters, sorts and pages them here, and sends
 //! one page: what a page sends grows with the page, not with the sessions running.
 
+use std::array;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
@@ -23,6 +24,7 @@ use crate::platform::SESSIONS;
 use crate::reads::{expression, timestamp_literal, user_table};
 use crate::rollup::untimed;
 use crate::server::{ApiError, AppState, query_int};
+use crate::snapshot::admit;
 
 /// The most sessions one aggregate keeps apart; more fold into one row without a session.
 const MAX_SESSIONS: u32 = 100_000;
@@ -135,6 +137,15 @@ pub fn session_and_subagents(id: &str) -> Expr {
 
 /// The sessions of `session_rollup` rows that `filter` keeps, each its rows added up.
 pub async fn sessions(table: &Table, filter: Expr) -> Result<Vec<Session>> {
+    Ok(tallies_where(table, filter)
+        .await?
+        .iter()
+        .map(Tally::session)
+        .collect())
+}
+
+/// The `session_rollup` rows that `filter` keeps, added up by session.
+pub async fn tallies_where(table: &Table, filter: Expr) -> Result<Vec<Tally>> {
     use AggregateFunction::{Max, Min, Sum};
     let aggregate =
         |name: &str, function: fn(ColumnAggregate) -> AggregateFunction, column: &str| {
@@ -185,10 +196,115 @@ pub async fn sessions(table: &Table, filter: Expr) -> Result<Vec<Session>> {
             ..ScanOptions::default()
         })
         .await?;
-    from_rows(&read_all(scan).await?)
+    tallies(&read_all(scan).await?)
 }
 
-fn from_rows(rows: &RecordBatch) -> Result<Vec<Session>> {
+/// One session's `session_rollup` rows added up as the aggregate adds them. The state, prompt and
+/// title keep the time that leads them, so adding more rows picks what the aggregate would.
+#[derive(Clone, Debug, Default)]
+pub struct Tally {
+    pub id: String,
+    parent: Option<String>,
+    source: Option<String>,
+    agent_type: Option<String>,
+    harness: Option<String>,
+    model: Option<String>,
+    repo: Option<String>,
+    user: Option<String>,
+    pub first_at: i64,
+    pub last_at: i64,
+    state: Option<String>,
+    /// Events, tool calls, model turns, errors, input and output tokens.
+    counts: [i64; 6],
+    prompt: Option<String>,
+    ai_title: Option<String>,
+    ended_at: Option<i64>,
+    success: Option<f64>,
+    persona: Option<String>,
+    agent_share: Option<f64>,
+    /// The newest batch the rows came from.
+    pub batch: i64,
+}
+
+impl Tally {
+    /// Adds `other`'s rows: the sums, minimums and maximums the aggregate takes, nulls ignored.
+    pub fn add(&mut self, other: &Tally) {
+        let max = |mine: &mut Option<String>, theirs: &Option<String>| {
+            if *theirs > *mine {
+                mine.clone_from(theirs);
+            }
+        };
+        let min = |mine: &mut Option<String>, theirs: &Option<String>| {
+            if theirs.is_some() && (mine.is_none() || *theirs < *mine) {
+                mine.clone_from(theirs);
+            }
+        };
+        let max_real = |mine: &mut Option<f64>, theirs: Option<f64>| {
+            if let Some(value) = theirs
+                && mine.is_none_or(|m| value > m)
+            {
+                *mine = Some(value);
+            }
+        };
+        max(&mut self.parent, &other.parent);
+        max(&mut self.source, &other.source);
+        max(&mut self.agent_type, &other.agent_type);
+        min(&mut self.harness, &other.harness);
+        max(&mut self.model, &other.model);
+        max(&mut self.repo, &other.repo);
+        max(&mut self.user, &other.user);
+        self.first_at = self.first_at.min(other.first_at);
+        self.last_at = self.last_at.max(other.last_at);
+        max(&mut self.state, &other.state);
+        for (mine, theirs) in self.counts.iter_mut().zip(other.counts) {
+            *mine += theirs;
+        }
+        min(&mut self.prompt, &other.prompt);
+        max(&mut self.ai_title, &other.ai_title);
+        self.ended_at = self.ended_at.max(other.ended_at);
+        max_real(&mut self.success, other.success);
+        max(&mut self.persona, &other.persona);
+        max_real(&mut self.agent_share, other.agent_share);
+        self.batch = self.batch.max(other.batch);
+    }
+
+    /// The session the rows tell of.
+    pub fn session(&self) -> Session {
+        Session {
+            id: self.id.clone(),
+            parent: self.parent.clone(),
+            source: self.source.clone(),
+            agent_type: self.agent_type.clone(),
+            harness: self.harness.clone(),
+            model: self.model.clone(),
+            repo: self.repo.clone(),
+            user: self.user.clone(),
+            first_at: self.first_at,
+            last_at: self.last_at,
+            state: self.state.as_deref().map(|state| {
+                let (at, kind) = untimed(state);
+                (at, kind.to_owned())
+            }),
+            events: self.counts[0],
+            tool_calls: self.counts[1],
+            llm_turns: self.counts[2],
+            errors: self.counts[3],
+            input_tokens: self.counts[4],
+            output_tokens: self.counts[5],
+            prompt: self.prompt.as_deref().map(|p| untimed(p).1.to_owned()),
+            ai_title: self.ai_title.as_deref().map(|t| untimed(t).1.to_owned()),
+            ended_at: self.ended_at,
+            success: self.success,
+            persona: self.persona.clone(),
+            agent_share: self.agent_share,
+            batch: self.batch,
+        }
+    }
+}
+
+/// `rows` as tallies: rows the aggregate added up, or `session_rollup`'s own, whose columns have
+/// the same names.
+pub fn tallies(rows: &RecordBatch) -> Result<Vec<Tally>> {
     let text = |name: &str| strings(column(rows, name)?.as_ref());
     let number = |name: &str| i64_values(column(rows, name)?.as_ref());
     let real = |name: &str| -> Result<Vec<Option<f64>>> {
@@ -232,12 +348,11 @@ fn from_rows(rows: &RecordBatch) -> Result<Vec<Session>> {
     let get = |array: &arrow_array::StringArray, i: usize| {
         (!array.is_null(i)).then(|| array.value(i).to_owned())
     };
-    let mut sessions = Vec::with_capacity(rows.num_rows());
+    let mut tallies = Vec::with_capacity(rows.num_rows());
     for i in 0..rows.num_rows() {
         // Sessions past the aggregate's cap fold into one row without a session.
         let Some(id) = get(&ids, i) else { continue };
-        let count = |c: usize| counts[c][i].unwrap_or(0);
-        sessions.push(Session {
+        tallies.push(Tally {
             id,
             parent: get(&parents, i),
             source: get(&sources, i),
@@ -248,18 +363,10 @@ fn from_rows(rows: &RecordBatch) -> Result<Vec<Session>> {
             user: get(&users, i),
             first_at: first[i].unwrap_or(0),
             last_at: last[i].unwrap_or(0),
-            state: get(&states, i).map(|state| {
-                let (at, kind) = untimed(&state);
-                (at, kind.to_owned())
-            }),
-            events: count(0),
-            tool_calls: count(1),
-            llm_turns: count(2),
-            errors: count(3),
-            input_tokens: count(4),
-            output_tokens: count(5),
-            prompt: get(&prompts, i).map(|p| untimed(&p).1.to_owned()),
-            ai_title: get(&titles, i).map(|t| untimed(&t).1.to_owned()),
+            state: get(&states, i),
+            counts: array::from_fn(|c| counts[c][i].unwrap_or(0)),
+            prompt: get(&prompts, i),
+            ai_title: get(&titles, i),
             ended_at: ended[i],
             success: success[i],
             persona: get(&personas, i),
@@ -267,7 +374,7 @@ fn from_rows(rows: &RecordBatch) -> Result<Vec<Session>> {
             batch: batches[i].unwrap_or(-1),
         });
     }
-    Ok(sessions)
+    Ok(tallies)
 }
 
 /// `session_rollup`, read with the signed-in user's own credential.
@@ -326,10 +433,18 @@ pub async fn list(
     let since_ms = query_int(&query, "since_ms", 0)?;
     let offset = query_int(&query, "offset", 0)?.max(0) as usize;
     let param = |name: &str| query.get(name).map(String::as_str).unwrap_or_default();
-    let table = rollup_table(&state, &headers).await?;
-    let all = sessions(&table, active_since(since_ms).map_err(ApiError::internal)?)
-        .await
-        .map_err(ApiError::internal)?;
+    let all = match state.snapshot.sessions_since(since_ms) {
+        Some(all) => {
+            admit(&state, &headers).await?;
+            all
+        }
+        None => {
+            let table = rollup_table(&state, &headers).await?;
+            sessions(&table, active_since(since_ms).map_err(ApiError::internal)?)
+                .await
+                .map_err(ApiError::internal)?
+        }
+    };
 
     let mut subagents: HashMap<&str, Vec<&Session>> = HashMap::new();
     let mut roots: Vec<&Session> = Vec::new();
@@ -407,6 +522,14 @@ pub async fn summary(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    if let Some(family) = state.snapshot.family(&session_id) {
+        admit(&state, &headers).await?;
+        return Ok(Json(json!({
+            "session": family.session.json(),
+            "parent": family.parent.as_ref().map(Session::json),
+            "subagents": family.subagents.iter().map(Session::json).collect::<Vec<_>>(),
+        })));
+    }
     let table = rollup_table(&state, &headers).await?;
     let found = sessions(&table, session_and_subagents(&session_id))
         .await
@@ -450,4 +573,56 @@ pub async fn by_id(table: &Table, ids: &HashSet<String>) -> Result<serde_json::M
         .into_iter()
         .map(|s| (s.id.clone(), s.json()))
         .collect())
+}
+
+#[cfg(test)]
+impl Tally {
+    /// A `session_rollup` row of session `id` in `batch`: `events` events, the last at `at_ms`.
+    pub fn row(id: &str, batch: i64, at_ms: i64, events: i64) -> Tally {
+        Tally {
+            id: id.to_owned(),
+            first_at: at_ms * NS_PER_MS,
+            last_at: at_ms * NS_PER_MS,
+            counts: [events, 0, 0, 0, 0, 0],
+            batch,
+            ..Tally::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::rollup::timed;
+
+    use super::*;
+
+    #[test]
+    fn tallies_add_up_as_the_aggregate_does() {
+        let mut first = Tally {
+            state: Some(timed(2, "tool")),
+            prompt: Some(timed(1, "first")),
+            success: Some(40.0),
+            ..Tally::row("s", 1, 10, 3)
+        };
+        let second = Tally {
+            harness: Some("claude-code".to_owned()),
+            state: Some(timed(1, "prompt")),
+            prompt: Some(timed(5, "later")),
+            ai_title: Some(timed(5, "Title")),
+            ..Tally::row("s", 2, 20, 4)
+        };
+        first.add(&second);
+        let session = first.session();
+        assert_eq!(session.events, 7);
+        assert_eq!(
+            (session.first_at, session.last_at),
+            (10_000_000, 20_000_000)
+        );
+        assert_eq!(session.batch, 2);
+        assert_eq!(session.state, Some((2, "tool".to_owned())));
+        assert_eq!(session.prompt.as_deref(), Some("first"));
+        assert_eq!(session.ai_title.as_deref(), Some("Title"));
+        assert_eq!(session.harness.as_deref(), Some("claude-code"));
+        assert_eq!(session.success, Some(40.0));
+    }
 }

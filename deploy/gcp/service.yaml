@@ -12,8 +12,10 @@ spec:
   template:
     metadata:
       annotations:
-        # One instance stays up so a page opens without a cold start.
+        # One instance stays up so a page opens without a cold start, and keeps its CPU between
+        # requests: the backend follows the rollups into the snapshot pages read.
         autoscaling.knative.dev/minScale: "1"
+        run.googleapis.com/cpu-throttling: "false"
         autoscaling.knative.dev/maxScale: "3"
         run.googleapis.com/container-dependencies: '{"web":["backend"]}'
         run.googleapis.com/cloudsql-instances: <PROJECT>:<REGION>:<INSTANCE>

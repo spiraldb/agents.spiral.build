@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use arrow_array::Array;
+use arrow_array::{Array, RecordBatch};
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
@@ -20,29 +20,70 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
 use crate::platform::{ACTIVITY, LIVE, SESSIONS};
-use crate::reads::{ROW_ID, expression, json_columns, newest_row, observed_since, user_table};
+use crate::reads::{
+    ROW_ID, expression, json_columns, newest_row, observed_since, timestamp_literal, user_table,
+};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::{active_since, session_and_subagents, sessions};
+use crate::snapshot::admit;
 
 /// How far back a first read takes sessions: those that worked in the last five minutes are the
-/// ones the page's session field, lanes and feed show.
-const RECENT_MS: i64 = 5 * 60_000;
+/// ones the page's counts, lanes and feed show.
+pub const RECENT_MS: i64 = 5 * 60_000;
 /// The most cells an activity read keeps apart: an hour of seconds of each kind, with room.
 const MAX_CELLS: u32 = 50_000;
 /// The most sessions a page may follow at once.
 const MAX_FOLLOWED: usize = 20;
 
-fn after_batch(after: i64) -> Expr {
+/// Events and tokens of one second and kind: `(second in ms, kind, events, tokens)`.
+pub type Cell = (i64, String, i64, i64);
+
+pub fn after_batch(after: i64) -> Expr {
     expr::gt(expr::col("batch_seq"), expr::lit(after))
 }
 
-/// Events and tokens per second and kind, from `activity_rollup` rows after batch `after` whose
-/// second is at or after `since_ms`; and the newest batch among them.
-async fn activity(table: &Table, after: i64, since_ms: i64) -> Result<(Value, Option<i64>)> {
-    let since = expr::gt_eq(
+/// `activity_rollup` rows whose second is at or after `since_ms`.
+pub fn second_since(since_ms: i64) -> Result<Expr> {
+    Ok(expr::gt_eq(
         expr::col("second"),
-        crate::reads::timestamp_literal(since_ms.saturating_mul(1_000_000))?,
-    );
+        timestamp_literal(since_ms.saturating_mul(1_000_000))?,
+    ))
+}
+
+/// `rows` of `activity_rollup`, or as an aggregate adds them up by second and kind, as cells and
+/// the batch each came from (for an aggregate, the newest).
+pub fn cells(rows: &RecordBatch) -> Result<Vec<(i64, Cell)>> {
+    let batches = i64_values(column(rows, "batch_seq")?.as_ref())?;
+    let seconds = i64_values(column(rows, "second")?.as_ref())?;
+    let kinds = strings(column(rows, "kind")?.as_ref())?;
+    let events = i64_values(column(rows, "events")?.as_ref())?;
+    let tokens = i64_values(column(rows, "tokens")?.as_ref())?;
+    Ok((0..rows.num_rows())
+        .filter_map(|i| {
+            let second = seconds[i]?;
+            (!kinds.is_null(i)).then(|| {
+                (
+                    batches[i].unwrap_or(-1),
+                    (
+                        second / 1_000_000,
+                        kinds.value(i).to_owned(),
+                        events[i].unwrap_or(0),
+                        tokens[i].unwrap_or(0),
+                    ),
+                )
+            })
+        })
+        .collect())
+}
+
+/// A cell as `/api/live` sends it.
+pub fn cell_json((second, kind, events, tokens): &Cell) -> Value {
+    json!([second, kind, events, tokens])
+}
+
+/// `activity_rollup` rows after batch `after` whose second is at or after `since_ms`, added up by
+/// second and kind.
+pub async fn activity_rows(table: &Table, after: i64, since_ms: i64) -> Result<RecordBatch> {
     let sum = |name: &str, function: fn(ColumnAggregate) -> AggregateFunction| NamedAggregate {
         name: name.to_owned(),
         function: function(ColumnAggregate {
@@ -51,7 +92,10 @@ async fn activity(table: &Table, after: i64, since_ms: i64) -> Result<(Value, Op
     };
     let scan = table
         .scan(ScanOptions {
-            filter: Some(expression(expr::and(after_batch(after), since))?),
+            filter: Some(expression(expr::and(
+                after_batch(after),
+                second_since(since_ms)?,
+            ))?),
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates: vec![
                     sum("events", AggregateFunction::Sum),
@@ -64,33 +108,15 @@ async fn activity(table: &Table, after: i64, since_ms: i64) -> Result<(Value, Op
             ..ScanOptions::default()
         })
         .await?;
-    let rows = read_all(scan).await?;
-    let newest = i64_values(column(&rows, "batch_seq")?.as_ref())?
-        .into_iter()
-        .flatten()
-        .max();
-    let seconds = i64_values(column(&rows, "second")?.as_ref())?;
-    let kinds = strings(column(&rows, "kind")?.as_ref())?;
-    let events = i64_values(column(&rows, "events")?.as_ref())?;
-    let tokens = i64_values(column(&rows, "tokens")?.as_ref())?;
-    let cells: Vec<Value> = (0..rows.num_rows())
-        .filter(|i| seconds[*i].is_some() && !kinds.is_null(*i))
-        .map(|i| {
-            json!([
-                seconds[i].unwrap_or_default() / 1_000_000,
-                kinds.value(i),
-                events[i].unwrap_or(0),
-                tokens[i].unwrap_or(0)
-            ])
-        })
-        .collect();
-    Ok((Value::Array(cells), newest))
+    read_all(scan).await
 }
 
 /// `GET /api/live?since_ms=&after_activity=&after_sessions=`: the activity per second and kind
 /// since `since_ms`, and the sessions, added up over the rollup batches after each cursor. A
 /// cursor below zero asks for a first read: the window's activity and the sessions active in the
 /// last few minutes. The page adds what it gets to what it has.
+///
+/// The snapshot answers whatever it holds; the rest reads the rollups.
 pub async fn poll(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -99,29 +125,39 @@ pub async fn poll(
     let since_ms = query_int(&query, "since_ms", 0)?;
     let after_activity = query_int(&query, "after_activity", -1)?;
     let after_sessions = query_int(&query, "after_sessions", -1)?;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    if let Some(found) = state
+        .snapshot
+        .live(since_ms, after_activity, after_sessions, now_ms)
+    {
+        admit(&state, &headers).await?;
+        return Ok(Json(found));
+    }
     let (activity_table, session_table) = tokio::try_join!(
         user_table(&state, &headers, ACTIVITY),
         user_table(&state, &headers, SESSIONS),
     )?;
     let recent = if after_sessions < 0 {
-        active_since(chrono::Utc::now().timestamp_millis() - RECENT_MS)
+        active_since(now_ms - RECENT_MS)
     } else {
         active_since(since_ms)
     }
     .map_err(ApiError::internal)?;
-    let ((cells, newest_activity), found) = tokio::try_join!(
-        activity(&activity_table, after_activity, since_ms),
+    let (activity, found) = tokio::try_join!(
+        activity_rows(&activity_table, after_activity, since_ms),
         sessions(
             &session_table,
             expr::and(after_batch(after_sessions), recent)
         ),
     )
     .map_err(ApiError::internal)?;
+    let activity = cells(&activity).map_err(ApiError::internal)?;
+    let newest_activity = activity.iter().map(|(batch, _)| *batch).max();
     let newest_sessions = found.iter().map(|s| s.batch).max();
     Ok(Json(json!({
         "afterActivity": newest_activity.unwrap_or(after_activity).max(after_activity),
         "afterSessions": newest_sessions.unwrap_or(after_sessions).max(after_sessions),
-        "activity": cells,
+        "activity": activity.iter().map(|(_, cell)| cell_json(cell)).collect::<Vec<_>>(),
         "sessions": found.iter().map(|s| s.json()).collect::<Vec<_>>(),
         "measuredAt": chrono::Utc::now().timestamp_millis(),
     })))

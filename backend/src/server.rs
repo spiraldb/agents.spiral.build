@@ -30,6 +30,7 @@ use crate::log;
 use crate::reads;
 use crate::role::ReplayerRole;
 use crate::sessions;
+use crate::snapshot::{self, Snapshot};
 
 /// An HTTP error with the `detail` the app shows.
 #[derive(Debug)]
@@ -102,6 +103,7 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     pub store: Store,
     pub decisions: Arc<Decisions>,
+    pub snapshot: Arc<Snapshot>,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -193,7 +195,15 @@ pub async fn serve(config: Config) -> Result<()> {
         store: store.clone(),
         decisions: Arc::new(Decisions::default()),
         config: Arc::clone(&config),
+        snapshot: Arc::default(),
     };
+    // Without the installation's credentials, pages read the rollups themselves.
+    if config.serve_app && config.platform.installation().is_ok() {
+        tokio::spawn(snapshot::keep(
+            Arc::clone(&state.snapshot),
+            Arc::clone(&config),
+        ));
+    }
     let (stop, stopping) = watch::channel(false);
     let role = config
         .run_replayer
