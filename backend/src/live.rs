@@ -130,7 +130,7 @@ pub async fn poll(
         .snapshot
         .live(since_ms, after_activity, after_sessions, now_ms)
     {
-        admit(&state, &headers).await?;
+        admit(&state, &headers, &[ACTIVITY, SESSIONS]).await?;
         return Ok(Json(found));
     }
     let (activity_table, session_table) = tokio::try_join!(

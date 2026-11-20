@@ -8,11 +8,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use arrow_array::Array;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
+use futures::future::try_join_all;
 use serde_json::{Value, json};
 use spiral::emit::{Aggregate, Emit, SortKey, TopK};
 use spiral::expr::{self, Expr};
@@ -20,10 +21,11 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::engine::content;
-use crate::platform::LIVE;
+use crate::platform::{LIVE, SESSIONS};
 use crate::reads::{expression, named, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::{Session, active_since, by_id, rollup_table, sessions};
+use crate::snapshot::admit;
 
 /// Groups an insight keeps; a window has far fewer distinct tools, categories or files.
 const MAX_GROUPS: u32 = 50_000;
@@ -34,7 +36,7 @@ const MAX_MATCHES: u32 = 60;
 /// Characters of context a match shows on each side.
 const SNIPPET_CONTEXT: usize = 90;
 
-fn since(since_ms: i64) -> Result<Expr> {
+pub(crate) fn since(since_ms: i64) -> Result<Expr> {
     Ok(expr::gt_eq(
         expr::col("observed_time"),
         timestamp_literal(since_ms.wrapping_mul(1_000_000))?,
@@ -54,15 +56,16 @@ fn payload(column: &str) -> Expr {
     json_member(expr::col(column), "content")
 }
 
-fn all(terms: impl IntoIterator<Item = Expr>) -> Expr {
+pub(crate) fn all(terms: impl IntoIterator<Item = Expr>) -> Expr {
     expr::and_collect(terms).expect("at least one term")
 }
 
 /// Counts the rows `filter` keeps per distinct value of each `(name, expression)` group.
-async fn count_by(
+pub(crate) async fn count_by(
     table: &Table,
     filter: Expr,
     groups: Vec<(&str, Expr)>,
+    max_groups: u32,
 ) -> Result<arrow_array::RecordBatch> {
     let projection = groups
         .iter()
@@ -75,7 +78,7 @@ async fn count_by(
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates: Vec::new(),
                 groups: groups.iter().map(|(name, _)| (*name).to_owned()).collect(),
-                max_groups: Some(MAX_GROUPS),
+                max_groups: Some(max_groups),
             })),
             ..ScanOptions::default()
         })
@@ -83,11 +86,92 @@ async fn count_by(
     read_all(scan).await
 }
 
+/// Each group's values and how many rows had them.
+pub(crate) type Counted = Vec<(Vec<Option<String>>, i64)>;
+
+/// One count the Insights page shows: the rows it keeps within a window, and what it groups
+/// them by.
+pub(crate) struct Count {
+    pub filter: Expr,
+    pub groups: Vec<(&'static str, Expr)>,
+}
+
+/// The Insights page's counts: tool calls by tool, failed tool results by tool, Bash commands by
+/// category, top-level prompts by intent and pushback, and file reads and changes by repository,
+/// file and tool.
+pub(crate) fn counts() -> [Count; 5] {
+    let is_tool = || expr::eq(expr::col("type"), expr::lit("TOOL"));
+    let named_tool = |name: &str| expr::eq(expr::col("name"), expr::lit(name));
+    [
+        Count {
+            filter: is_tool(),
+            groups: vec![("name", expr::col("name"))],
+        },
+        Count {
+            filter: all([
+                expr::eq(expr::col("event_name"), expr::lit("tool_result")),
+                is_failure(),
+            ]),
+            groups: vec![("name", expr::col("name"))],
+        },
+        Count {
+            filter: all([is_tool(), named_tool("Bash")]),
+            groups: vec![(
+                "category",
+                json_member(expr::col("attributes"), "bash_category"),
+            )],
+        },
+        Count {
+            filter: all([
+                named_tool("user_prompt"),
+                expr::is_null(expr::col("parent_session_id")),
+            ]),
+            groups: vec![
+                (
+                    "intent",
+                    json_member(expr::col("attributes"), "prompt_intent"),
+                ),
+                (
+                    "pushback",
+                    json_member(expr::col("attributes"), "prompt_pushback"),
+                ),
+            ],
+        },
+        Count {
+            filter: all([
+                is_tool(),
+                expr::or(
+                    expr::or(named_tool("Read"), named_tool("Edit")),
+                    named_tool("Write"),
+                ),
+            ]),
+            groups: vec![
+                ("repo", expr::col("repo_id")),
+                ("file", json_member(payload("input"), "file_path")),
+                ("tool", expr::col("name")),
+            ],
+        },
+    ]
+}
+
+/// Each of the Insights page's counts over the rows `window` keeps.
+async fn count_window(table: &Table, window: &Expr) -> Result<[Counted; 5]> {
+    let reads = counts().map(|count| async move {
+        let names: Vec<&str> = count.groups.iter().map(|(name, _)| *name).collect();
+        let filter = all([window.clone(), count.filter]);
+        counted(
+            &count_by(table, filter, count.groups, MAX_GROUPS).await?,
+            &names,
+        )
+    });
+    let counted = try_join_all(reads).await?;
+    counted
+        .try_into()
+        .map_err(|_| anyhow!("five counts were read"))
+}
+
 /// The text values and counts of a `count_by` result, one entry per group.
-fn counted(
-    batch: &arrow_array::RecordBatch,
-    names: &[&str],
-) -> Result<Vec<(Vec<Option<String>>, i64)>> {
+pub(crate) fn counted(batch: &arrow_array::RecordBatch, names: &[&str]) -> Result<Counted> {
     let columns = names
         .iter()
         .map(|name| strings(column(batch, name)?.as_ref()))
@@ -121,118 +205,71 @@ pub(crate) fn is_failure() -> Expr {
 
 /// What agents did in a window: tool calls and failures per tool, Bash commands by category,
 /// prompts by intent and pushback, and the files tools read and changed most.
+///
+/// The backend's counts and snapshot answer the windows they hold; others read the tables.
 pub async fn insights(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let since_ms = query_int(&query, "since_ms", 0)?;
+    if let Some(counted) = state.insight_counts.counted(since_ms)
+        && let Some(window_sessions) = state.snapshot.sessions_since(since_ms)
+    {
+        admit(&state, &headers, &[LIVE, SESSIONS]).await?;
+        return Ok(Json(respond(counted, &window_sessions)));
+    }
     let (table, rollup) = tokio::try_join!(
         user_table(&state, &headers, LIVE),
         rollup_table(&state, &headers)
     )?;
     let read = async {
         let window = since(since_ms)?;
-        let is_tool = expr::eq(expr::col("type"), expr::lit("TOOL"));
-        let (window_sessions, (tools, failures, bash, prompts, files)) =
-            tokio::try_join!(sessions(&rollup, active_since(since_ms)?), async {
-                tokio::try_join!(
-                    count_by(
-                        &table,
-                        all([window.clone(), is_tool.clone()]),
-                        vec![("name", expr::col("name"))],
-                    ),
-                    count_by(
-                        &table,
-                        all([
-                            window.clone(),
-                            expr::eq(expr::col("event_name"), expr::lit("tool_result")),
-                            is_failure(),
-                        ]),
-                        vec![("name", expr::col("name"))],
-                    ),
-                    count_by(
-                        &table,
-                        all([
-                            window.clone(),
-                            is_tool.clone(),
-                            expr::eq(expr::col("name"), expr::lit("Bash")),
-                        ]),
-                        vec![(
-                            "category",
-                            json_member(expr::col("attributes"), "bash_category")
-                        )],
-                    ),
-                    count_by(
-                        &table,
-                        all([
-                            window.clone(),
-                            expr::eq(expr::col("name"), expr::lit("user_prompt")),
-                            expr::is_null(expr::col("parent_session_id")),
-                        ]),
-                        vec![
-                            (
-                                "intent",
-                                json_member(expr::col("attributes"), "prompt_intent")
-                            ),
-                            (
-                                "pushback",
-                                json_member(expr::col("attributes"), "prompt_pushback")
-                            ),
-                        ],
-                    ),
-                    count_by(
-                        &table,
-                        all([
-                            window,
-                            is_tool,
-                            expr::or(
-                                expr::or(
-                                    expr::eq(expr::col("name"), expr::lit("Read")),
-                                    expr::eq(expr::col("name"), expr::lit("Edit")),
-                                ),
-                                expr::eq(expr::col("name"), expr::lit("Write")),
-                            ),
-                        ]),
-                        vec![
-                            ("repo", expr::col("repo_id")),
-                            ("file", json_member(payload("input"), "file_path")),
-                            ("tool", expr::col("name")),
-                        ],
-                    ),
-                )
-            })?;
-        let failed: HashMap<Option<String>, i64> = counted(&failures, &["name"])?
-            .into_iter()
-            .map(|(mut values, count)| (values.remove(0), count))
-            .collect();
-        let tools: Vec<Value> = counted(&tools, &["name"])?
-            .into_iter()
-            .map(|(values, calls)| {
-                let name = values.into_iter().next().flatten();
-                // A subagent's results are `tool_result` rows; their failures count apart.
-                let failures = failed.get(&name).copied().unwrap_or(0);
-                json!({ "name": name, "calls": calls, "failures": failures })
-            })
-            .collect();
-        let bash: Vec<Value> = counted(&bash, &["category"])?
-            .into_iter()
-            .map(|(values, count)| json!({ "category": values[0], "count": count }))
-            .collect();
-        let prompts: Vec<Value> = counted(&prompts, &["intent", "pushback"])?
-            .into_iter()
-            .map(|(values, count)| json!({ "intent": values[0], "pushback": values[1], "count": count }))
-            .collect();
-        Ok::<_, anyhow::Error>(json!({
-            "tools": tools,
-            "subagentFailures": failed.get(&Some("tool_result".to_owned())).copied().unwrap_or(0),
-            "bash": bash,
-            "prompts": prompts,
-            "files": top_files(counted(&files, &["repo", "file", "tool"])?),
-            "outcomes": outcomes(&window_sessions),
-        }))
+        let (window_sessions, counted) = tokio::try_join!(
+            sessions(&rollup, active_since(since_ms)?),
+            count_window(&table, &window),
+        )?;
+        Ok::<_, anyhow::Error>(respond(counted, &window_sessions))
     };
     Ok(Json(read.await.map_err(ApiError::internal)?))
+}
+
+/// The Insights page's answer from its counts and the sessions with rows in the window.
+fn respond(
+    [tools, failures, bash, prompts, files]: [Counted; 5],
+    window_sessions: &[Session],
+) -> Value {
+    let failed: HashMap<Option<String>, i64> = failures
+        .into_iter()
+        .map(|(mut values, count)| (values.remove(0), count))
+        .collect();
+    let tools: Vec<Value> = tools
+        .into_iter()
+        .map(|(values, calls)| {
+            let name = values.into_iter().next().flatten();
+            // A subagent's results are `tool_result` rows; their failures count apart.
+            let failures = failed.get(&name).copied().unwrap_or(0);
+            json!({ "name": name, "calls": calls, "failures": failures })
+        })
+        .collect();
+    let bash: Vec<Value> = bash
+        .into_iter()
+        .map(|(values, count)| json!({ "category": values[0], "count": count }))
+        .collect();
+    let prompts: Vec<Value> = prompts
+        .into_iter()
+        .map(
+            |(values, count)| json!({ "intent": values[0], "pushback": values[1], "count": count }),
+        )
+        .collect();
+    json!({
+        "tools": tools,
+        "subagentFailures": failed.get(&Some("tool_result".to_owned())).copied().unwrap_or(0),
+        "bash": bash,
+        "prompts": prompts,
+        "files": top_files(files),
+        "outcomes": outcomes(window_sessions),
+    })
 }
 
 /// What the window's sessions came to: each ended session's score, user persona and model, and

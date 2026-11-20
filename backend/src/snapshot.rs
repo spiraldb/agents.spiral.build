@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
 use axum::http::HeaderMap;
+use futures::future::try_join_all;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use spiral::expr::{self, Expr};
@@ -33,7 +34,7 @@ use crate::server::{ApiError, AppState};
 use crate::sessions::{Session, Tally, active_since, tallies, tallies_where};
 
 /// How much of the past the snapshot holds: the longest window a page shows, with room.
-const KEEP_MS: i64 = 65 * 60_000;
+pub const KEEP_MS: i64 = 65 * 60_000;
 /// How much of `session_rollup` the first read adds up before the snapshot serves; the rest of
 /// the hour follows.
 const FIRST_MS: i64 = 10 * 60_000;
@@ -41,11 +42,11 @@ const FIRST_MS: i64 = 10 * 60_000;
 /// minutes at the replay's 10 s interval, longer than a page waits between reads.
 const RECENT_BATCHES: usize = 30;
 /// The pause between reads of what the roller added.
-const FOLLOW_EVERY: Duration = Duration::from_secs(2);
+pub const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// Failed reads in a row after which the snapshot reads the rollups again from the start.
-const MAX_FAILURES: u32 = 5;
+pub const MAX_FAILURES: u32 = 5;
 /// How long after its last read of what the roller added the snapshot still answers.
-const CURRENT_FOR: Duration = Duration::from_secs(30);
+pub const CURRENT_FOR: Duration = Duration::from_secs(30);
 /// How long a caller's check that they can open the rollups holds, in seconds.
 const ADMIT_SECONDS: i64 = 60;
 const NS_PER_MS: i64 = 1_000_000;
@@ -165,8 +166,8 @@ pub struct Snapshot {
     sessions: RwLock<Option<Sessions>>,
     /// When the snapshot last read what the roller added.
     followed_at: Mutex<Option<Instant>>,
-    /// Access tokens that opened the rollups, and until when, in seconds since the epoch.
-    admitted: Mutex<HashMap<String, i64>>,
+    /// The tables each access token opened lately, and until when, in seconds since the epoch.
+    admitted: Mutex<HashMap<(String, &'static str), i64>>,
 }
 
 impl Snapshot {
@@ -380,22 +381,42 @@ impl Snapshot {
     }
 }
 
-/// Lets the caller read the snapshot when their own credential opens both rollups it holds, as a
-/// read of them would check; a check holds for a minute.
-pub async fn admit(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
+/// Lets the caller read what the backend holds of `tables` when their own credential opens each
+/// of them, as a read of the tables would check; each check holds for a minute.
+pub async fn admit(
+    state: &AppState,
+    headers: &HeaderMap,
+    tables: &[&'static str],
+) -> Result<(), ApiError> {
     let caller = state.auth.caller(headers)?;
     let now = chrono::Utc::now().timestamp();
-    let admitted = state.snapshot.admitted.lock().get(&caller.token).copied();
-    if admitted.is_some_and(|until| until > now) {
+    let unchecked: Vec<&'static str> = {
+        let admitted = state.snapshot.admitted.lock();
+        tables
+            .iter()
+            .copied()
+            .filter(|&table| {
+                admitted
+                    .get(&(caller.token.clone(), table))
+                    .is_none_or(|until| *until <= now)
+            })
+            .collect()
+    };
+    if unchecked.is_empty() {
         return Ok(());
     }
-    tokio::try_join!(
-        user_table(state, headers, ACTIVITY),
-        user_table(state, headers, SESSIONS),
-    )?;
+    try_join_all(
+        unchecked
+            .iter()
+            .map(|table| user_table(state, headers, table)),
+    )
+    .await?;
+    let until = (now + ADMIT_SECONDS).min(caller.expires);
     let mut admitted = state.snapshot.admitted.lock();
     admitted.retain(|_, until| *until > now);
-    admitted.insert(caller.token, (now + ADMIT_SECONDS).min(caller.expires));
+    for table in unchecked {
+        admitted.insert((caller.token.clone(), table), until);
+    }
     Ok(())
 }
 

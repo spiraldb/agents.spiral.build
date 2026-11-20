@@ -435,7 +435,7 @@ pub async fn list(
     let param = |name: &str| query.get(name).map(String::as_str).unwrap_or_default();
     let all = match state.snapshot.sessions_since(since_ms) {
         Some(all) => {
-            admit(&state, &headers).await?;
+            admit(&state, &headers, &[SESSIONS]).await?;
             all
         }
         None => {
@@ -523,7 +523,7 @@ pub async fn summary(
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     if let Some(family) = state.snapshot.family(&session_id) {
-        admit(&state, &headers).await?;
+        admit(&state, &headers, &[SESSIONS]).await?;
         return Ok(Json(json!({
             "session": family.session.json(),
             "parent": family.parent.as_ref().map(Session::json),

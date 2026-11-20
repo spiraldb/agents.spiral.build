@@ -24,6 +24,7 @@ use crate::auth::{self, Auth};
 use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::db::Store;
+use crate::insight_counts::{self, InsightCounts};
 use crate::insights;
 use crate::live;
 use crate::log;
@@ -104,6 +105,7 @@ pub struct AppState {
     pub store: Store,
     pub decisions: Arc<Decisions>,
     pub snapshot: Arc<Snapshot>,
+    pub insight_counts: Arc<InsightCounts>,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -196,11 +198,16 @@ pub async fn serve(config: Config) -> Result<()> {
         decisions: Arc::new(Decisions::default()),
         config: Arc::clone(&config),
         snapshot: Arc::default(),
+        insight_counts: Arc::default(),
     };
-    // Without the installation's credentials, pages read the rollups themselves.
+    // Without the installation's credentials, pages read the tables themselves.
     if config.serve_app && config.platform.installation().is_ok() {
         tokio::spawn(snapshot::keep(
             Arc::clone(&state.snapshot),
+            Arc::clone(&config),
+        ));
+        tokio::spawn(insight_counts::keep(
+            Arc::clone(&state.insight_counts),
             Arc::clone(&config),
         ));
     }
