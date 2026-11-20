@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { FlowStrip } from "../components/FlowStrip.tsx";
-import { LiveFeed } from "../components/LiveFeed.tsx";
 import { SessionPanel } from "../components/SessionPanel.tsx";
 import { SessionStates } from "../components/SessionStates.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
@@ -10,7 +9,7 @@ import { ReplayerControls } from "../components/ReplayerControls.tsx";
 import { Sparkline } from "../components/Sparkline.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
-import { useFollowedEvents } from "../data/followed.ts";
+import { useFollowedSessions } from "../data/followed.ts";
 import { KINDS, type Kind } from "../data/kinds.ts";
 import { BUCKET_MS, type Bucket, type FeedItem, type Session } from "../data/liveStore.ts";
 import { clock, compact, duration, harnessKey } from "../format.ts";
@@ -19,9 +18,7 @@ import { sessionTitle } from "../sessionTitle.ts";
 /** Points in each throughput line, whatever the range. */
 const SERIES_POINTS = 30;
 const ACTIVE_MS = 2 * 60_000;
-/** The sessions the ribbon follows at once. */
-const FOLLOWED = 14;
-/** The most happenings the list beside the overview holds; it shows as many as fit. */
+/** The most happenings the list beside the lanes holds; it shows as many as fit. */
 const HAPPENINGS = 14;
 
 export function LivePage() {
@@ -58,10 +55,8 @@ export function LivePage() {
   const subagents = active.filter((s) => s.parentId).length;
   const sessions = active.length - subagents;
   const states = countStates(active);
-  const followed = useFollowed(live.sessions, asOf);
-  const followedEvents = useFollowedEvents(followed, asOf - range.ms);
+  const followed = useFollowedSessions(asOf - range.ms);
   const nowLabel = pausedAt === undefined ? "now" : clock(pausedAt);
-  const one = active.length === 1;
 
   return (
     <div className="at-page">
@@ -69,10 +64,11 @@ export function LivePage() {
         <div>
           <h1 className="a-title">Live</h1>
           <p className="app-title-meta">
-            At {clock(asOf)}, {sessions === 1 ? "1 agent session" : `${compact(sessions)} agent sessions`}
-            {subagents > 0 && (subagents === 1 ? " and 1 subagent" : ` and ${compact(subagents)} subagents`)}{" "}
-            {pausedAt === undefined ? (one ? "is" : "are") : one ? "was" : "were"} working, with {compact(minute.events)} events
-            and {compact(minute.toolCalls)} tool calls in the last full minute.
+            {pausedAt !== undefined
+              ? `Paused at ${clock(pausedAt)}.`
+              : trail > 0
+                ? `Showing ${clock(asOf)}, ${duration(trail)} behind the clock, so each fold plays in as it happened.`
+                : `Showing ${clock(asOf)}.`}
           </p>
         </div>
         <TimeControls
@@ -86,16 +82,10 @@ export function LivePage() {
 
       <ReplayerControls active={sessions} activeMs={ACTIVE_MS} readMs={live.readMs} />
 
-      <section className="at-overview" aria-label="Sessions and throughput">
-        <div className="at-overview-main">
-          <SessionStates sessions={sessions} subagents={subagents} counts={states} />
-          <div className="at-metrics" role="group" aria-label={`Throughput per minute, past ${range.span}`}>
-            <Rate label="Events per minute" last={minute.events} values={series.events} range={range} nowLabel={nowLabel} />
-            <Rate label="Tool calls per minute" last={minute.toolCalls} values={series.toolCalls} range={range} nowLabel={nowLabel} />
-            <Rate label="Tokens per minute" last={minute.tokens} values={series.tokens} range={range} nowLabel={nowLabel} />
-          </div>
-        </div>
-        <Happenings items={live.feed} byId={live.byId} asOf={asOf} onOpen={setPanel} />
+      <section className="at-overview" aria-label="What agents are doing">
+        <SessionStates sessions={sessions} subagents={subagents} counts={states} />
+        <Rate label="Tool calls per minute" last={minute.toolCalls} values={series.toolCalls} range={range} nowLabel={nowLabel} />
+        <Rate label="Tokens per minute" last={minute.tokens} values={series.tokens} range={range} nowLabel={nowLabel} />
       </section>
 
       <section className="at-section">
@@ -103,38 +93,44 @@ export function LivePage() {
           <div>
             <h2 className="a-section">Every event</h2>
             <p className="at-section-copy">
-              All events of the past {range.span}, stacked by kind, each column a slice of time. Counted after every fold, so
-              nothing is sampled{trail > 0 && <>; the page trails the clock by {duration(trail)} so that each fold plays in as it happened</>}.
+              All {compact(minute.events)} events of the last full minute and the rest of the past {range.span}, stacked by kind,
+              each column a slice of time. Counted after every fold, so nothing is sampled.
             </p>
           </div>
         </div>
         <FlowStrip seconds={live.seconds} from={asOf - range.ms} to={asOf} label={`Events per second over the past ${range.span}`} />
       </section>
 
-      <section className="at-section">
-        <div className="at-section-head">
-          <div>
-            <h2 className="a-section">Followed sessions</h2>
-            <p className="at-section-copy">
-              Every event of {followed.length === 1 ? "one session" : `${followed.length} sessions`}: the newest to start, each
-              kept while it works. The subagents a session starts run as bars under its ticks.
-            </p>
+      <section className="at-activity" aria-label="Sessions event by event">
+        <div className="at-section">
+          <div className="at-section-head">
+            <div>
+              <h2 className="a-section">Newest sessions</h2>
+              <p className="at-section-copy">
+                The {followed.ids.length > 0 && `${followed.ids.length} `}newest sessions still working, every event a tick; each keeps
+                its lane while it works. A subagent runs as a bar under the session that started it.
+              </p>
+            </div>
+            <RibbonLegend kinds={new Set(followed.ids.map((id) => harnessKey(live.byId.get(id)?.harness)))} />
           </div>
-          <RibbonLegend kinds={new Set(active.map((s) => harnessKey(s.harness)))} />
+          {followed.isReady ? (
+            <LiveRibbon
+              events={followed.events}
+              byId={live.byId}
+              now={asOf}
+              clock={playheadNow}
+              windowMs={range.ms}
+              span={range.span}
+              nowLabel={nowLabel}
+              onOpen={setPanel}
+            />
+          ) : (
+            <p className="at-note at-ribbon-pending">Picking the newest sessions…</p>
+          )}
         </div>
-        <LiveRibbon
-          events={followedEvents}
-          byId={live.byId}
-          now={asOf}
-          clock={playheadNow}
-          windowMs={range.ms}
-          span={range.span}
-          nowLabel={nowLabel}
-          onOpen={setPanel}
-        />
+        <Happenings items={live.feed} byId={live.byId} asOf={asOf} onOpen={setPanel} />
       </section>
 
-      <LiveFeed events={followedEvents} byId={live.byId} asOf={asOf} clock={playheadNow} onOpen={setPanel} />
       {panel && <SessionPanel id={panel} onClose={closePanel} />}
     </div>
   );
@@ -145,29 +141,6 @@ function countStates(sessions: readonly Session[]): Record<Kind, number> {
   const counts = Object.fromEntries(KINDS.map((kind) => [kind, 0])) as Record<Kind, number>;
   for (const s of sessions) counts[s.state ?? "other"]++;
   return counts;
-}
-
-/**
- * The sessions the ribbon follows: those it followed that still work, then the newest to start,
- * up to FOLLOWED. A session keeps its place while it works, so lanes hold still.
- */
-function useFollowed(sessions: readonly Session[], asOf: number): string[] {
-  const previous = useRef<string[]>([]);
-  const ids = useMemo(() => {
-    const working = new Map(
-      sessions.filter((s) => !s.parentId && !s.outcome && s.lastSeen >= asOf - ACTIVE_MS).map((s) => [s.id, s]),
-    );
-    const kept = previous.current.filter((id) => working.has(id));
-    const newest = [...working.values()].filter((s) => !kept.includes(s.id)).sort((a, b) => b.firstSeen - a.firstSeen);
-    const next = kept.concat(newest.slice(0, Math.max(0, FOLLOWED - kept.length)).map((s) => s.id));
-    // A followed set that changes only in order keeps its identity, so polling does not restart.
-    return next.length === previous.current.length && next.every((id, i) => id === previous.current[i]) ? previous.current : next;
-    // Re-chosen once a minute is enough: a session keeps its place while it works.
-  }, [sessions, Math.floor(asOf / 60_000)]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => {
-    previous.current = ids;
-  }, [ids]);
-  return ids;
 }
 
 /** What sessions did lately across all of them: starts, prompts, failed tools and endings. */

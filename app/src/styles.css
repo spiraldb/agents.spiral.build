@@ -125,18 +125,6 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-time-range .app-input { height: 100%; border: 0; border-radius: 0 var(--radius-xs) var(--radius-xs) 0; background: transparent; font-size: 13px; cursor: pointer; -webkit-appearance: none; appearance: none; }
 .at-time-live:focus-visible, .at-time-range .app-input:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
 
-/* ---------- Live: latest events ---------- */
-/* A window of rows that LiveFeed slides the list through. Each row draws its top hairline, and the
-   list starts a pixel up so the top row's hairline hides behind the box's edge. */
-.at-feed { --at-feed-row: 36px; position: relative; height: calc(var(--at-feed-rows) * var(--at-feed-row) - 1px); overflow: hidden; }
-.at-feed ol { margin: -1px 0 0; padding: 0; list-style: none; will-change: transform; }
-.at-feed li { box-sizing: border-box; display: grid; grid-template-columns: 72px 176px minmax(0, 1fr); gap: 12px; align-items: center; height: var(--at-feed-row); padding: 0 16px; border-top: 1px solid var(--line-raised); font-size: 13px; }
-.at-feed-empty { position: absolute; inset: 12px 16px; font-size: 13px; color: var(--ink-muted); }
-.at-feed time { font: 400 13px/1 var(--font-mono); color: var(--ink-muted); font-variant-numeric: tabular-nums; }
-.at-feed-session { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-body); text-decoration: none; text-underline-offset: 0.18em; transition: color 150ms var(--ease-out); }
-.at-feed-session:hover { color: var(--accent-ink); text-decoration: underline; }
-.at-feed-session .at-success { margin-right: 8px; }
-
 /* ---------- Subagents ---------- */
 /* A subagent's type before its title, wherever a subagent is named. */
 .at-subagent-tag { display: inline-flex; flex: none; align-items: center; height: 20px; margin-right: 8px; padding: 0 6px; border-radius: var(--radius-xs); background: var(--surface-shade); color: var(--ink-body); font: 500 12px/1 var(--font-sans); white-space: nowrap; vertical-align: 1px; }
@@ -304,10 +292,7 @@ h1, h2, p, dl, dd, figure { margin: 0; }
   .at-shell .app-topbar-brand { padding: 0 12px; }
   .at-shell .app-topbar-brand .sp-lockup { --lockup-size: 16px; }
   .at-shell .app-topbar-end { gap: 4px; }
-  .at-feed { --at-feed-row: 56px; }
-  .at-feed li { grid-template-columns: 64px minmax(0, 1fr); align-content: center; row-gap: 2px; padding: 0 12px; }
   .at-time { margin-left: 0; }
-  .at-feed-session { grid-column: 2; }
   .at-t-row { grid-template-columns: 64px minmax(0, 1fr); padding: 8px 12px; }
   .at-t-row details, .at-t-body { grid-column: 1 / -1; }
   .at-matches li { grid-template-columns: 64px minmax(0, 1fr); }
@@ -318,7 +303,7 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .at-disclosure, .at-ribbon-hit, .at-ribbon-lane, .at-feed-session, .at-back, .at-sessions tbody tr,
+  .at-disclosure, .at-ribbon-hit, .at-ribbon-lane, .at-back, .at-sessions tbody tr,
   .at-subagent-name, .at-subagent-toggle, .at-subagent-toggle .app-icon-sm,
   .at-window,
   .at-rate input[type="range"]::-webkit-slider-thumb { transition: none; }
@@ -377,8 +362,11 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-flow-legend i.is-quiet { background: var(--ink-muted); opacity: 0.35; }
 
 /* The overview: the sessions working and their throughput, beside what sessions did lately. */
-.at-overview { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 16px; }
-.at-overview-main { display: grid; gap: 16px; align-content: start; min-width: 0; }
+/* What agents are doing: the sessions working beside the rates, one row of cards. */
+.at-overview { display: grid; grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); gap: 16px; }
+/* The newest sessions' lanes beside what all sessions did lately, the list as tall as the lanes. */
+.at-activity { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 16px 24px; }
+.at-ribbon-pending { display: grid; place-items: center; min-height: 240px; margin: 0; border: 1px dashed var(--edge); border-radius: var(--radius-xs); }
 .at-states-bar { display: flex; gap: 2px; height: 10px; margin: 6px 0 2px; overflow: hidden; border-radius: 4px; background: var(--line-raised); }
 .at-states-bar span { min-width: 2px; transition: flex-grow 600ms ease; }
 .at-states-legend { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 24px; margin: 0; padding: 0; list-style: none; }
@@ -399,7 +387,7 @@ h1, h2, p, dl, dd, figure { margin: 0; }
 .at-happening:hover .at-happening-session, .at-happening:focus-visible .at-happening-session { text-decoration: underline; }
 .at-happenings li.is-failed .at-happening-what { color: var(--error-ink, var(--status-error)); }
 @media (max-width: 900px) {
-  .at-overview { grid-template-columns: minmax(0, 1fr); }
+  .at-overview, .at-activity { grid-template-columns: minmax(0, 1fr); }
   .at-happenings { contain: none; }
 }
 @media (prefers-reduced-motion: reduce) {

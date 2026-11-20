@@ -15,7 +15,22 @@ const FOLD_EVERY_MS = 15_000;
 const FOLD_LAG_MS = 10_000;
 const RECENT_MS = 5 * 60_000;
 /** Each kind's share of events. */
-const MIX: Record<Kind, number> = { prompt: 0.02, thinking: 0.15, reply: 0.2, tool: 0.28, result: 0.28, error: 0.02, other: 0.05 };
+/** How long the simulation keeps the events of a session that started lately, so a new lane has its start. */
+const RECORD_MS = 10 * 60_000;
+/** As the backend: sessions the lanes follow, and how long a quiet one keeps its lane. */
+const FOLLOWED = 14;
+const FOLLOW_QUIET_MS = 2 * 60_000;
+/** How each kind of event looks in `observations_live`, as the lanes read it. */
+const EVENT_FIELDS: Record<Kind, { type: string; name: string; turn?: string }> = {
+  prompt: { type: "EVENT", name: "user_prompt" },
+  thinking: { type: "EVENT", name: "assistant_thinking" },
+  reply: { type: "EVENT", name: "assistant_response" },
+  tool: { type: "TOOL", name: "Bash", turn: "tool_use" },
+  result: { type: "EVENT", name: "Bash", turn: "tool_result" },
+  error: { type: "EVENT", name: "Bash", turn: "tool_result" },
+  other: { type: "EVENT", name: "progress", turn: "progress" },
+};
+const MIX: Record<Kind, number> ={ prompt: 0.02, thinking: 0.15, reply: 0.2, tool: 0.28, result: 0.28, error: 0.02, other: 0.05 };
 const HARNESSES = ["Claude Code", "Codex"];
 const MODELS = ["claude-sonnet-4-5", "claude-opus-4-1", "gpt-5-codex"];
 const REPOS = ["spiraldb/spiraldb", "vortex-data/vortex", "apache/datafusion", "pola-rs/polars", "astral-sh/uv"];
@@ -34,6 +49,14 @@ interface SimSession {
   model: string;
   repo: string;
   prompt: string;
+}
+
+/** One event a simulated session sent, as the lanes draw it. */
+interface SimEvent {
+  rowId: number;
+  sessionId: string;
+  at: number;
+  kind: Kind;
 }
 
 interface Delta {
@@ -69,6 +92,11 @@ const pick = <T,>(values: readonly T[]) => values[Math.floor(Math.random() * val
 class Simulation {
   private readonly sessions: SimSession[] = [];
   private next = 0;
+  /** The events of sessions that started lately or that the lanes follow, by session. */
+  private readonly recorded = new Map<string, SimEvent[]>();
+  private readonly lastSeen = new Map<string, number>();
+  private followedIds: string[] = [];
+  private rowId = 0;
   /** Folded batches: their sequence numbers start at 1 at the epoch. */
   private readonly epoch: number;
   private batches: { activity: [number, string, number, number][]; sessions: Map<string, Delta> }[] = [];
@@ -115,6 +143,12 @@ class Simulation {
       for (let e = 0; e < count; e++) {
         const at = Math.max(from, s.start) + Math.random() * (from + BATCH_MS - Math.max(from, s.start));
         const kind = pickKind();
+        this.lastSeen.set(s.id, Math.max(this.lastSeen.get(s.id) ?? 0, at));
+        if (s.start >= from - RECORD_MS || this.followedIds.includes(s.id)) {
+          const events = this.recorded.get(s.id) ?? [];
+          events.push({ rowId: ++this.rowId, sessionId: s.id, at, kind });
+          this.recorded.set(s.id, events);
+        }
         if (kind === "tool") delta.toolCalls++;
         if (kind === "reply") delta.llmTurns++;
         if (kind === "error") delta.errors++;
@@ -197,6 +231,40 @@ class Simulation {
     return { afterActivity: this.foldedBatches, afterSessions: this.foldedBatches, activity, sessions, measuredAt: now };
   }
 
+  /** What `/api/live/followed` returns, picked as the backend picks: kept while working, then the newest. */
+  followed(url: URL) {
+    const now = Date.now();
+    if (now - this.lastFold >= FOLD_EVERY_MS) this.fold(now);
+    const since = Number(url.searchParams.get("since_ms") ?? now - RECENT_MS);
+    const working = this.sessions.filter((s) => (this.lastSeen.get(s.id) ?? 0) >= now - FOLLOW_QUIET_MS);
+    const workingIds = new Set(working.map((s) => s.id));
+    const kept = this.followedIds.filter((id) => workingIds.has(id));
+    const newest = working
+      .filter((s) => s.start <= now - FOLLOW_QUIET_MS && !kept.includes(s.id))
+      .sort((a, b) => b.start - a.start)
+      .slice(0, Math.max(0, FOLLOWED - kept.length))
+      .map((s) => s.id);
+    this.followedIds = kept.concat(newest);
+    for (const [id, events] of this.recorded) {
+      const s = this.sessions.find((x) => x.id === id);
+      if (!this.followedIds.includes(id) && (!s || s.start < now - RECORD_MS - BATCH_MS)) this.recorded.delete(id);
+      else this.recorded.set(id, events.filter((e) => e.at >= now - 60 * 60_000));
+    }
+    const shown = this.followedIds.flatMap((id) => this.recorded.get(id) ?? []).filter((e) => e.at >= since && e.at <= now - FOLD_LAG_MS);
+    const fields = shown.map((e) => EVENT_FIELDS[e.kind]);
+    return {
+      ids: this.followedIds,
+      events: {
+        _row_id: shown.map((e) => e.rowId),
+        session_id: shown.map((e) => e.sessionId),
+        observed_time: shown.map((e) => Math.round(e.at)),
+        type: fields.map((f) => f.type),
+        name: fields.map((f) => f.name),
+        event_name: fields.map((f) => f.turn ?? null),
+      },
+    };
+  }
+
   replayer() {
     const now = Date.now();
     const perSecond = this.size * EVENTS_PER_SECOND;
@@ -228,8 +296,8 @@ export function simulate(size: number): void {
         return json({ user: "simulated", organization: "simulated", project: `${size} simulated sessions`, accessExpiry: Date.now() / 1000 + 3600 });
       case "/api/live":
         return json(simulation.live(url));
-      case "/api/live/ticks":
-        return json({ newestRow: null, events: {} });
+      case "/api/live/followed":
+        return json(simulation.followed(url));
       case "/api/replayer":
         return json(simulation.replayer());
       default:

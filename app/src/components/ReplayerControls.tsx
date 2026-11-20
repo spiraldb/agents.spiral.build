@@ -113,15 +113,15 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
     );
   }
 
-  const state = !replayer.running ? "Stopped" : replayer.active ? "Running" : "Starting";
+  const state = !replayer.running ? "Replayer stopped" : replayer.active ? "Replayer running" : "Replayer starting";
   const target = draft ?? replayer.activeSessions;
   const stop = nearestStop(target);
   const last = replayer.lastBatch;
   const fold = replayer.fold;
   return (
-    <section className="at-replayer" aria-label="Replayer">
+    <section className="at-replayer" aria-label="Spiral under load">
       <div className="at-replayer-status">
-        <h2 className="a-section">Replayer</h2>
+        <h2 className="a-section">Spiral under load</h2>
         <p className="at-section-copy">
           <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>
           {last && <> The last batch was ingested {ago(last.ingestedAt, now)}.</>}
