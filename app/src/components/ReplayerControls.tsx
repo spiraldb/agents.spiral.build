@@ -44,12 +44,17 @@ function nearestStop(target: number): number {
 const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.round(rate)));
 
 /**
- * The scoreboard of the system under test: sessions asked for and playing, rows ingested a second,
- * how far folds trail ingest, and how long this page's own read takes. For users who can write the
- * live table, a Start/Stop button and a slider for how many sessions replay at once; a change
- * applies at once: more sessions join part way through, and fewer end those that joined last.
+ * The scoreboard of the system under test: sessions replaying and how many of them sent an event
+ * lately, rows ingested a second, how far folds trail ingest, and how long this page's own read
+ * takes. For users who can write the live table, a Start/Stop button and a slider for how many
+ * sessions replay at once; a change applies at once: more sessions join part way through, and
+ * fewer end those that joined last.
+ *
+ * Every replaying session is always partway through, but one between events (a person thinking,
+ * a long tool run) sends nothing, so `active` (top-level sessions with an event in the `activeMs`
+ * before the page's time) runs below the number replaying.
  */
-export function ReplayerControls({ playing, readMs }: { playing?: number; readMs?: number }) {
+export function ReplayerControls({ active, activeMs, readMs }: { active?: number; activeMs: number; readMs?: number }) {
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
   /** A number the slider rests on that is not saved yet. */
@@ -159,7 +164,10 @@ export function ReplayerControls({ playing, readMs }: { playing?: number; readMs
         <div>
           <dt>Sessions</dt>
           <dd>
-            {playing === undefined ? "–" : compact(playing)} <small>playing of {compact(replayer.activeSessions)}</small>
+            {active === undefined ? "–" : compact(active)}{" "}
+            <small>
+              of {compact(replayer.activeSessions)} replaying sent an event in the last {duration(activeMs)}
+            </small>
           </dd>
         </div>
         <div>

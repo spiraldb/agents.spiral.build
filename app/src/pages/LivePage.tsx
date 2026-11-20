@@ -84,7 +84,7 @@ export function LivePage() {
         />
       </header>
 
-      <ReplayerControls playing={active.length} readMs={live.readMs} />
+      <ReplayerControls active={sessions} activeMs={ACTIVE_MS} readMs={live.readMs} />
 
       <section className="at-overview" aria-label="Sessions and throughput">
         <div className="at-overview-main">
