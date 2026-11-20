@@ -268,6 +268,11 @@ impl Tally {
         self.batch = self.batch.max(other.batch);
     }
 
+    /// Whether the session is a top-level one that has not ended.
+    pub fn is_open_top_level(&self) -> bool {
+        self.parent.is_none() && self.ended_at.is_none()
+    }
+
     /// The session the rows tell of.
     pub fn session(&self) -> Session {
         Session {

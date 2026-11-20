@@ -15,6 +15,7 @@ mod config;
 mod control;
 mod db;
 mod engine;
+mod followed;
 mod insight_counts;
 mod insights;
 mod live;

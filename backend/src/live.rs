@@ -3,8 +3,8 @@
 //! A page's first read takes the activity of its window and the sessions active in the last few
 //! minutes; each later read takes what the rollups gained after the batches it has, one cursor per
 //! rollup table, as each table folds on its own. What a read sends grows with the seconds and the
-//! sessions on screen, never with the events. The followed sessions' own events, which the
-//! session lanes draw, come from `observations_live` by session.
+//! sessions on screen, never with the events. The lanes' sessions and events come from
+//! `/api/live/followed` (see `followed`).
 
 use std::collections::HashMap;
 
@@ -18,13 +18,11 @@ use spiral::emit::{Aggregate, AggregateFunction, ColumnAggregate, Emit, NamedAgg
 use spiral::expr::{self, Expr};
 use spiral::{ScanOptions, Table};
 
-use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
-use crate::platform::{ACTIVITY, LIVE, SESSIONS};
-use crate::reads::{
-    ROW_ID, expression, json_columns, newest_row, observed_since, timestamp_literal, user_table,
-};
+use crate::arrow_util::{column, i64_values, read_all, strings};
+use crate::platform::{ACTIVITY, SESSIONS};
+use crate::reads::{expression, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
-use crate::sessions::{active_since, session_and_subagents, sessions};
+use crate::sessions::{active_since, sessions};
 use crate::snapshot::admit;
 
 /// How far back a first read takes sessions: those that worked in the last five minutes are the
@@ -32,8 +30,6 @@ use crate::snapshot::admit;
 pub const RECENT_MS: i64 = 5 * 60_000;
 /// The most cells an activity read keeps apart: an hour of seconds of each kind, with room.
 const MAX_CELLS: u32 = 50_000;
-/// The most sessions a page may follow at once.
-const MAX_FOLLOWED: usize = 20;
 
 /// Events and tokens of one second and kind: `(second in ms, kind, events, tokens)`.
 pub type Cell = (i64, String, i64, i64);
@@ -161,57 +157,4 @@ pub async fn poll(
         "sessions": found.iter().map(|s| s.json()).collect::<Vec<_>>(),
         "measuredAt": chrono::Utc::now().timestamp_millis(),
     })))
-}
-
-/// `GET /api/live/ticks?ids=a,b&since_ms=&after=`: the events of the followed sessions `ids` and
-/// their subagents observed since `since_ms` in `observations_live` rows from row ID `after` on,
-/// and the newest row ID, which the next read passes as `after`.
-pub async fn ticks(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let since_ms = query_int(&query, "since_ms", 0)?;
-    let after = query_int(&query, "after", 0)?.max(0) as u64;
-    let ids: Vec<&str> = query
-        .get("ids")
-        .map(|ids| ids.split(',').filter(|id| !id.is_empty()).collect())
-        .unwrap_or_default();
-    if ids.is_empty() || ids.len() > MAX_FOLLOWED {
-        return Err(ApiError::unprocessable(
-            "ids",
-            "range",
-            format!("Follow between 1 and {MAX_FOLLOWED} sessions"),
-        ));
-    }
-    let table = user_table(&state, &headers, LIVE).await?;
-    let Some(newest) = newest_row(&table, after, since_ms)
-        .await
-        .map_err(ApiError::internal)?
-    else {
-        return Ok(Json(json!({ "newestRow": null, "events": null })));
-    };
-    let followed = ids
-        .iter()
-        .map(|id| session_and_subagents(id))
-        .reduce(expr::or)
-        .expect("one ID at least");
-    let read = async {
-        let scan = table
-            .scan(ScanOptions {
-                columns: Some(
-                    ["session_id", "observed_time", "type", "name", "event_name"]
-                        .map(str::to_owned)
-                        .to_vec(),
-                ),
-                filter: Some(expression(expr::and(observed_since(since_ms)?, followed))?),
-                row_ids: row_ids(after..newest + 1),
-                row_id_column: Some(ROW_ID.to_owned()),
-                ..ScanOptions::default()
-            })
-            .await?;
-        json_columns(&read_all(scan).await?)
-    };
-    let events = read.await.map_err(ApiError::internal)?;
-    Ok(Json(json!({ "newestRow": newest, "events": events })))
 }

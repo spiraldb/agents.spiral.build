@@ -257,6 +257,28 @@ impl Snapshot {
         }))
     }
 
+    /// The top-level sessions that have not ended and had an event at or after `since_ms`, as
+    /// `(id, first event ms, last event ms)`, unless the snapshot is behind.
+    pub fn working(&self, since_ms: i64) -> Option<Vec<(String, i64, i64)>> {
+        if !self.is_current() {
+            return None;
+        }
+        let sessions = self.sessions.read();
+        let since = since_ms.saturating_mul(NS_PER_MS);
+        Some(
+            sessions
+                .as_ref()?
+                .tallies
+                .values()
+                .filter(|tally| tally.last_at >= since && tally.is_open_top_level())
+                .map(|tally| {
+                    let ms = |ns: i64| ns.div_euclid(NS_PER_MS);
+                    (tally.id.clone(), ms(tally.first_at), ms(tally.last_at))
+                })
+                .collect(),
+        )
+    }
+
     /// The sessions with rows at or after `since_ms`, unless the snapshot does not hold them all.
     pub fn sessions_since(&self, since_ms: i64) -> Option<Vec<Session>> {
         if !self.is_current() {

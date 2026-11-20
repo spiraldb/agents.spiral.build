@@ -24,6 +24,7 @@ use crate::auth::{self, Auth};
 use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::db::Store;
+use crate::followed::{self, FollowedSessions};
 use crate::insight_counts::{self, InsightCounts};
 use crate::insights;
 use crate::live;
@@ -106,6 +107,7 @@ pub struct AppState {
     pub decisions: Arc<Decisions>,
     pub snapshot: Arc<Snapshot>,
     pub insight_counts: Arc<InsightCounts>,
+    pub followed: Arc<FollowedSessions>,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -146,7 +148,7 @@ pub fn router(state: AppState) -> Router {
             get(auth::session).delete(auth::logout),
         )
         .route("/api/live", get(live::poll))
-        .route("/api/live/ticks", get(live::ticks))
+        .route("/api/live/followed", get(followed::followed))
         .route("/api/sessions", get(sessions::list))
         .route("/api/sessions/{session_id}/summary", get(sessions::summary))
         .route("/api/insights", get(insights::insights))
@@ -199,6 +201,7 @@ pub async fn serve(config: Config) -> Result<()> {
         config: Arc::clone(&config),
         snapshot: Arc::default(),
         insight_counts: Arc::default(),
+        followed: Arc::default(),
     };
     // Without the installation's credentials, pages read the tables themselves.
     if config.serve_app && config.platform.installation().is_ok() {
@@ -208,6 +211,11 @@ pub async fn serve(config: Config) -> Result<()> {
         ));
         tokio::spawn(insight_counts::keep(
             Arc::clone(&state.insight_counts),
+            Arc::clone(&config),
+        ));
+        tokio::spawn(followed::keep(
+            Arc::clone(&state.followed),
+            Arc::clone(&state.snapshot),
             Arc::clone(&config),
         ));
     }
