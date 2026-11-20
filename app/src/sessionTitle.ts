@@ -30,10 +30,11 @@ export function sessionTitle(session: Session): string {
   return repo ? `Untitled session in ${repo}` : "Untitled session";
 }
 
-/** A slash command becomes `/command args`; anything else loses its markup and extra lines. */
+/** A slash command becomes `/command args`; anything else loses its markup, tables and extra lines. */
 function promptLine(prompt: string): string | undefined {
   const command = COMMAND.exec(prompt)?.[1];
-  const line = command ? `${command} ${commandArgs(prompt)}` : prompt.replace(/<[^>]+>/g, " ");
+  const prose = prompt.replace(/^\s*\|.*$/gm, "").replace(/<[^>]+>/g, " ");
+  const line = command ? `${command} ${commandArgs(prompt)}` : prose;
   const collapsed = line.replace(/^\s*#+\s+/, "").replace(/\s+/g, " ").trim();
   if (!collapsed) return undefined;
   if (collapsed.length <= MAX_CHARS) return collapsed;
