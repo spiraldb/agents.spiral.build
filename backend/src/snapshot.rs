@@ -380,8 +380,8 @@ impl Snapshot {
     }
 }
 
-/// Lets the caller read the snapshot when their own credential opens the rollups, as a read of
-/// them would check; a check holds for a minute.
+/// Lets the caller read the snapshot when their own credential opens both rollups it holds, as a
+/// read of them would check; a check holds for a minute.
 pub async fn admit(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     let caller = state.auth.caller(headers)?;
     let now = chrono::Utc::now().timestamp();
@@ -389,7 +389,10 @@ pub async fn admit(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError
     if admitted.is_some_and(|until| until > now) {
         return Ok(());
     }
-    user_table(state, headers, SESSIONS).await?;
+    tokio::try_join!(
+        user_table(state, headers, ACTIVITY),
+        user_table(state, headers, SESSIONS),
+    )?;
     let mut admitted = state.snapshot.admitted.lock();
     admitted.retain(|_, until| *until > now);
     admitted.insert(caller.token, (now + ADMIT_SECONDS).min(caller.expires));
