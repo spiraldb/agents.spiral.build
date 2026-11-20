@@ -5,10 +5,13 @@ import { Icon } from "../components/Icon.tsx";
 import { MeterList, type Meter } from "../components/MeterList.tsx";
 import { RANGES, rangeByKey } from "../components/TimeControls.tsx";
 import { loadInsights, type Insights } from "../data/insights.ts";
+import { pollLoop } from "../data/poll.ts";
 import { compact, modelName, repoName } from "../format.ts";
 
 /** The range the page reads unless its URL names another. */
 const DEFAULT_RANGE = rangeByKey("30m");
+/** How often the page reads its window again: about once per replay batch. */
+const REFRESH_MS = 10_000;
 
 const PUSHBACK: Record<string, string> = {
   non_pushback: "Went along with the agent",
@@ -22,21 +25,35 @@ const percent = (part: number, whole: number) => `${whole ? Math.round((part / w
 export function InsightsPage() {
   const [params, setParams] = useSearchParams();
   const range = params.get("range") ? rangeByKey(params.get("range")) : DEFAULT_RANGE;
-  const [insights, setInsights] = useState<Insights>();
+  /** The newest counts read, and the range they cover. */
+  const [shown, setShown] = useState<{ rangeKey: string; insights: Insights }>();
   const [error, setError] = useState<string>();
-  const [loading, setLoading] = useState(false);
 
-  // Read once per range; the numbers describe a window, not the moment.
+  // The window moves with the clock: read it again every REFRESH_MS while the page shows.
   useEffect(() => {
-    const controller = new AbortController();
-    setLoading(true);
+    let controller: AbortController | undefined;
     setError(undefined);
-    loadInsights(Date.now() - range.ms, controller.signal)
-      .then(setInsights, (e: unknown) => !controller.signal.aborted && setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => !controller.signal.aborted && setLoading(false));
-    return () => controller.abort();
+    const stop = pollLoop(
+      async () => {
+        controller = new AbortController();
+        try {
+          const insights = await loadInsights(Date.now() - range.ms, controller.signal);
+          setShown({ rangeKey: range.key, insights });
+          setError(undefined);
+        } catch (e) {
+          if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+          throw e;
+        }
+      },
+      { minIntervalMs: REFRESH_MS, errorDelayMs: REFRESH_MS },
+    );
+    return () => {
+      stop();
+      controller?.abort();
+    };
   }, [range]);
 
+  const insights = shown?.insights;
   const outcomes = useMemo(() => outcomeMeters(insights?.outcomes), [insights]);
 
   return (
@@ -46,7 +63,7 @@ export function InsightsPage() {
           <h1 className="a-title">Insights</h1>
           <p className="app-title-meta">
             What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the past{" "}
-            {range.span}, counted inside Spiral's scan; outcomes cover the sessions that ended in it.
+            {range.span}; outcomes cover the sessions that ended in it. The page counts again every {REFRESH_MS / 1_000} seconds.
           </p>
         </div>
         <label className="app-select at-filter at-insights-range">
@@ -90,7 +107,9 @@ export function InsightsPage() {
           Counting the past {range.span} of rows…
         </p>
       )}
-      {insights && <WindowInsights insights={insights} span={range.span} isStale={loading} subagentTypes={outcomes.subagentTypes} />}
+      {insights && (
+        <WindowInsights insights={insights} span={range.span} isStale={shown.rangeKey !== range.key} subagentTypes={outcomes.subagentTypes} />
+      )}
     </div>
   );
 }
