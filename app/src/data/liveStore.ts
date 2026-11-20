@@ -168,7 +168,6 @@ export class LiveStore {
   readonly playhead = new Playhead();
   private snapshot = EMPTY;
   private readonly listeners = new Set<() => void>();
-  private readonly deltaListeners = new Set<(delta: Session) => void>();
   private readonly sessions = new Map<string, Session>();
   /** Events per kind and tokens, by the second they came in. */
   private readonly seconds = new Map<number, Partial<Record<Kind, number>>>();
@@ -188,15 +187,6 @@ export class LiveStore {
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
-  };
-
-  /**
-   * Calls `listener` with each session's rows as reads after the first bring them: what the
-   * session did in the batches folded since the previous read, for views that show each event.
-   */
-  subscribeDeltas = (listener: (delta: Session) => void): (() => void) => {
-    this.deltaListeners.add(listener);
-    return () => this.deltaListeners.delete(listener);
   };
 
   start(): void {
@@ -263,9 +253,7 @@ export class LiveStore {
     // A fold of many sessions merges in slices, so frames keep coming while it does.
     let slice = performance.now();
     for (const wire of got.sessions) {
-      const delta = fromWire(wire);
-      if (!firstRead) for (const listener of this.deltaListeners) listener(delta);
-      this.merge(delta, firstRead);
+      this.merge(fromWire(wire), firstRead);
       if (performance.now() - slice > SLICE_MS) {
         await nextTask();
         slice = performance.now();

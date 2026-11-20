@@ -1,28 +1,27 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { FlowStrip } from "../components/FlowStrip.tsx";
 import { LiveFeed } from "../components/LiveFeed.tsx";
 import { SessionPanel } from "../components/SessionPanel.tsx";
+import { SessionStates } from "../components/SessionStates.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
 import { Sparkline } from "../components/Sparkline.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
 import { useFollowedEvents } from "../data/followed.ts";
+import { KINDS, type Kind } from "../data/kinds.ts";
 import { BUCKET_MS, type Bucket, type FeedItem, type Session } from "../data/liveStore.ts";
 import { clock, compact, duration, harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
-
-// three.js arrives in a chunk of its own, so the page and its numbers draw first.
-const SpiralField = lazy(() => import("../components/SpiralField.tsx").then((module) => ({ default: module.SpiralField })));
 
 /** Points in each throughput line, whatever the range. */
 const SERIES_POINTS = 30;
 const ACTIVE_MS = 2 * 60_000;
 /** The sessions the ribbon follows at once. */
 const FOLLOWED = 14;
-/** The happenings the list beside the field shows. */
+/** The most happenings the list beside the overview holds; it shows as many as fit. */
 const HAPPENINGS = 14;
 
 export function LivePage() {
@@ -58,6 +57,7 @@ export function LivePage() {
   const active = live.sessions.filter((s) => s.firstSeen <= asOf && s.lastSeen >= asOf - ACTIVE_MS && !s.outcome);
   const subagents = active.filter((s) => s.parentId).length;
   const sessions = active.length - subagents;
+  const states = countStates(active);
   const followed = useFollowed(live.sessions, asOf);
   const followedEvents = useFollowedEvents(followed, asOf - range.ms);
   const nowLabel = pausedAt === undefined ? "now" : clock(pausedAt);
@@ -86,18 +86,17 @@ export function LivePage() {
 
       <ReplayerControls playing={active.length} readMs={live.readMs} />
 
-      <section className="at-section at-spiral-section" aria-label="Every session and every event">
-        <Suspense fallback={<div className="at-spiral-plot" style={{ height: 560 }} aria-busy="true" />}>
-          <SpiralField asOf={asOf} pausedAt={pausedAt} onOpen={setPanel} />
-        </Suspense>
+      <section className="at-overview" aria-label="Sessions and throughput">
+        <div className="at-overview-main">
+          <SessionStates sessions={sessions} subagents={subagents} counts={states} />
+          <div className="at-metrics" role="group" aria-label={`Throughput per minute, past ${range.span}`}>
+            <Rate label="Events per minute" last={minute.events} values={series.events} range={range} nowLabel={nowLabel} />
+            <Rate label="Tool calls per minute" last={minute.toolCalls} values={series.toolCalls} range={range} nowLabel={nowLabel} />
+            <Rate label="Tokens per minute" last={minute.tokens} values={series.tokens} range={range} nowLabel={nowLabel} />
+          </div>
+        </div>
         <Happenings items={live.feed} byId={live.byId} asOf={asOf} onOpen={setPanel} />
       </section>
-
-      <div className="at-metrics" role="group" aria-label={`Throughput per minute, past ${range.span}`}>
-        <Rate label="Events per minute" last={minute.events} values={series.events} range={range} nowLabel={nowLabel} />
-        <Rate label="Tool calls per minute" last={minute.toolCalls} values={series.toolCalls} range={range} nowLabel={nowLabel} />
-        <Rate label="Tokens per minute" last={minute.tokens} values={series.tokens} range={range} nowLabel={nowLabel} />
-      </div>
 
       <section className="at-section">
         <div className="at-section-head">
@@ -139,6 +138,13 @@ export function LivePage() {
       {panel && <SessionPanel id={panel} onClose={closePanel} />}
     </div>
   );
+}
+
+/** How many of `sessions` are in each state; a session no event has placed yet counts as working. */
+function countStates(sessions: readonly Session[]): Record<Kind, number> {
+  const counts = Object.fromEntries(KINDS.map((kind) => [kind, 0])) as Record<Kind, number>;
+  for (const s of sessions) counts[s.state ?? "other"]++;
+  return counts;
 }
 
 /**
