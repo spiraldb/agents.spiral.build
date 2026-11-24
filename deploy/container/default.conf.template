@@ -1,5 +1,5 @@
 server {
-    listen 8080;
+    listen 8080 default_server;
     server_name _;
     root /usr/share/nginx/html;
     index index.html;
@@ -38,4 +38,11 @@ server {
         try_files $uri $uri/ /index.html;
         add_header Cache-Control "no-store";
     }
+}
+
+# The app's former hostname, kept so old links still work.
+server {
+    listen 8080;
+    server_name agent-traces.spiral.build;
+    return 301 https://agents.spiral.build$request_uri;
 }

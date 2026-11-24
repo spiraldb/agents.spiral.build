@@ -31,7 +31,7 @@ spec:
           ports:
             - containerPort: 8081
           env:
-            - { name: AGENT_TRACES_PUBLIC_ORIGIN, value: https://agent-traces.spiral.build }
+            - { name: AGENT_TRACES_PUBLIC_ORIGIN, value: https://agents.spiral.build }
             - { name: AGENT_TRACES_APP_CLIENT_ID, value: <APPLICATION_ID> }
             - { name: AGENT_TRACES_INSTALLATION_ID, value: <INSTALLATION_ID> }
             - { name: AGENT_TRACES_PROJECT, value: <LIVE_PROJECT> }

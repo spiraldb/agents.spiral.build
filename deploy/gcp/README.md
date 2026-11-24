@@ -16,7 +16,7 @@ Every step below is for an operator.
 
    ```bash
    uv run backend/register_app.py --project <LIVE_PROJECT> --source-project agent-traces-560644 \
-     --name "Agent Traces" --origin https://agent-traces.spiral.build \
+     --name "Agent Traces" --origin https://agents.spiral.build \
      --scandal-url https://scandal.spiraldb.dev
    cargo build --release
    auth="$(mktemp -d)/auth.json"
@@ -26,7 +26,7 @@ Every step below is for an operator.
    rm -r "${auth%/*}"
    ```
 
-   This registers the callback `https://agent-traces.spiral.build/oauth/callback`, the scopes,
+   This registers the callback `https://agents.spiral.build/oauth/callback`, the scopes,
    and the public half of a new Application key, and approves the installation. Run it in a
    checkout without a local stack's `data/`: it writes `data/backend.env` and reuses an existing
    `data/app-key.json`. Keep the key only long enough to store it in Secret Manager.
@@ -69,9 +69,10 @@ Every step below is for an operator.
    authorization, and the replayer's service answers only `/api/readiness`, which a release
    probes. The replayer's template disables CPU throttling and keeps one instance: it works
    between requests. Check `/api/readiness`, sign in, and start the replayer from the Live page.
-5. **DNS.** Map `agent-traces.spiral.build` to the service (a Cloud Run domain mapping or a load
+5. **DNS.** Map `agents.spiral.build` to the service (a Cloud Run domain mapping or a load
    balancer) and wait for its certificate. The origin must equal `AGENT_TRACES_PUBLIC_ORIGIN` and
-   the Application's registered callback exactly.
+   the Application's registered callback exactly. The app's former hostname,
+   `agent-traces.spiral.build`, keeps its domain mapping; `web` redirects it to the origin.
 
 ## Enable releases from GitHub
 
@@ -83,7 +84,7 @@ Create a `gcp` environment in the repository, restricted to `main`, with these v
 | `GCP_ARTIFACT_REGISTRY` | `REGION-docker.pkg.dev/PROJECT/REPOSITORY` |
 | `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER` |
 | `GCP_DEPLOY_SERVICE_ACCOUNT` | The deploy service account's email |
-| `AGENT_TRACES_PUBLIC_ORIGIN` | `https://agent-traces.spiral.build` |
+| `AGENT_TRACES_PUBLIC_ORIGIN` | `https://agents.spiral.build` |
 
 Federate GitHub's OIDC issuer `https://token.actions.githubusercontent.com`, mapping
 `google.subject=assertion.sub` and `attribute.repository_id=assertion.repository_id`, with a
