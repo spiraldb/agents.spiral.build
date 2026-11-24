@@ -24,7 +24,7 @@ concurrency:
 jobs:
   deploy:
     if: >-
-      github.repository == 'spiraldb/agent-traces.spiral.build' && (
+      github.repository == 'spiraldb/agents.spiral.build' && (
         github.event_name == 'workflow_dispatch' || (
           github.event.workflow_run.conclusion == 'success' &&
           github.event.workflow_run.event == 'push' &&

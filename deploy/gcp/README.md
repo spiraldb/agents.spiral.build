@@ -91,15 +91,17 @@ Federate GitHub's OIDC issuer `https://token.actions.githubusercontent.com`, map
 provider condition that admits only this repository's deploy workflow on `main`:
 
 ```cel
-assertion.repository == 'spiraldb/agent-traces.spiral.build' &&
+assertion.repository == 'spiraldb/agents.spiral.build' &&
 assertion.ref == 'refs/heads/main' &&
 assertion.event_name in ['workflow_run', 'workflow_dispatch'] &&
-assertion.workflow_ref == 'spiraldb/agent-traces.spiral.build/.github/workflows/deploy.yml@refs/heads/main' &&
+assertion.workflow_ref == 'spiraldb/agents.spiral.build/.github/workflows/deploy.yml@refs/heads/main' &&
 assertion.environment == 'gcp'
 ```
 
-Pin the repository by ID rather than name once it is known (`assertion.repository_id`). Grant the
-deploy service account Artifact Registry Writer on the repository, Cloud Run Developer on the
+Pin the repository by ID rather than name once it is known (`assertion.repository_id`). The ID
+survives a rename, but `workflow_ref` and the deploy job's `github.repository` guard carry the
+name: renaming the repository skips deploys until both name the new one. Grant the deploy service
+account Artifact Registry Writer on the repository, Cloud Run Developer on the
 service and Service Account User on the runtime account, and grant the federated principal set
 Workload Identity User on the deploy account.
 
