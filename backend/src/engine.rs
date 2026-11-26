@@ -104,6 +104,8 @@ pub struct PlayerGroup {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FoldStatus {
     pub batch: Option<i64>,
+    /// A row ID the watcher saw in the table: rows that later folds append follow it.
+    pub row: Option<u64>,
     pub waiting: i64,
     /// How long the oldest waiting batch has waited.
     pub lag_ms: i64,

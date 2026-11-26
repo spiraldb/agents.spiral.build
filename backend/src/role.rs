@@ -11,7 +11,8 @@
 //! Resuming: the state after batch N is stored before N is ingested. On start the role folds
 //! every segment earlier runs stored, so the table holds every batch that reached it, then
 //! resumes from the state of the newest `batch_seq` in the table and forgets the states of later
-//! batches, which never reached it.
+//! batches, which never reached it. It finds that batch among the rows folded since the newest
+//! row a fold watcher recorded in a state, and reads the whole table only when none has.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +46,14 @@ pub struct ReplayerRole {
     store: Store,
 }
 
+/// Where the table ends once the role has folded what earlier runs ingested: its newest batch,
+/// and a row ID that the rows later folds append follow.
+#[derive(Clone, Copy, Debug, Default)]
+struct Resumed {
+    batch: Option<i64>,
+    row: u64,
+}
+
 /// The process's resident memory in MB, where Linux reports it: what Cloud Run's limit counts.
 fn resident_mb() -> String {
     std::fs::read_to_string("/proc/self/statm")
@@ -67,15 +76,17 @@ async fn wait(stopping: &mut watch::Receiver<bool>, duration: Duration) -> bool 
 
 /// Looks every FOLD_CHECK how far folds have reached and how long the batches ingested after
 /// that have waited, logs it, and keeps it in `status` for the next batch's state, where the app
-/// reads it. It reads only the rows appended since its last look.
+/// reads it and a restart finds the row to resume from. It reads only the rows from the newest
+/// row it has seen on, starting at `resumed`'s.
 async fn watch_folds(
     client: Client,
     project: String,
     store: Store,
     status: Arc<Mutex<Option<FoldStatus>>>,
+    resumed: Resumed,
 ) {
-    let mut from = 0u64;
-    let mut folded: Option<i64> = None;
+    let mut from = resumed.row;
+    let mut folded = resumed.batch;
     loop {
         tokio::time::sleep(FOLD_CHECK).await;
         let measured = async {
@@ -87,6 +98,7 @@ async fn watch_folds(
             let now = Utc::now();
             anyhow::Ok(FoldStatus {
                 batch: folded,
+                row: Some(from),
                 waiting,
                 lag_ms: oldest.map_or(0, |at| (now - at).num_milliseconds().max(0)),
                 measured_at_ms: now.timestamp_millis(),
@@ -165,22 +177,35 @@ impl ReplayerRole {
         }
     }
 
-    async fn recover(&self, client: &spiral::Client) -> Result<Option<ReplayState>> {
+    async fn recover(&self, client: &spiral::Client) -> Result<(Option<ReplayState>, Resumed)> {
         let project = &self.config.platform.project;
         log!("replayer: folding what earlier runs ingested");
         drain(client, project, LIVE).await?;
-        let Some(newest) = newest_batch(&main_head(client, project).await?, LIVE).await? else {
+        let head = main_head(client, project).await?;
+        // A row a watcher saw stays in the table, so the rows from it on hold the newest batch.
+        let mut newest = (None, None);
+        if let Some(seen) = self.store.seen_row(project).await? {
+            newest = folded_since(&head, seen).await?;
+        }
+        if newest.0.is_none() {
+            newest = newest_batch(&head, LIVE).await?;
+        }
+        let (Some(batch), row) = newest else {
             self.store.forget_after(project, -1).await?;
-            return Ok(None);
+            return Ok((None, Resumed::default()));
         };
-        let state = self.store.state(project, newest).await?.ok_or_else(|| {
+        let state = self.store.state(project, batch).await?.ok_or_else(|| {
             anyhow!(
-                "{LIVE} ends at batch {newest}, but the database has no state for it; \
+                "{LIVE} ends at batch {batch}, but the database has no state for it; \
                  run `agent-traces setup --reset` to start the replay again"
             )
         })?;
-        self.store.forget_after(project, newest).await?;
-        Ok(Some(state))
+        self.store.forget_after(project, batch).await?;
+        let resumed = Resumed {
+            batch: Some(batch),
+            row: row.unwrap_or(0),
+        };
+        Ok((Some(state), resumed))
     }
 
     async fn serve(&self, lease: &Lease, stopping: &mut watch::Receiver<bool>) -> Result<()> {
@@ -201,7 +226,7 @@ impl ReplayerRole {
         // One handle for the whole run, so its segments come from one writer, numbered in order.
         let table = client.project(project)?.table(BRANCH, LIVE).await?;
         let schema = table.schema().await?;
-        let mut state = self.recover(&client).await?;
+        let (mut state, resumed) = self.recover(&client).await?;
         match &state {
             Some(state) => log!("replayer: resuming after batch {}", state.batch_seq),
             None => log!("replayer: starting afresh"),
@@ -212,6 +237,7 @@ impl ReplayerRole {
             project.clone(),
             self.store.clone(),
             Arc::clone(&fold),
+            resumed,
         ));
         let roller = tokio::spawn(run_roller(
             client.clone(),

@@ -40,6 +40,9 @@ pub const FOLD: (&str, u32) = ("spiral.table.fold", 1);
 pub const MAINTENANCE: (&str, u32) = ("spiral.table.maintenance", 2);
 /// The shortest interval an Automation takes.
 pub const MIN_INTERVAL_SECONDS: u32 = 60;
+/// The column a scan names for each row's stable row ID. Folds append rows in batch order, with
+/// row IDs above every row already in the table.
+const ROW_ID: &str = "_row_id";
 
 pub fn fold_name(table: &str) -> String {
     format!("Fold {table}")
@@ -231,7 +234,6 @@ pub async fn drain(client: &Client, project: &str, table: &str) -> Result<usize>
 /// row ID: a watcher passes the row ID it saw last, so each look reads only the rows appended
 /// since.
 pub async fn folded_since(head: &BranchHead, from: u64) -> Result<(Option<i64>, Option<u64>)> {
-    const ROW_ID: &str = "_row_id";
     let table = head.table(LIVE).await?;
     let top = |column: &str| {
         Some(Emit::TopK(TopK {
@@ -273,12 +275,14 @@ pub async fn folded_since(head: &BranchHead, from: u64) -> Result<(Option<i64>, 
     Ok((batch, Some(newest_row)))
 }
 
-/// The newest `batch_seq` in folded `table`, or None when it holds no rows.
-pub async fn newest_batch(head: &BranchHead, table: &str) -> Result<Option<i64>> {
+/// The newest `batch_seq` in folded `table` and the row ID of one of its rows, or None when it
+/// holds no rows. It reads every row; [`folded_since`] reads only those after a known row.
+pub async fn newest_batch(head: &BranchHead, table: &str) -> Result<(Option<i64>, Option<u64>)> {
     let table = head.table(table).await?;
     let scan = table
         .scan(ScanOptions {
             columns: Some(vec!["batch_seq".to_owned()]),
+            row_id_column: Some(ROW_ID.to_owned()),
             emit: Some(Emit::TopK(TopK {
                 k: 1,
                 keys: vec![SortKey {
@@ -293,7 +297,15 @@ pub async fn newest_batch(head: &BranchHead, table: &str) -> Result<Option<i64>>
     let top = read_all(scan).await?;
     let batches = arrow_cast::cast(column(&top, "batch_seq")?, &arrow_schema::DataType::Int64)?;
     let batches = batches.as_primitive::<Int64Type>();
-    Ok((!batches.is_empty() && batches.is_valid(0)).then(|| batches.value(0)))
+    if batches.is_empty() || !batches.is_valid(0) {
+        return Ok((None, None));
+    }
+    let ids = arrow_cast::cast(column(&top, ROW_ID)?, &arrow_schema::DataType::Int64)?;
+    let ids = ids.as_primitive::<Int64Type>();
+    Ok((
+        Some(batches.value(0)),
+        ids.is_valid(0).then(|| ids.value(0) as u64),
+    ))
 }
 
 /// Root names of a project's catalog at `head` that name tables.

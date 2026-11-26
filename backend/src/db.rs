@@ -245,6 +245,23 @@ impl Store {
         .transpose()
     }
 
+    /// The newest row ID a fold watcher recorded in a stored state: rows that folds appended
+    /// after it saw that row follow it.
+    pub async fn seen_row(&self, project: &str) -> Result<Option<u64>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT (state->'fold'->>'row')::bigint FROM replayer_batches \
+                 WHERE project_id = $1 AND state->'fold'->>'row' IS NOT NULL \
+                 ORDER BY batch_seq DESC LIMIT 1",
+                &[&project],
+            )
+            .await?;
+        row.map(|row| u64::try_from(row.get::<_, i64>(0)).context("read a stored row ID"))
+            .transpose()
+    }
+
     /// Drop the states of batches after `batch_seq`, which never reached the table.
     pub async fn forget_after(&self, project: &str, batch_seq: i64) -> Result<()> {
         self.client()
