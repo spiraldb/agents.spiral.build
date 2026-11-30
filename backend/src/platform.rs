@@ -27,12 +27,13 @@ use crate::log;
 pub const SOURCE: &str = "observations_by_arrival";
 /// The sessions the replay plays, which `build_pool.py` picks from `SOURCE`.
 pub const POOL: &str = "observations_pool";
-/// The table the replayer ingests into.
-pub const LIVE: &str = "observations_live";
+/// The table the replayer ingests into. The replay's three tables carry a generation suffix: a
+/// fresh start moves to new names and leaves the previous generation's tables in place.
+pub const LIVE: &str = "observations_live_v2";
 /// Per batch, second and kind of event, the events and tokens of `LIVE` (see `rollup`).
-pub const ACTIVITY: &str = "activity_rollup";
+pub const ACTIVITY: &str = "activity_rollup_v2";
 /// Per batch and session, what `LIVE` holds of each session (see `rollup`).
-pub const SESSIONS: &str = "session_rollup";
+pub const SESSIONS: &str = "session_rollup_v2";
 /// Folds append only to `main`.
 pub const BRANCH: &str = "main";
 

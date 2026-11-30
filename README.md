@@ -321,6 +321,10 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 - `agent-traces setup --reset` drops the table and its Automations and creates them again, with
   `AGENT_TRACES_SETUP_TOKEN`; the replayer then starts the replay afresh. In production the token
   comes from the current SDK's `spiral login` ([deploy/gcp](deploy/gcp/README.md)).
+- A fresh start that keeps the old tables moves to new names instead: bump the generation suffix
+  of the three table names in `backend/src/platform.rs`, run `setup` to create them, then deploy;
+  the replayer starts afresh on the empty tables. The first generation (`observations_live`,
+  `activity_rollup`, `session_rollup`, replayed until 2026-11-30) stays in the project.
 - The backend stops its replayer after the current batch on SIGTERM.
 
 ## Known gaps

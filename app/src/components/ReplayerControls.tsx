@@ -156,7 +156,7 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
         </>
       ) : (
         <p className="at-note at-rate-readonly">
-          {compact(target)} sessions replaying at once. Only users who can write <span className="at-mono">observations_live</span>{" "}
+          {compact(target)} sessions replaying at once. Only users who can write <span className="at-mono">observations_live_v2</span>{" "}
           can change it.
         </p>
       )}

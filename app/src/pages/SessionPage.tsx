@@ -184,7 +184,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
           <div className="at-transcript-bar">
             <p className="at-note">
               First read: {compact(loaded.events.length)} events in {(loaded.firstReadMs / 1000).toFixed(1)} s, found by
-              session ID in <span className="at-mono">observations_live</span>.
+              session ID in <span className="at-mono">observations_live_v2</span>.
             </p>
             <div className="at-transcript-tools">
               {replay.at === undefined && origin !== undefined && end > origin && (
