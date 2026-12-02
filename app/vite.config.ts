@@ -1,5 +1,8 @@
+import { appearanceBootstrapScript } from "@spiraldb/appkit";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
+
+import { THEME_STORAGE_KEY } from "./src/theme.ts";
 
 // The page and the backend share one origin: in production nginx forwards `/api/` and `/oauth/`
 // to the backend; here the dev server does. Sign-in redirects to this origin's `/oauth/callback`,
@@ -14,7 +17,17 @@ const server = {
 };
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      // Set the stored theme in the page's head, before the bundle loads, so a dark page does not
+      // flash light.
+      name: "agent-traces-appearance",
+      transformIndexHtml: () => [
+        { tag: "script", children: appearanceBootstrapScript(THEME_STORAGE_KEY), injectTo: "head-prepend" },
+      ],
+    },
+  ],
   server,
   preview: server,
   build: { target: "es2022" },

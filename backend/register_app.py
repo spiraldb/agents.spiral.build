@@ -1,4 +1,4 @@
-"""Register the Agent Traces Application, give it a signing key, and install it for the project.
+"""Register the Agents Application, give it a signing key, and install it for the project.
 
 Run it against the stack the backend will use, signed in as an owner of the project's
 Organization, who approves the installation. It is safe to rerun: it finds the Application by

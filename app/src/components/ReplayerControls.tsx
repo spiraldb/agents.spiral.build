@@ -1,3 +1,4 @@
+import { Button, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useId, useState, type CSSProperties } from "react";
 
 import { useNow } from "../data/live.tsx";
@@ -121,9 +122,9 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
   return (
     <section className="at-replayer" aria-label="Spiral under load">
       <div className="at-replayer-status">
-        <h2 className="a-section">Spiral under load</h2>
-        <p className="at-section-copy">
-          <span className={`app-status ${replayer.running && replayer.active ? "is-live" : "is-idle"}`}>{state}</span>
+        <h2 className="at-replayer-title">Spiral under load</h2>
+        <p className="at-note">
+          <Status tone={replayer.running && replayer.active ? "live" : "idle"}>{state}</Status>
           {last && <> The last batch was ingested {ago(last.ingestedAt, now)}.</>}
         </p>
       </div>
@@ -145,14 +146,14 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
             <output htmlFor={sliderId} className={draft !== undefined ? "is-pending" : undefined}>{compact(target)}</output>
             <p className="at-rate-note">Applies at once: more sessions join part way through, fewer end the newest.</p>
           </div>
-          <button
-            type="button"
-            className={`btn btn-app at-replayer-toggle ${replayer.running ? "btn-ghost" : "btn-primary"}`}
+          <Button
+            className="at-replayer-toggle"
+            variant={replayer.running ? "secondary" : "primary"}
             disabled={saving}
             onClick={() => void change({ running: !replayer.running })}
           >
-            <span className="text-box-cap">{replayer.running ? "Stop" : "Start"}</span>
-          </button>
+            {replayer.running ? "Stop" : "Start"}
+          </Button>
         </>
       ) : (
         <p className="at-note at-rate-readonly">

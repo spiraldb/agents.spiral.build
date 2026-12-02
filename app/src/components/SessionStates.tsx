@@ -1,3 +1,5 @@
+import { Label } from "@spiraldb/react/controls";
+
 import { KINDS, KIND_LABELS, kindColor, type Kind } from "../data/kinds.ts";
 import { compact } from "../format.ts";
 
@@ -13,9 +15,9 @@ export function SessionStates({ sessions, subagents, counts }: {
   const working = KINDS.filter((kind) => counts[kind] > 0);
   const described = working.map((kind) => `${KIND_LABELS[kind].state} ${counts[kind]}`).join(", ");
   return (
-    <figure className="app-metric at-states">
-      <figcaption className="app-metric-label">Sessions working</figcaption>
-      <p className="app-metric-figure">
+    <figure className="sp-metric at-states">
+      <figcaption><Label>Sessions working</Label></figcaption>
+      <p className="sp-metric-value">
         {compact(sessions)}
         {subagents > 0 && <small>and {compact(subagents)} {subagents === 1 ? "subagent" : "subagents"}</small>}
       </p>

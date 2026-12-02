@@ -1,7 +1,7 @@
 [project]
 name = "agent-traces"
 version = "0.1.0"
-description = "Operator scripts of Agent Traces: copy the replay source, lay it out in replay order and register the Application."
+description = "Operator scripts of Agents: copy the replay source, lay it out in replay order and register the Application."
 requires-python = ">=3.11"
 dependencies = [
     "cryptography>=50.0.2",

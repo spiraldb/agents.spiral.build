@@ -1,8 +1,8 @@
+import { Icon, Section } from "@spiraldb/appkit";
 import type { CSSProperties } from "react";
 
 import type { SessionOutcome } from "../data/sessionEvents.ts";
 import { clock, compact } from "../format.ts";
-import { Icon } from "./Icon.tsx";
 
 /** How SWE-chat's success score reads: a band name for the score's tag. */
 export function successBand(score: number): "high" | "middle" | "low" {
@@ -27,20 +27,17 @@ export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
   const { success, persona, agentShare, committedLines, files, branch, prompts, checkpoints } = outcome;
   const hasSummary = outcome.intent || outcome.summary || outcome.friction.length > 0 || outcome.openItems.length > 0;
   return (
-    <section className="at-section">
-      <div className="at-section-head">
-        <div>
-          <h2 className="a-section">Outcome</h2>
-          <p className="at-section-copy">
-            SWE-chat's verdict on the session{outcome.endedAt !== null && <>, written when it ended at {clock(outcome.endedAt)}</>}.
-          </p>
-        </div>
-        {outcome.source && (
+    <Section
+      title="Outcome"
+      description={<>SWE-chat's verdict on the session{outcome.endedAt !== null && <>, written when it ended at {clock(outcome.endedAt)}</>}.</>}
+      actions={
+        outcome.source && (
           <a className="at-source-link" href={outcome.source} target="_blank" rel="noreferrer">
             Original transcript on Hugging Face
           </a>
-        )}
-      </div>
+        )
+      }
+    >
       <div className="at-outcome">
         <dl className="at-facts">
           {success !== null && (
@@ -76,7 +73,7 @@ export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
         {files.length > 0 && (
           <details className="at-files">
             <summary>
-              <Icon name="expand_more" className="app-icon-sm at-disclosure" />
+              <Icon name="chevron-down" size={16} className="at-disclosure" />
               {files.length === 1 ? "1 file touched" : `${files.length} files touched`}
             </summary>
             <ul>
@@ -87,7 +84,7 @@ export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
           </details>
         )}
       </div>
-    </section>
+    </Section>
   );
 }
 

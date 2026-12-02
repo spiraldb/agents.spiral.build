@@ -1,9 +1,10 @@
+import { Page, Section } from "@spiraldb/appkit";
+import { Spinner } from "@spiraldb/react/controls";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
-import { Icon } from "../components/Icon.tsx";
 import { MeterList, type Meter } from "../components/MeterList.tsx";
-import { RANGES, rangeByKey } from "../components/TimeControls.tsx";
+import { RangeSelect, rangeByKey } from "../components/TimeControls.tsx";
 import { loadInsights, type Insights } from "../data/insights.ts";
 import { pollLoop } from "../data/poll.ts";
 import { compact, modelName, repoName } from "../format.ts";
@@ -57,33 +58,30 @@ export function InsightsPage() {
   const outcomes = useMemo(() => outcomeMeters(insights?.outcomes), [insights]);
 
   return (
-    <div className="at-page">
-      <header className="at-page-head at-live-head">
-        <div>
-          <h1 className="a-title">Insights</h1>
-          <p className="app-title-meta">
-            What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the past{" "}
-            {range.span}; outcomes cover the sessions that ended in it. The page counts again every {REFRESH_MS / 1_000} seconds.
-          </p>
-        </div>
-        <label className="app-select at-filter at-insights-range">
-          <span className="sr-only">Time range</span>
-          <select className="app-input" value={range.key} onChange={(e) => setParams(e.target.value === DEFAULT_RANGE.key ? {} : { range: e.target.value }, { replace: true })}>
-            {RANGES.map((r) => (
-              <option key={r.key} value={r.key}>{r.label}</option>
-            ))}
-          </select>
-          <Icon name="expand_more" className="app-icon-sm" />
-        </label>
-      </header>
-
-      <section className="at-section">
-        <div>
-          <h2 className="a-section">Outcomes</h2>
-          <p className="at-section-copy">
+    <Page
+      layout="workspace"
+      title="Insights"
+      description={
+        <>
+          What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the past{" "}
+          {range.span}; outcomes cover the sessions that ended in it. The page counts again every {REFRESH_MS / 1_000} seconds.
+        </>
+      }
+      actions={
+        <RangeSelect
+          range={range}
+          onRange={(next) => setParams(next.key === DEFAULT_RANGE.key ? {} : { range: next.key }, { replace: true })}
+        />
+      }
+    >
+      <Section
+        title="Outcomes"
+        description={
+          <>
             SWE-chat's success score, out of 100, for the {compact(outcomes.ended)} sessions that ended in the past {range.span}. The average is {Math.round(outcomes.mean)}.
-          </p>
-        </div>
+          </>
+        }
+      >
         <div className="at-insight-grid">
           <Panel title="Sessions by success score">
             <MeterList label="Sessions by success score" meters={outcomes.bands} />
@@ -98,19 +96,19 @@ export function InsightsPage() {
             <MeterList label="Average success by model" meters={outcomes.models} max={100} />
           </Panel>
         </div>
-      </section>
+      </Section>
 
       {error && <p className="at-error">Cannot read the insights: {error}</p>}
       {!insights && !error && (
         <p className="at-note at-loading">
-          <span className="app-spinner" aria-hidden="true" />
+          <Spinner size="sm" />
           Counting the past {range.span} of rows…
         </p>
       )}
       {insights && (
         <WindowInsights insights={insights} span={range.span} isStale={shown.rangeKey !== range.key} subagentTypes={outcomes.subagentTypes} />
       )}
-    </div>
+    </Page>
   );
 }
 
@@ -166,15 +164,16 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
 
   return (
     <div className={`at-window${isStale ? " is-stale" : ""}`}>
-      <section className="at-section">
-        <div>
-          <h2 className="a-section">Tools</h2>
-          <p className="at-section-copy">
+      <Section
+        title="Tools"
+        description={
+          <>
             {compact(calls)} tool calls in the past {span}. A call failed when its result is a tool error or a command's nonzero
             exit code. Subagents' results do not name their tool;{" "}
             {insights.subagentFailures === 1 ? "1 of them" : `${compact(insights.subagentFailures)} of them`} failed.
-          </p>
-        </div>
+          </>
+        }
+      >
         <div className="at-insight-grid">
           <Panel title="Tool calls, and the share that failed">
             <MeterList label="Tool calls" meters={tools} />
@@ -183,16 +182,17 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
             <MeterList label="Bash commands by kind" meters={bash} />
           </Panel>
         </div>
-      </section>
+      </Section>
 
-      <section className="at-section">
-        <div>
-          <h2 className="a-section">Prompts</h2>
-          <p className="at-section-copy">
+      <Section
+        title="Prompts"
+        description={
+          <>
             {compact(prompts)} prompts in the past {span}, classified by SWE-chat. In {percent(corrected, prompts)} of them the user
             corrected the agent, reported a failure or rejected its work.
-          </p>
-        </div>
+          </>
+        }
+      >
         <div className="at-insight-grid">
           <Panel title="What users asked for">
             <MeterList label="Prompts by intent" meters={share(byIntent)} />
@@ -206,18 +206,19 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
             </Panel>
           )}
         </div>
-      </section>
+      </Section>
 
-      <section className="at-section">
-        <div>
-          <h2 className="a-section">Most-touched files</h2>
-          <p className="at-section-copy">
+      <Section
+        title="Most-touched files"
+        description={
+          <>
             The files tools read, edited or wrote most in the past {span}, from each call's file path. Paths are as each user's
             machine named them.
-          </p>
-        </div>
+          </>
+        }
+      >
         <div className="at-table-scroll">
-          <table className="app-table at-files-table">
+          <table className="at-table at-files-table">
             <thead>
               <tr>
                 <th>File</th>
@@ -229,8 +230,8 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
             <tbody>
               {insights.files.map((f) => (
                 <tr key={`${f.repo}:${f.file}`}>
-                  <td className="is-mono at-file" title={f.file}>{shortPath(f.file)}</td>
-                  <td className="is-mono">{f.repo ? <Link to={`/sessions?repo=${encodeURIComponent(repoName(f.repo) ?? f.repo)}`}>{repoName(f.repo)}</Link> : "—"}</td>
+                  <td className="at-mono at-file" title={f.file}>{shortPath(f.file)}</td>
+                  <td className="at-mono">{f.repo ? <Link to={`/sessions?repo=${encodeURIComponent(repoName(f.repo) ?? f.repo)}`}>{repoName(f.repo)}</Link> : "—"}</td>
                   <td className="is-num">{compact(f.reads)}</td>
                   <td className="is-num">{compact(f.changes)}</td>
                 </tr>
@@ -238,7 +239,7 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
             </tbody>
           </table>
         </div>
-      </section>
+      </Section>
     </div>
   );
 }

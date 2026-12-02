@@ -1,7 +1,8 @@
+import { Icon, Page } from "@spiraldb/appkit";
+import { Button, Checkbox, NativeSelect, SearchField, SegmentedControl } from "@spiraldb/react/controls";
 import { Fragment, useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
-import { Icon } from "../components/Icon.tsx";
 import { SuccessScore } from "../components/Outcome.tsx";
 import { SubagentTag } from "../components/Subagents.tsx";
 import { RANGES } from "../components/TimeControls.tsx";
@@ -129,87 +130,56 @@ export function SessionsPage() {
   const shownTo = body ? Math.min(body.matching, body.offset + body.rows.length) : 0;
 
   return (
-    <div className="at-page">
-      <header className="at-page-head">
-        <h1 className="a-title">Sessions</h1>
-        <p className="app-title-meta">
-          {body
-            ? `${compact(body.sessions)} sessions active in the past ${reach.span}, newest activity first, with ${compact(body.subagents)} subagents listed under the sessions that started them. Each replays a recorded SWE-chat session under a new ID.`
-            : `Reading the sessions of the past ${reach.span}…`}
-        </p>
-      </header>
-
+    <Page
+      layout="workspace"
+      title="Sessions"
+      description={
+        body
+          ? `${compact(body.sessions)} sessions active in the past ${reach.span}, newest activity first, with ${compact(body.subagents)} subagents listed under the sessions that started them. Each replays a recorded SWE-chat session under a new ID.`
+          : `Reading the sessions of the past ${reach.span}…`
+      }
+    >
       <div className="at-filters">
-        <div className="app-toolbar">
-          <label className="app-search at-search">
-            <Icon name="search" className="app-icon-sm" />
-            <input
-              type="search"
-              placeholder="Search titles, repositories, users, models, subagent types"
-              value={query}
-              onChange={(e) => setParam("q", e.target.value)}
-              aria-label="Search sessions"
-            />
-          </label>
-          <div className="at-pills" role="radiogroup" aria-label="Agent">
-            {["", ...agents.map(([value]) => value)].map((h) => (
-              <button
-                key={h}
-                type="button"
-                role="radio"
-                aria-checked={agent === h}
-                className={`pill pill-sm${agent === h ? " pill--active" : ""}`}
-                onClick={() => setParam("agent", h)}
-              >
-                <span className="text-box-cap">{h || "All agents"}</span>
-              </button>
-            ))}
-          </div>
+        <div className="at-toolbar">
+          <SearchField
+            className="at-search"
+            label="Search sessions"
+            placeholder="Search titles, repositories, users, models, subagent types"
+            value={query}
+            onValueChange={(value) => setParam("q", value)}
+          />
+          <SegmentedControl
+            label="Agent"
+            size="sm"
+            value={agent}
+            onValueChange={(value) => setParam("agent", value)}
+            options={[{ value: "", label: "All agents" }, ...agents.map(([value]) => ({ value, label: value }))]}
+          />
         </div>
-        <div className="at-filter-row" role="group" aria-label="Filters">
-          <label className="app-select at-filter">
-            <span className="sr-only">Window</span>
-            <select className="app-input" value={reach.key} onChange={(e) => setParam("window", e.target.value === DEFAULT_WINDOW.key ? "" : e.target.value)}>
-              {WINDOWS.map((w) => (
-                <option key={w.key} value={w.key}>{w.label}</option>
-              ))}
-            </select>
-            <Icon name="expand_more" className="app-icon-sm" />
-          </label>
+        <div className="at-toolbar" role="group" aria-label="Filters">
+          <NativeSelect aria-label="Window" className="at-select" value={reach.key} onChange={(e) => setParam("window", e.target.value === DEFAULT_WINDOW.key ? "" : e.target.value)}>
+            {WINDOWS.map((w) => (
+              <option key={w.key} value={w.key}>{w.label}</option>
+            ))}
+          </NativeSelect>
           {FACETS.map((facet) => (
-            <label key={facet.param} className="app-select at-filter">
-              <span className="sr-only">{facet.label}</span>
-              <select className="app-input" value={param(facet.param)} onChange={(e) => setParam(facet.param, e.target.value)}>
-                <option value="">{facet.all}</option>
-                {(body?.facets[facet.param] ?? []).map(([value, count]) => (
-                  <option key={value} value={value}>{`${facet.show(value) ?? value} (${compact(count)})`}</option>
-                ))}
-              </select>
-              <Icon name="expand_more" className="app-icon-sm" />
-            </label>
-          ))}
-          <label className="app-select at-filter">
-            <span className="sr-only">Outcome</span>
-            <select className="app-input" value={outcome} onChange={(e) => setParam("outcome", e.target.value)}>
-              {OUTCOMES.map((o) => (
-                <option key={o.key} value={o.key}>{o.label}</option>
+            <NativeSelect key={facet.param} aria-label={facet.label} className="at-select" value={param(facet.param)} onChange={(e) => setParam(facet.param, e.target.value)}>
+              <option value="">{facet.all}</option>
+              {(body?.facets[facet.param] ?? []).map(([value, count]) => (
+                <option key={value} value={value}>{`${facet.show(value) ?? value} (${compact(count)})`}</option>
               ))}
-            </select>
-            <Icon name="expand_more" className="app-icon-sm" />
-          </label>
-          <label className="app-check at-check">
-            <input type="checkbox" className="sr-only" checked={withSubagents} onChange={(e) => setParam("subagents", e.target.checked ? "1" : "")} />
-            <span className="app-box" aria-hidden="true"><Icon name="done" className="app-icon-sm" /></span>
-            Uses subagents
-          </label>
+            </NativeSelect>
+          ))}
+          <NativeSelect aria-label="Outcome" className="at-select" value={outcome} onChange={(e) => setParam("outcome", e.target.value)}>
+            {OUTCOMES.map((o) => (
+              <option key={o.key} value={o.key}>{o.label}</option>
+            ))}
+          </NativeSelect>
+          <Checkbox label="Uses subagents" checked={withSubagents} onCheckedChange={(checked) => setParam("subagents", checked === true ? "1" : "")} />
           {filtering && (
-            <button
-              type="button"
-              className="btn btn-ghost btn-app btn-sm"
-              onClick={() => setParams(query ? { q: query } : {}, { replace: true })}
-            >
-              <span className="text-box-cap">Clear filters</span>
-            </button>
+            <Button variant="ghost" size="sm" onClick={() => setParams(query ? { q: query } : {}, { replace: true })}>
+              Clear filters
+            </Button>
           )}
           <p className="at-note at-filter-count">
             {body && body.matching !== body.sessions ? `${compact(body.matching)} of ${compact(body.sessions)} sessions` : ""}
@@ -219,7 +189,7 @@ export function SessionsPage() {
       {error && <p className="at-error">Reading the sessions failed: {error}</p>}
 
       <div className="at-table-scroll">
-        <table className="app-table at-sessions">
+        <table className="at-table at-sessions">
           <thead>
             <tr>
               <th>Session</th>
@@ -256,7 +226,7 @@ export function SessionsPage() {
                             }}
                             onKeyDown={(e) => e.stopPropagation()}
                           >
-                            <Icon name="expand_more" className="app-icon-sm" />
+                            <Icon name="chevron-down" size={14} />
                             {subagents.length}
                           </button>
                         ) : (
@@ -285,7 +255,7 @@ export function SessionsPage() {
             })}
             {body && body.matching === 0 && (
               <tr>
-                <td className="app-table-empty" colSpan={COLUMNS}>
+                <td className="at-table-empty" colSpan={COLUMNS}>
                   <strong>No session matches.</strong>
                   Clear the search or the filters, or widen the window.
                 </td>
@@ -295,29 +265,24 @@ export function SessionsPage() {
         </table>
       </div>
       {body && body.matching > body.page && (
-        <div className="app-table-foot at-pager">
+        <div className="at-pager">
           <span>
             Showing {compact(body.offset + 1)} to {compact(shownTo)} of {compact(body.matching)}
           </span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-app btn-sm"
+          <Button
+            variant="ghost"
+            size="sm"
             disabled={body.offset === 0}
             onClick={() => setParam("offset", String(Math.max(0, body.offset - body.page)))}
           >
-            <span className="text-box-cap">Newer</span>
-          </button>
-          <button
-            type="button"
-            className="btn btn-ghost btn-app btn-sm"
-            disabled={shownTo >= body.matching}
-            onClick={() => setParam("offset", String(body.offset + body.page))}
-          >
-            <span className="text-box-cap">Older</span>
-          </button>
+            Newer
+          </Button>
+          <Button variant="ghost" size="sm" disabled={shownTo >= body.matching} onClick={() => setParam("offset", String(body.offset + body.page))}>
+            Older
+          </Button>
         </div>
       )}
-    </div>
+    </Page>
   );
 }
 
@@ -326,10 +291,10 @@ function SessionCells({ session: s, now }: { session: Session; now: number }) {
   return (
     <>
       <td><span className={`at-agent at-harness-${harnessKey(s.harness)}`}><span className="at-swatch" aria-hidden="true" />{s.harness ?? "Unknown"}</span></td>
-      <td className="is-mono" title={s.model}><Value text={modelName(s.model)} /></td>
-      <td className="is-mono at-repo"><Value text={repoName(s.repo)} /></td>
+      <td className="at-mono" title={s.model}><Value text={modelName(s.model)} /></td>
+      <td className="at-mono at-repo"><Value text={repoName(s.repo)} /></td>
       <td className="is-num">{s.outcome?.success !== undefined ? <SuccessScore score={s.outcome.success} /> : <span className="at-empty">—</span>}</td>
-      <td className="is-num is-muted">{ago(s.lastSeen, now)}</td>
+      <td className="is-num at-muted">{ago(s.lastSeen, now)}</td>
       <td className="is-num">{duration(s.lastSeen - s.firstSeen)}</td>
       <td className="is-num">{compact(s.events)}</td>
       <td className="is-num">{compact(s.toolCalls)}</td>
@@ -339,7 +304,7 @@ function SessionCells({ session: s, now }: { session: Session; now: number }) {
   );
 }
 
-/** A cell's value, or the design system's em dash for an empty one. */
+/** A cell's value, or an em dash for an empty one. */
 function Value({ text }: { text: string | undefined }) {
   return text ? <>{text}</> : <span className="at-empty">—</span>;
 }

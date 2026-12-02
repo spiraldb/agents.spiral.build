@@ -1,5 +1,7 @@
+import { Icon } from "@spiraldb/appkit";
+import { Button, NativeSelect, Status } from "@spiraldb/react/controls";
+
 import { clock } from "../format.ts";
-import { Icon } from "./Icon.tsx";
 
 export interface TimeRange {
   /** The range in the page's URL. */
@@ -35,34 +37,33 @@ export function TimeControls({ range, onRange, pausedAt, onPause, onResume }: {
 }) {
   const following = pausedAt === undefined;
   return (
-    <div className="at-time">
+    <>
       {!following && (
         <p className="at-time-paused" role="status">
           Paused at <time>{clock(pausedAt)}</time>
         </p>
       )}
-      <div className="at-time-group" role="group" aria-label="Time">
-        <button
-          type="button"
-          className="at-time-live"
-          aria-pressed={following}
-          title={following ? "Pause at this moment" : "Follow live again"}
-          onClick={following ? onPause : onResume}
-        >
-          {following ? <span className="sp-live" aria-hidden="true" /> : <Icon name="play_arrow" className="app-icon-sm" />}
-          <span>Live</span>
-          {following && <Icon name="pause" className="app-icon-sm at-time-pause" />}
-        </button>
-        <label className="app-select at-time-range">
-          <span className="sr-only">Time range</span>
-          <select className="app-input" value={range.key} onChange={(e) => onRange(rangeByKey(e.target.value))}>
-            {RANGES.map((r) => (
-              <option key={r.key} value={r.key}>{r.label}</option>
-            ))}
-          </select>
-          <Icon name="expand_more" className="app-icon-sm" />
-        </label>
-      </div>
-    </div>
+      <Button
+        size="sm"
+        aria-pressed={following}
+        title={following ? "Pause at this moment" : "Follow live again"}
+        onClick={following ? onPause : onResume}
+      >
+        {following ? <Status tone="live">Live</Status> : <><Icon name="play" size={14} />Live</>}
+        {following && <Icon name="pause" size={14} />}
+      </Button>
+      <RangeSelect range={range} onRange={onRange} />
+    </>
+  );
+}
+
+/** A choice of time range, by its key. */
+export function RangeSelect({ range, onRange }: { range: TimeRange; onRange: (range: TimeRange) => void }) {
+  return (
+    <NativeSelect aria-label="Time range" className="at-select" value={range.key} onChange={(e) => onRange(rangeByKey(e.target.value))}>
+      {RANGES.map((r) => (
+        <option key={r.key} value={r.key}>{r.label}</option>
+      ))}
+    </NativeSelect>
   );
 }

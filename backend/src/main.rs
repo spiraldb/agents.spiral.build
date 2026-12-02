@@ -1,4 +1,4 @@
-//! The Agent Traces backend: browser sign-in, the app's reads, replayer control, and the
+//! The Agents backend: browser sign-in, the app's reads, replayer control, and the
 //! replayer, with the operator commands that set up and check the live table.
 //!
 //! ```text
@@ -51,7 +51,7 @@ macro_rules! log {
 #[derive(Parser)]
 #[command(
     name = "agent-traces",
-    about = "The Agent Traces backend and its operator commands"
+    about = "The Agents backend and its operator commands"
 )]
 struct Cli {
     #[command(subcommand)]

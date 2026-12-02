@@ -1,7 +1,8 @@
+import { Page } from "@spiraldb/appkit";
+import { Button, NativeSelect, SearchField, Spinner } from "@spiraldb/react/controls";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
-import { Icon } from "../components/Icon.tsx";
 import { SubagentTag } from "../components/Subagents.tsx";
 import { search, type SearchMatch } from "../data/insights.ts";
 import type { Session } from "../data/liveStore.ts";
@@ -58,49 +59,36 @@ export function SearchPage() {
   };
 
   return (
-    <div className="at-page">
-      <header className="at-page-head">
-        <h1 className="a-title">Search</h1>
-        <p className="app-title-meta">
-          Find a phrase in what users asked and what agents ran: prompts, commands, file paths and search patterns. Matches ignore
-          case; the newest 60 come back.
-        </p>
-      </header>
-
-      <form className="app-toolbar" role="search" onSubmit={submit}>
-        <label className="app-search at-search">
-          <Icon name="search" className="app-icon-sm" />
-          <input
-            type="search"
-            placeholder="git push, migrations, a file name…"
-            value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            aria-label="Search prompts and tool calls"
-          />
-        </label>
-        <label className="app-select at-filter">
-          <span className="sr-only">How far back</span>
-          <select className="app-input" value={reach.key} onChange={(e) => update({ window: e.target.value })}>
-            {WINDOWS.map((w) => (
-              <option key={w.key} value={w.key}>{w.label}</option>
-            ))}
-          </select>
-          <Icon name="expand_more" className="app-icon-sm" />
-        </label>
-        <button type="submit" className="btn btn-primary btn-app btn-sm" disabled={draft.trim().length < 2}>
-          <span className="text-box-cap">Search</span>
-        </button>
+    <Page
+      layout="workspace"
+      title="Search"
+      description="Find a phrase in what users asked and what agents ran: prompts, commands, file paths and search patterns. Matches ignore case; the newest 60 come back."
+    >
+      <form className="at-toolbar" role="search" onSubmit={submit}>
+        <SearchField
+          className="at-search"
+          label="Search prompts and tool calls"
+          placeholder="git push, migrations, a file name…"
+          value={draft}
+          onValueChange={setDraft}
+        />
+        <NativeSelect aria-label="How far back" className="at-select" value={reach.key} onChange={(e) => update({ window: e.target.value })}>
+          {WINDOWS.map((w) => (
+            <option key={w.key} value={w.key}>{w.label}</option>
+          ))}
+        </NativeSelect>
+        <Button type="submit" variant="primary" disabled={draft.trim().length < 2}>Search</Button>
       </form>
 
       {searching && (
         <p className="at-note at-loading">
-          <span className="app-spinner" aria-hidden="true" />
+          <Spinner size="sm" />
           Searching the past {reach.label.replace("Past ", "").toLowerCase()}…
         </p>
       )}
       {error && <p className="at-error">The search failed: {error}</p>}
       {matches && !searching && (
-        <section className="at-section">
+        <section className="at-results">
           <p className="at-note">
             {matches.length === 0
               ? `Nothing in the ${reach.label.toLowerCase()} mentions “${query}”.`
@@ -130,7 +118,7 @@ export function SearchPage() {
           )}
         </section>
       )}
-    </div>
+    </Page>
   );
 }
 

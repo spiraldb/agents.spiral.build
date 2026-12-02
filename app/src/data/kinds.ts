@@ -17,13 +17,13 @@ export const KIND_LABELS: Record<Kind, { event: string; state: string }> = {
 
 /** The color token each kind is drawn in. Failures take the error status color, so a failure always reads as one. */
 const KIND_TOKENS: Record<Kind, string> = {
-  prompt: "--chart-1",
-  thinking: "--chart-6",
-  reply: "--chart-3",
-  tool: "--chart-2",
-  result: "--chart-5",
-  error: "--status-error",
-  other: "--ink-muted",
+  prompt: "--sp-chart-1",
+  thinking: "--sp-chart-6",
+  reply: "--sp-chart-3",
+  tool: "--sp-chart-2",
+  result: "--sp-chart-5",
+  error: "--sp-status-error",
+  other: "--sp-ink-muted",
 };
 
 /** CSS for a kind's color, for DOM elements such as legend swatches. */
