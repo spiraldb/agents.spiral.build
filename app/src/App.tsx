@@ -83,19 +83,24 @@ function NavRow({ to, icon, children }: { to: string; icon: IconName; children: 
 
 const THEMES: Record<AppearancePreference, string> = { system: "System", light: "Light", dark: "Dark" };
 
-/** Who is signed in and to which Organization, the theme, and signing out. */
+/**
+ * Who is signed in and to which Organization, the theme, and signing out: the shape of appkit's
+ * coming AccountMenu, so the app can move to it when it ships.
+ */
 function AccountMenu({ user, organization }: { user: string; organization: string }) {
   const appearance = useAppearancePreference();
   return (
     <Menu.Root>
       <Menu.Trigger asChild>
-        <button type="button" className="at-account" aria-label="Account and theme" title={user}>
-          <span className="at-account-avatar" aria-hidden="true">{user.trim().charAt(0).toUpperCase()}</span>
-          <span className="at-account-name">{user}</span>
+        <button type="button" className="at-account" aria-label={`Account menu for ${user}`}>
+          <span aria-hidden="true">{user.trim().charAt(0).toUpperCase()}</span>
         </button>
       </Menu.Trigger>
       <Menu.Content side="bottom" align="end">
-        <Menu.Label title="Organization">{organization}</Menu.Label>
+        <div className="at-account-header">
+          <span className="at-account-name">{user}</span>
+          <span className="at-account-organization">{organization}</span>
+        </div>
         {appearance && (
           <>
             <Menu.Separator />

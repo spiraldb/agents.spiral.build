@@ -44,7 +44,6 @@ export function TimeControls({ range, onRange, pausedAt, onPause, onResume }: {
         </p>
       )}
       <Button
-        size="sm"
         aria-pressed={following}
         title={following ? "Pause at this moment" : "Follow live again"}
         onClick={following ? onPause : onResume}

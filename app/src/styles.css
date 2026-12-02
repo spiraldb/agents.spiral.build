@@ -35,11 +35,12 @@
 .at-source-link { font-size: var(--sp-text-small); color: var(--sp-ink-body); text-underline-offset: 0.18em; }
 
 /* ---------- Frame: the account menu and the sidebar's ingest status ---------- */
-.at-account { display: inline-flex; align-items: center; gap: 8px; max-width: 240px; height: var(--sp-control-height); padding: 0 8px 0 4px; border: 0; border-radius: var(--sp-radius); background: transparent; color: var(--sp-ink); font: 500 var(--sp-text-small) / 1 var(--sp-font-sans); cursor: pointer; transition: background-color var(--sp-duration) var(--sp-ease); }
-.at-account:hover, .at-account[data-open] { background: var(--sp-surface-hover); }
+.at-account { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: var(--sp-radius-pill); background: var(--sp-inverted); color: var(--sp-inverted-ink); font: 500 var(--sp-text-caption) / 1 var(--sp-font-sans); cursor: pointer; transition: box-shadow var(--sp-duration) var(--sp-ease); }
+.at-account:hover, .at-account[data-open], .at-account[aria-expanded="true"] { box-shadow: 0 0 0 3px var(--sp-surface-hover); }
 .at-account:focus-visible { outline: 2px solid var(--sp-focus-ring); outline-offset: 2px; }
-.at-account-avatar { display: grid; place-items: center; width: 24px; height: 24px; flex: none; border-radius: var(--sp-radius-pill); background: var(--sp-inverted); color: var(--sp-inverted-ink); font-size: var(--sp-text-caption); }
-.at-account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.at-account-header { display: grid; gap: 2px; max-width: 280px; padding: 8px 12px; }
+.at-account-name { overflow: hidden; color: var(--sp-ink); font-size: var(--sp-text-small); font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.at-account-organization { overflow: hidden; color: var(--sp-ink-muted); font-size: var(--sp-text-caption); text-overflow: ellipsis; white-space: nowrap; }
 
 .at-ingest { display: grid; gap: 10px; margin-top: auto; padding: 16px 8px 4px; }
 .at-ingest .sp-status { align-items: flex-start; line-height: 1.4; white-space: normal; overflow-wrap: anywhere; }
@@ -54,7 +55,6 @@
 .at-ingest-project span { letter-spacing: 0.36px; text-transform: uppercase; color: var(--sp-ink-muted); }
 /* A rail has room for icons only. */
 .sp-app-shell[data-layout="rail"] .at-ingest { display: none; }
-@media (max-width: 640px) { .at-account-name { display: none; } }
 
 /* ---------- Controls in rows: toolbars, selects, tables ---------- */
 .at-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
@@ -324,6 +324,11 @@
 .at-activity { display: grid; grid-template-columns: minmax(0, 1fr) minmax(280px, 360px); gap: 16px 24px; }
 .at-ribbon-pending { display: grid; place-items: center; min-height: 240px; margin: 0; border: 1px dashed var(--sp-edge); border-radius: var(--sp-radius); }
 .at-states { margin: 0; }
+.at-trend { min-width: 0; }
+.at-sparkline { display: block; margin-top: 4px; overflow: visible; }
+.at-sparkline .line { fill: none; stroke: var(--sp-ink-body); stroke-width: 1.5; }
+.at-sparkline .now { fill: var(--sp-accent); }
+.at-sparkline-foot { display: flex; justify-content: space-between; font: 400 var(--sp-text-caption) / 1 var(--sp-font-mono); color: var(--sp-ink-muted); }
 .at-states-bar { display: flex; gap: 2px; height: 10px; margin: 6px 0 2px; overflow: hidden; border-radius: 4px; background: var(--sp-line-raised); }
 .at-states-bar span { min-width: 2px; transition: flex-grow 600ms ease; }
 .at-states-legend { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 24px; margin: 0; padding: 0; list-style: none; }

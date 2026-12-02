@@ -1,5 +1,5 @@
 import { Page, Section } from "@spiraldb/appkit";
-import { Metric } from "@spiraldb/react/controls";
+import { Label } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
@@ -8,6 +8,7 @@ import { SessionPanel } from "../components/SessionPanel.tsx";
 import { SessionStates } from "../components/SessionStates.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
+import { Sparkline } from "../components/Sparkline.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
 import { useFollowedSessions } from "../data/followed.ts";
@@ -84,8 +85,8 @@ export function LivePage() {
 
       <section className="at-overview" aria-label="What agents are doing">
         <SessionStates sessions={sessions} subagents={subagents} counts={states} />
-        <Metric label="Tool calls per minute" value={compact(minute.toolCalls)} change="in the last full minute" trend={series.toolCalls} />
-        <Metric label="Tokens per minute" value={compact(minute.tokens)} change="in the last full minute" trend={series.tokens} />
+        <Rate label="Tool calls per minute" last={minute.toolCalls} values={series.toolCalls} range={range} nowLabel={nowLabel} />
+        <Rate label="Tokens per minute" last={minute.tokens} values={series.tokens} range={range} nowLabel={nowLabel} />
       </section>
 
       <Section
@@ -174,6 +175,28 @@ function Happenings({ items, byId, asOf, onOpen }: {
         })}
       </ol>
     </div>
+  );
+}
+
+/** One rate: the last full minute, and its history over the range. */
+function Rate({ label, last, values, range, nowLabel }: {
+  label: string;
+  last: number;
+  values: number[];
+  range: TimeRange;
+  nowLabel: string;
+}) {
+  return (
+    <figure className="sp-metric">
+      <figcaption><Label>{label}</Label></figcaption>
+      <p className="sp-metric-value">{compact(last)}</p>
+      <span className="sp-metric-change">in the last full minute</span>
+      <Sparkline values={values} label={`${label} over the past ${range.span}`} />
+      <div className="at-sparkline-foot" aria-hidden="true">
+        <span>{duration(range.ms)}</span>
+        <span>{nowLabel}</span>
+      </div>
+    </figure>
   );
 }
 
