@@ -329,6 +329,12 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 
 ## Known gaps
 
+- The account menu names the user from the userinfo response (`name`, else `email`) and the
+  Organization from Spiral's Organization API (`GET /api/organizations/{id}`), which sign-in reads
+  with the user's token. That route needs the Organization's list-users permission, which only
+  owners hold and no delegated scope grants, so for this Application's tokens it answers not found
+  and the menu leaves the Organization out.
+
 - A session's harness is the least `service_name` among its rows and its model the greatest
   `provided_model_name`: aggregates offer min and max, not the most common value.
 - Unlike o11y, tabs do not coordinate session renewal through Web Locks: two tabs renewing at

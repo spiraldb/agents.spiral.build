@@ -29,7 +29,7 @@ export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
   return (
     <Section
       title="Outcome"
-      description={<>SWE-chat's verdict on the session{outcome.endedAt !== null && <>, written when it ended at {clock(outcome.endedAt)}</>}.</>}
+      description="SWE-chat's verdict on the session, written when it ended."
       actions={
         outcome.source && (
           <a className="at-source-link" href={outcome.source} target="_blank" rel="noreferrer">
@@ -46,12 +46,19 @@ export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
               <dd><SuccessScore score={success} /> of 100</dd>
             </div>
           )}
+          {outcome.endedAt !== null && <div><dt>Ended</dt><dd>{clock(outcome.endedAt)}</dd></div>}
           {persona && <div><dt>User persona</dt><dd>{persona}</dd></div>}
           {committedLines !== null && committedLines > 0 && (
-            <div className="at-lines">
+            <div>
               <dt>Committed lines</dt>
+              <dd>{compact(committedLines)}</dd>
+            </div>
+          )}
+          {committedLines !== null && committedLines > 0 && (
+            <div className="at-lines">
+              <dt>Written by the agent</dt>
               <dd>
-                {compact(committedLines)}, {agentShare !== null ? `${Math.round(agentShare)}% written by the agent` : "authorship unknown"}
+                {agentShare !== null ? `${Math.round(agentShare)}%` : "Unknown"}
                 {agentShare !== null && (
                   <span className="at-lines-bar" aria-hidden="true" style={{ "--agent": `${agentShare}%` } as CSSProperties} />
                 )}
@@ -74,7 +81,7 @@ export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
           <details className="at-files">
             <summary>
               <Icon name="chevron-down" size={16} className="at-disclosure" />
-              {files.length === 1 ? "1 file touched" : `${files.length} files touched`}
+              Files touched <b className="at-files-count">{files.length}</b>
             </summary>
             <ul>
               {files.map((file) => (

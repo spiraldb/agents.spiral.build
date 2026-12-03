@@ -19,7 +19,7 @@ export function SessionStates({ sessions, subagents, counts }: {
       className="at-states"
       label="Sessions working"
       value={compact(sessions)}
-      unit={subagents > 0 ? `and ${compact(subagents)} ${subagents === 1 ? "subagent" : "subagents"}` : undefined}
+      change={subagents > 0 ? <>Subagents <b>{compact(subagents)}</b></> : undefined}
     >
       <div className="at-states-bar" role="img" aria-label={described ? `By state: ${described}` : "No session is working"}>
         {working.map((kind) => (

@@ -3,6 +3,7 @@ import { Spinner } from "@spiraldb/react/controls";
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
+import { Fact, Facts } from "../components/Facts.tsx";
 import { MeterList, type Meter } from "../components/MeterList.tsx";
 import { RangeSelect, rangeByKey } from "../components/TimeControls.tsx";
 import { loadInsights, type Insights } from "../data/insights.ts";
@@ -63,8 +64,8 @@ export function InsightsPage() {
       title="Insights"
       description={
         <>
-          What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the past{" "}
-          {range.span}; outcomes cover the sessions that ended in it. The page counts again every {REFRESH_MS / 1_000} seconds.
+          What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the range;
+          outcomes cover the sessions that ended in it. The page counts again every {REFRESH_MS / 1_000} seconds.
         </>
       }
       actions={
@@ -78,7 +79,11 @@ export function InsightsPage() {
         title="Outcomes"
         description={
           <>
-            SWE-chat's success score, out of 100, for the {compact(outcomes.ended)} sessions that ended in the past {range.span}. The average is {Math.round(outcomes.mean)}.
+            <p>SWE-chat's success score, out of 100, for the sessions that ended in the range.</p>
+            <Facts className="at-section-facts">
+              <Fact label="Sessions ended">{compact(outcomes.ended)}</Fact>
+              <Fact label="Average success">{outcomes.ended > 0 ? Math.round(outcomes.mean) : "–"}</Fact>
+            </Facts>
           </>
         }
       >
@@ -102,11 +107,11 @@ export function InsightsPage() {
       {!insights && !error && (
         <p className="at-note at-loading">
           <Spinner size="sm" />
-          Counting the past {range.span} of rows…
+          Counting the rows…
         </p>
       )}
       {insights && (
-        <WindowInsights insights={insights} span={range.span} isStale={shown.rangeKey !== range.key} subagentTypes={outcomes.subagentTypes} />
+        <WindowInsights insights={insights} isStale={shown.rangeKey !== range.key} subagentTypes={outcomes.subagentTypes} />
       )}
     </Page>
   );
@@ -121,9 +126,8 @@ function Panel({ title, children }: { title: string; children: React.ReactNode }
   );
 }
 
-function WindowInsights({ insights, span, isStale, subagentTypes }: {
+function WindowInsights({ insights, isStale, subagentTypes }: {
   insights: Insights;
-  span: string;
   isStale: boolean;
   subagentTypes: Meter[];
 }) {
@@ -168,9 +172,14 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
         title="Tools"
         description={
           <>
-            {compact(calls)} tool calls in the past {span}. A call failed when its result is a tool error or a command's nonzero
-            exit code. Subagents' results do not name their tool;{" "}
-            {insights.subagentFailures === 1 ? "1 of them" : `${compact(insights.subagentFailures)} of them`} failed.
+            <p>
+              A call failed when its result is a tool error or a command's nonzero exit code. Subagents' results do not name their
+              tool, so their failures are counted apart.
+            </p>
+            <Facts className="at-section-facts">
+              <Fact label="Tool calls">{compact(calls)}</Fact>
+              <Fact label="Subagent results failed">{compact(insights.subagentFailures)}</Fact>
+            </Facts>
           </>
         }
       >
@@ -188,8 +197,11 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
         title="Prompts"
         description={
           <>
-            {compact(prompts)} prompts in the past {span}, classified by SWE-chat. In {percent(corrected, prompts)} of them the user
-            corrected the agent, reported a failure or rejected its work.
+            <p>Prompts classified by SWE-chat. Pushback is a prompt that corrected the agent, reported a failure or rejected its work.</p>
+            <Facts className="at-section-facts">
+              <Fact label="Prompts">{compact(prompts)}</Fact>
+              <Fact label="Prompts with pushback">{percent(corrected, prompts)}</Fact>
+            </Facts>
           </>
         }
       >
@@ -212,8 +224,8 @@ function WindowInsights({ insights, span, isStale, subagentTypes }: {
         title="Most-touched files"
         description={
           <>
-            The files tools read, edited or wrote most in the past {span}, from each call's file path. Paths are as each user's
-            machine named them.
+            The files tools read, edited or wrote most in the range, from each call's file path. Paths are as each user's machine
+            named them.
           </>
         }
       >

@@ -53,6 +53,8 @@ const ACCESS_MARGIN: f64 = 30.0;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// How many signed-in users' clients the backend keeps.
 const MAX_CLIENTS: usize = 1000;
+/// How long sign-in waits for the Organization's name before going on without it.
+const ORGANIZATION_NAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn now() -> f64 {
     SystemTime::now()
@@ -160,8 +162,38 @@ fn text_of(value: &Map<String, Value>, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
+/// Store `value` under `key`, or remove `key` when there is no value.
+fn set_optional(map: &mut Map<String, Value>, key: &str, value: Option<String>) {
+    match value {
+        Some(value) => map.insert(key.to_owned(), json!(value)),
+        None => map.remove(key),
+    };
+}
+
 fn int_of(value: &Map<String, Value>, key: &str) -> i64 {
     value.get(key).and_then(Value::as_f64).unwrap_or(0.0) as i64
+}
+
+/// Who a token signs in, as `verify` finds them.
+struct Account {
+    /// The user's `sub`, which binds the session to one user.
+    user: String,
+    /// The Organization the installation belongs to, which binds the session to it.
+    organization: String,
+    /// What the account menu calls the user: their name, else their email, if userinfo has one.
+    user_name: Option<String>,
+}
+
+/// The name to show for a userinfo response: the `name` claim, else `email`, ignoring blanks.
+fn display_name(userinfo: &Map<String, Value>) -> Option<String> {
+    ["name", "email"].into_iter().find_map(|claim| {
+        userinfo
+            .get(claim)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    })
 }
 
 /// Sign-in, sessions and the clients signed-in users read through.
@@ -308,7 +340,7 @@ impl Auth {
 
     /// The user and Organization a token signs in, once it has this Application's active
     /// installation in that Organization.
-    async fn verify(&self, token: &str) -> Result<(String, String), ApiError> {
+    async fn verify(&self, token: &str) -> Result<Account, ApiError> {
         let client = Client::builder()
             .api_url(&self.config.platform.api_url)
             .auth_url(&self.config.platform.auth_url)
@@ -352,7 +384,37 @@ impl Auth {
             Some(Value::Number(sub)) if sub.as_f64() != Some(0.0) => sub.to_string(),
             _ => return Err(named()),
         };
-        Ok((user, organization))
+        Ok(Account {
+            user,
+            organization,
+            user_name: display_name(&userinfo),
+        })
+    }
+
+    /// The Organization's name from Spiral's Organization API, read with the user's token, or
+    /// `None` when Spiral does not tell this token. Sign-in goes on without it.
+    async fn organization_name(&self, token: &str, organization: &str) -> Option<String> {
+        let client = match bearer_client(&self.config.platform, token) {
+            Ok(client) => client,
+            Err(error) => {
+                log!("the Organization's name is not shown: {error:#}");
+                return None;
+            }
+        };
+        let read = client
+            .organization()
+            .read_organization(organization.to_owned());
+        match tokio::time::timeout(ORGANIZATION_NAME_TIMEOUT, read).await {
+            Ok(Ok(details)) => details.name.filter(|name| !name.trim().is_empty()),
+            Ok(Err(error)) => {
+                log!("the Organization's name is not shown: {error}");
+                None
+            }
+            Err(_) => {
+                log!("the Organization's name is not shown: Spiral did not answer in time");
+                None
+            }
+        }
     }
 
     /// Seal a token response into the session's cookies; return the session's description.
@@ -399,13 +461,7 @@ impl Auth {
                 false,
             );
         }
-        json!({
-            "user": session.get("user"),
-            "organization": session.get("organization"),
-            "project": self.config.platform.project,
-            "accessExpiry": access_expiry,
-            "sessionExpiry": session_expiry,
-        })
+        describe(session, &self.config.platform.project, access_expiry)
     }
 
     /// The signed-in user of a request, with a current access token, or 401.
@@ -451,6 +507,20 @@ impl Auth {
         clients.insert(caller.token.clone(), (caller.expires, client.clone()));
         Ok(client)
     }
+}
+
+/// The session as `/api/browser/session` describes it to the page. The IDs bind the session; the
+/// names are only for display and are absent when Spiral does not tell the backend them.
+fn describe(session: &Map<String, Value>, project: &str, access_expiry: i64) -> Value {
+    json!({
+        "user": session.get("user"),
+        "userName": session.get("user_name"),
+        "organization": session.get("organization"),
+        "organizationName": session.get("organization_name"),
+        "project": project,
+        "accessExpiry": access_expiry,
+        "sessionExpiry": int_of(session, "exp"),
+    })
 }
 
 /// Whether a JSON value is truthy, as Python's `if value` reads it.
@@ -620,11 +690,12 @@ pub async fn callback(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let (user, organization) = auth.verify(&token).await?;
-        Ok::<_, ApiError>((issued, user, organization))
+        let account = auth.verify(&token).await?;
+        let organization_name = auth.organization_name(&token, &account.organization).await;
+        Ok::<_, ApiError>((issued, account, organization_name))
     }
     .await;
-    let (issued, user, organization) = match signed_in {
+    let (issued, account, organization_name) = match signed_in {
         Ok(signed_in) => signed_in,
         Err(error) if error.status != StatusCode::INTERNAL_SERVER_ERROR => {
             log!("sign-in failed: {}", error.detail);
@@ -645,8 +716,10 @@ pub async fn callback(
         "marker".to_owned(),
         json!(uuid::Uuid::new_v4().simple().to_string()),
     );
-    session.insert("user".to_owned(), json!(user));
-    session.insert("organization".to_owned(), json!(organization));
+    session.insert("user".to_owned(), json!(account.user));
+    session.insert("organization".to_owned(), json!(account.organization));
+    set_optional(&mut session, "user_name", account.user_name);
+    set_optional(&mut session, "organization_name", organization_name);
     session.insert("exp".to_owned(), json!(now_seconds() + lifetime));
     let mut headers = HeaderMap::new();
     auth.signed_in(&mut headers, &issued, &session);
@@ -675,13 +748,11 @@ pub async fn session(
         access.get("marker") == session.get("marker")
             && int_of(access, "exp") as f64 - ACCESS_MARGIN > now()
     }) {
-        return Ok(axum::Json(json!({
-            "user": session.get("user"),
-            "organization": session.get("organization"),
-            "project": auth.config.platform.project,
-            "accessExpiry": int_of(&access, "exp"),
-            "sessionExpiry": int_of(&session, "exp"),
-        }))
+        return Ok(axum::Json(describe(
+            &session,
+            &auth.config.platform.project,
+            int_of(&access, "exp"),
+        ))
         .into_response());
     }
     let grant = auth
@@ -698,12 +769,16 @@ pub async fn session(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let (user, organization) = auth.verify(&token).await?;
-    if Some(user.as_str()) != session.get("user").and_then(Value::as_str)
-        || Some(organization.as_str()) != session.get("organization").and_then(Value::as_str)
+    let account = auth.verify(&token).await?;
+    if Some(account.user.as_str()) != session.get("user").and_then(Value::as_str)
+        || Some(account.organization.as_str())
+            != session.get("organization").and_then(Value::as_str)
     {
         return Err(ApiError::new(401, "the account changed; sign in again"));
     }
+    // The user may have renamed themselves; the Organization's name stays as sign-in read it.
+    let mut session = session;
+    set_optional(&mut session, "user_name", account.user_name);
     issued
         .entry("refresh_token")
         .or_insert_with(|| json!(refresh));
@@ -762,6 +837,16 @@ mod tests {
         assert!(sealer.open(ACCESS, Some("garbage")).is_none());
         let expired = sealer.seal(ACCESS, &value, now_seconds() - 1);
         assert!(sealer.open(ACCESS, Some(&expired)).is_none());
+    }
+
+    #[test]
+    fn the_display_name_is_the_name_then_the_email_and_never_blank() {
+        let userinfo = |value: Value| value.as_object().unwrap().clone();
+        let both = userinfo(json!({"sub": "u", "name": "Ada", "email": "ada@example.com"}));
+        assert_eq!(display_name(&both).as_deref(), Some("Ada"));
+        let blank = userinfo(json!({"sub": "u", "name": " ", "email": "ada@example.com"}));
+        assert_eq!(display_name(&blank).as_deref(), Some("ada@example.com"));
+        assert_eq!(display_name(&userinfo(json!({"sub": "u"}))), None);
     }
 
     #[test]

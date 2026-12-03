@@ -122,7 +122,6 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
         <h2 className="at-replayer-title">Spiral under load</h2>
         <p className="at-note">
           <Status tone={replayer.running && replayer.active ? "live" : "idle"}>{state}</Status>
-          {last && <> The last batch was ingested {ago(last.ingestedAt, now)}.</>}
         </p>
       </div>
       {replayer.canChange ? (
@@ -156,24 +155,22 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
         </>
       ) : (
         <p className="at-note at-rate-readonly">
-          {compact(target)} sessions replaying at once. Only users who can write <span className="at-mono">observations_live_v2</span>{" "}
-          can change it.
+          Only users who can write <span className="at-mono">observations_live_v2</span> can change how many sessions replay.
         </p>
       )}
       <dl className="at-scoreboard">
         <div>
-          <dt>Sessions</dt>
-          <dd>
-            {active === undefined ? "–" : compact(active)}{" "}
-            <small>
-              of {compact(replayer.activeSessions)} replaying sent an event in the last {duration(activeMs)}
-            </small>
-          </dd>
+          <dt>Sessions replaying at once</dt>
+          <dd>{compact(replayer.activeSessions)}</dd>
         </div>
         <div>
-          <dt>Ingest</dt>
+          <dt>Sent an event, last {duration(activeMs)}</dt>
+          <dd>{active === undefined ? "–" : compact(active)}</dd>
+        </div>
+        <div>
+          <dt>Ingest, last minute</dt>
           <dd>
-            {perSecond(replayer.rowsPerSecond.lastMinute)} <small>rows/s, last minute</small>
+            {perSecond(replayer.rowsPerSecond.lastMinute)} <small>rows/s</small>
           </dd>
         </div>
         <div>
@@ -183,15 +180,17 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
           </dd>
         </div>
         <div>
-          <dt>Freshness</dt>
+          <dt>Last batch</dt>
+          <dd>{last ? ago(last.ingestedAt, now) : "–"}</dd>
+        </div>
+        <div>
+          <dt>Fold lag</dt>
           <dd>
             {fold && now - fold.measuredAt < FOLD_STALE_MS ? (
               fold.waitingBatches === 0 ? (
                 "Caught up"
               ) : (
-                <>
-                  {duration(fold.lagMs)} <small>folds trail ingest</small>
-                </>
+                duration(fold.lagMs)
               )
             ) : (
               "–"

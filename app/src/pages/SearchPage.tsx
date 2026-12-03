@@ -3,6 +3,7 @@ import { Button, NativeSelect, SearchField, Spinner } from "@spiraldb/react/cont
 import { useEffect, useState, type FormEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
+import { Fact, Facts } from "../components/Facts.tsx";
 import { SubagentTag } from "../components/Subagents.tsx";
 import { search, type SearchMatch } from "../data/insights.ts";
 import type { Session } from "../data/liveStore.ts";
@@ -83,17 +84,19 @@ export function SearchPage() {
       {searching && (
         <p className="at-note at-loading">
           <Spinner size="sm" />
-          Searching the past {reach.label.replace("Past ", "").toLowerCase()}…
+          Searching…
         </p>
       )}
       {error && <p className="at-error">The search failed: {error}</p>}
       {matches && !searching && (
         <section className="at-results">
-          <p className="at-note">
-            {matches.length === 0
-              ? `Nothing in the ${reach.label.toLowerCase()} mentions “${query}”.`
-              : `${matches.length === 60 ? "The newest 60" : matches.length} ${matches.length === 1 ? "match" : "matches"} for “${query}”.`}
-          </p>
+          {matches.length === 0 ? (
+            <p className="at-note">Nothing in the range mentions the search.</p>
+          ) : (
+            <Facts>
+              <Fact label={matches.length === 60 ? "Matches, newest" : "Matches"}>{matches.length}</Fact>
+            </Facts>
+          )}
           {matches.length > 0 && (
             <ol className="at-list at-matches">
               {matches.map((m, i) => {

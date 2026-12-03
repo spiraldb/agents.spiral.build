@@ -3,6 +3,7 @@ import { Button, Checkbox, IconButton, NativeSelect, Slider, Spinner } from "@sp
 import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
+import { Fact, Facts } from "../components/Facts.tsx";
 import { SubagentTag, SubagentTimeline, subagentWork } from "../components/Subagents.tsx";
 import { useLive, useNow } from "../data/live.tsx";
 import { fromWire, type Session, type WireSession } from "../data/liveStore.ts";
@@ -170,7 +171,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
       {!loaded && !error && (
         <p className="at-note at-loading">
           <Spinner size="sm" />
-          Reading {compact(session.events)} events…
+          Reading the session's events…
         </p>
       )}
       {loaded && (
@@ -178,8 +179,13 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
           title="Transcript"
           description={
             <>
-              First read: {compact(loaded.events.length)} events in {(loaded.firstReadMs / 1000).toFixed(1)} s, found by session ID
-              in <span className="at-mono">observations_live_v2</span>.
+              <p>
+                Found by session ID in <span className="at-mono">observations_live_v2</span>.
+              </p>
+              <Facts className="at-section-facts">
+                <Fact label="Events read">{compact(loaded.events.length)}</Fact>
+                <Fact label="First read">{(loaded.firstReadMs / 1000).toFixed(1)} s</Fact>
+              </Facts>
             </>
           }
           actions={
@@ -335,7 +341,7 @@ function SubagentSteps({ session, origin }: { session: Session; origin: number |
     return (
       <p className="at-note at-loading">
         <Spinner size="sm" />
-        Reading {compact(session.events)} events…
+        Reading the subagent's events…
       </p>
     );
   }
@@ -416,7 +422,10 @@ function ReplayBar({ replay, span, steps }: { replay: Replay; span: number; step
         onValueChange={replay.seek}
       />
       <span className="at-replay-time">
-        {offset(replay.at ?? 0)} of {offset(span)}, {compact(steps)} steps
+        {offset(replay.at ?? 0)} / {offset(span)}
+      </span>
+      <span className="at-replay-time">
+        {compact(steps)} {steps === 1 ? "step" : "steps"}
       </span>
       <NativeSelect aria-label="Speed" className="at-select" value={replay.speed} onChange={(e) => replay.setSpeed(Number(e.target.value))}>
         {SPEEDS.map((speed) => (
