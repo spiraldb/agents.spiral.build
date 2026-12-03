@@ -15,6 +15,7 @@ import { Link, Navigate, Route, Routes, useMatch } from "react-router-dom";
 
 import { LiveProvider, useLive, useNow } from "./data/live.tsx";
 import { ago } from "./format.ts";
+import { BuiltOnSpiralPage } from "./pages/BuiltOnSpiralPage.tsx";
 import { InsightsPage } from "./pages/InsightsPage.tsx";
 import { LivePage } from "./pages/LivePage.tsx";
 import { SearchPage } from "./pages/SearchPage.tsx";
@@ -32,7 +33,7 @@ export function App() {
     return (
       <SplashScreen
         title={<Lockup product={PRODUCT} size={24} />}
-        lede="Watch coding agents work as their traces arrive in Spiral, and replay any session."
+        lede="Watch coding agents work as their traces stream into Spiral, and play back any session."
         notices={state.error ? <Callout tone="error" title="Sign-in failed">{state.error}</Callout> : undefined}
         action={<Button variant="primary" onClick={() => session.signIn()}>Sign in with Spiral</Button>}
         footer={<ThemeSwitch includeSystem />}
@@ -59,8 +60,9 @@ export function App() {
               <NavRow to="/sessions" icon="list-ordered">Sessions</NavRow>
               <NavRow to="/insights" icon="chart-column">Insights</NavRow>
               <NavRow to="/search" icon="search">Search</NavRow>
+              <NavRow to="/built-on-spiral" icon="spiral-logo">Built on Spiral</NavRow>
             </NavList>
-            <IngestStatus project={state.project} />
+            <StreamStatus />
           </>
         }
       >
@@ -71,6 +73,7 @@ export function App() {
           <Route path="/sessions/:id" element={<SessionPage />} />
           <Route path="/insights" element={<InsightsPage />} />
           <Route path="/search" element={<SearchPage />} />
+          <Route path="/built-on-spiral" element={<BuiltOnSpiralPage />} />
         </Routes>
       </AppShell>
     </LiveProvider>
@@ -87,34 +90,31 @@ function NavRow({ to, icon, children }: { to: string; icon: IconName; children: 
   );
 }
 
-/** Whether rows are arriving, at the foot of the full sidebar; a rail has no room for it. */
-function IngestStatus({ project }: { project: string }) {
+/** Whether events are arriving, at the foot of the full sidebar; a rail has no room for it. */
+function StreamStatus() {
   if (useShellLayout() === "rail") return null;
-  return <IngestStatusPanel project={project} />;
+  return <StreamStatusPanel />;
 }
 
-function IngestStatusPanel({ project }: { project: string }) {
+function StreamStatusPanel() {
   const live = useLive();
   const now = useNow(1_000);
-  // Each table folds about once a minute, so rows arrive in steps that far apart.
+  // Events become readable in steps up to a minute apart, so a quiet minute is still live.
   const fresh = live.rowsSeenAt !== undefined && now - live.rowsSeenAt < 75_000;
   let line: string;
   if (live.status === "error") line = `Reading failed: ${live.error}`;
   else if (live.status === "connecting") line = "Connecting to Spiral…";
-  else if (live.rowsSeenAt === undefined) line = "Following main. Waiting for the next fold.";
-  else line = fresh ? "Rows arriving" : "No new rows";
+  else if (live.rowsSeenAt === undefined) line = "Waiting for the first events…";
+  else line = fresh ? "Events streaming" : "No new events";
   return (
     <div className="at-ingest">
       <Status tone={live.status === "error" ? "error" : fresh ? "live" : "idle"} role="status">{line}</Status>
       {live.rowsSeenAt !== undefined && live.status !== "error" && (
-        <p className="at-ingest-project"><span>Last fold</span>{ago(live.rowsSeenAt, now)}</p>
+        <p className="at-ingest-project"><span>Last update</span>{ago(live.rowsSeenAt, now)}</p>
       )}
       {live.status === "live" && (
-        <p className="at-ingest-note">
-          A live replay of SWE-chat. Every session plays a recorded one again under a new ID, its events spread over 30 minutes.
-        </p>
+        <p className="at-ingest-note">Real coding-agent sessions from the public SWE-chat dataset, streamed live.</p>
       )}
-      <p className="at-ingest-project"><span>Project</span>{project}</p>
     </div>
   );
 }

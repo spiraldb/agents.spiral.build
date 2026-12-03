@@ -138,7 +138,6 @@ export function SessionsPage() {
         <>
           <p>
             The sessions active in the window, newest activity first, with subagents listed under the sessions that started them.
-            Each replays a recorded SWE-chat session under a new ID.
           </p>
           {body && (
             <Facts className="at-page-facts">
@@ -208,7 +207,7 @@ export function SessionsPage() {
               <th>Agent</th>
               <th>Model</th>
               <th>Repository</th>
-              <th className="is-num" title="SWE-chat's success score, once the session has ended">Success</th>
+              <th className="is-num" title="The SWE-chat dataset's success score, once the session has ended">Success</th>
               <th className="is-num">Last activity</th>
               <th className="is-num">Duration</th>
               <th className="is-num">Events</th>

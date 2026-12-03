@@ -68,7 +68,7 @@ export function LivePage() {
         // Paused, the time controls show the moment the page holds.
         pausedAt === undefined && (
           <>
-            {trail > 0 && <p>The page trails the clock so that each fold plays in as it happened.</p>}
+            {trail > 0 && <p>The page runs a little behind the clock, so events play in at the pace they happened.</p>}
             <Facts className="at-page-facts">
               <Fact label="Showing">{clock(asOf)}</Fact>
               {trail > 0 && <Fact label="Behind the clock">{duration(trail)}</Fact>}
@@ -98,7 +98,7 @@ export function LivePage() {
         title="Every event"
         description={
           <>
-            <p>Every event in the range, stacked by kind, each column a slice of time. Counted after every fold, so nothing is sampled.</p>
+            <p>Every event in the range, stacked by kind, each column a slice of time. Every event is counted; nothing is sampled.</p>
             <Facts className="at-section-facts">
               <Fact label="Events, last full minute">{compact(minute.events)}</Fact>
             </Facts>
@@ -168,7 +168,7 @@ function Happenings({ items, byId, asOf, onOpen }: {
   return (
     <div className="at-happenings">
       <h3 className="at-happenings-title">Across all sessions</h3>
-      {shown.length === 0 && <p className="at-note">Starts, prompts, failed tools and endings appear here as folds land.</p>}
+      {shown.length === 0 && <p className="at-note">Starts, prompts, failed tools and endings appear here as they happen.</p>}
       <ol>
         {shown.map((item) => {
           const session = byId.get(item.sessionId);

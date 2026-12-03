@@ -257,13 +257,20 @@
   .at-ribbon-lane { animation: none; }
 }
 
-/* ---------- Live: the replayer strip ---------- */
-.at-replayer { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 380px) auto; align-items: center; gap: 12px 32px; min-height: 76px; padding: 14px 20px; border: 1px solid var(--sp-edge); border-radius: var(--sp-radius); background: var(--sp-surface-raised); }
+/* ---------- Live: Spiral at scale ---------- */
+.at-replayer { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 12px 32px; min-height: 76px; padding: 14px 20px; border: 1px solid var(--sp-edge); border-radius: var(--sp-radius); background: var(--sp-surface-raised); }
 .at-replayer-status { display: grid; gap: 2px; min-width: 0; }
 .at-replayer-title { font: 500 var(--sp-text-heading) / 1.3 var(--sp-font-display); color: var(--sp-ink); }
 .at-replayer-status .at-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .at-replayer-error, .at-replayer > .at-note:only-child { grid-column: 1 / -1; }
-.at-rate-readonly { grid-column: 2 / -1; }
+
+/* The load generator, for operators only: closed, a quiet link beside the title; open, a full row. */
+.at-load-generator { justify-self: end; }
+.at-load-generator[open] { grid-column: 1 / -1; justify-self: stretch; }
+.at-load-generator summary { cursor: pointer; width: max-content; margin-left: auto; font-size: var(--sp-text-small); color: var(--sp-ink-muted); }
+.at-load-generator summary:hover { color: var(--sp-ink); }
+.at-load-generator-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 32px; margin-top: 12px; }
+.at-load-generator-controls .at-rate { flex: 1 1 320px; max-width: 480px; }
 
 /* The rate: a slider that stops at TARGETS, and the number it is on, muted until it is saved. */
 .at-rate-control { display: flex; align-items: center; gap: 12px; }
@@ -272,13 +279,7 @@
 .at-rate output.is-pending { color: var(--sp-ink-muted); }
 .at-replayer-toggle { min-width: 84px; justify-content: center; }
 
-@media (max-width: 900px) {
-  .at-replayer { grid-template-columns: minmax(0, 1fr) auto; }
-  .at-rate { grid-column: 1 / -1; grid-row: 2; }
-  .at-rate-readonly { grid-column: 1 / -1; }
-}
-
-/* The replayer's scoreboard: the numbers a stress test reads. */
+/* The scoreboard: the numbers that show the load. */
 .at-scoreboard { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 0; padding-top: 12px; border-top: 1px solid var(--sp-line-raised); }
 .at-scoreboard div { display: grid; gap: 2px; }
 .at-scoreboard dt { font: 400 11px/1.2 var(--sp-font-mono); letter-spacing: 0.36px; text-transform: uppercase; color: var(--sp-ink-muted); }
@@ -337,3 +338,13 @@
 /* The Sessions list's pages. */
 .at-pager { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: var(--sp-text-small); color: var(--sp-ink-muted); }
 .at-pager span { margin-right: auto; }
+
+/* ---------- Built on Spiral ---------- */
+.at-built-steps { display: grid; gap: 12px; margin: 0; padding: 0; list-style: none; max-width: 880px; }
+.at-built-step { display: grid; grid-template-columns: 32px minmax(0, 1fr); gap: 16px; padding: 16px 20px; border: 1px solid var(--sp-edge); border-radius: var(--sp-radius); background: var(--sp-surface-raised); }
+.at-built-number { display: grid; place-items: center; width: 28px; height: 28px; border: 1px solid var(--sp-line-raised); border-radius: 50%; font: 500 13px/1 var(--sp-font-mono); font-variant-numeric: tabular-nums; color: var(--sp-ink); }
+.at-built-body { display: grid; gap: 8px; min-width: 0; }
+.at-built-body h3 { font: 500 var(--sp-text-heading) / 1.3 var(--sp-font-display); color: var(--sp-ink); }
+.at-built-body p, .at-built-prose { max-width: 72ch; color: var(--sp-ink-body); line-height: 1.55; }
+.at-code { margin: 4px 0 0; padding: 12px 14px; overflow-x: auto; border: 1px solid var(--sp-line-raised); border-radius: var(--sp-radius); background: var(--sp-surface); font: 400 12.5px/1.6 var(--sp-font-mono); color: var(--sp-ink); tab-size: 4; }
+.at-built-prose a { color: var(--sp-ink); text-decoration: underline; text-underline-offset: 3px; }

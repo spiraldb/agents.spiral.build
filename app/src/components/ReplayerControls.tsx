@@ -3,7 +3,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { useNow } from "../data/live.tsx";
 import { pollLoop } from "../data/poll.ts";
-import { ago, compact, duration } from "../format.ts";
+import { compact, duration } from "../format.ts";
 import { ApiError, api } from "../spiral/session.ts";
 
 /** What `/api/replayer` reports. */
@@ -43,11 +43,12 @@ function nearestStop(target: number): number {
 const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.round(rate)));
 
 /**
- * The scoreboard of the system under test: sessions replaying and how many of them sent an event
- * lately, rows ingested a second, how far folds trail ingest, and how long this page's own read
- * takes. For users who can write the live table, a Start/Stop button and a slider for how many
- * sessions replay at once; a change applies at once: more sessions join part way through, and
- * fewer end those that joined last.
+ * The load Spiral is under, in a customer's terms: concurrent sessions and how many of them sent an
+ * event lately, events a second, how far readable data trails the newest events, and how long this
+ * page's own query takes. Users who can write the live table also get the load generator, folded
+ * away so a demo's screen shows only the numbers: a slider for how many sessions replay at once,
+ * which applies at once (more sessions join part way through, fewer end those that joined last),
+ * and a Start/Pause button.
  *
  * Every replaying session is always partway through, but one between events (a person thinking,
  * a long tool run) sends nothing, so `active` (top-level sessions with an event in the `activeMs`
@@ -86,7 +87,7 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
       try {
         show(await api<Replayer>("/api/replayer", { method: "PUT", body: JSON.stringify(body) }));
       } catch (e) {
-        setError(e instanceof ApiError && e.status === 404 ? "You cannot change the replayer." : message(e));
+        setError(e instanceof ApiError && e.status === 404 ? "You cannot change the load generator." : message(e));
       } finally {
         setSaving(false);
       }
@@ -105,103 +106,86 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
 
   if (!replayer) {
     return (
-      <section className="at-replayer" aria-label="Replayer">
-        <p className="at-note">{error ? `Replayer status unavailable: ${error}` : "Reading the replayer's status…"}</p>
+      <section className="at-replayer" aria-label="Spiral at scale">
+        <p className="at-note">{error ? `Live load unavailable: ${error}` : "Reading the live load…"}</p>
       </section>
     );
   }
 
-  const state = !replayer.running ? "Replayer stopped" : replayer.active ? "Replayer running" : "Replayer starting";
+  const state = !replayer.running ? "Paused" : replayer.active ? "Streaming" : "Starting";
   const target = draft ?? replayer.activeSessions;
   const stop = nearestStop(target);
-  const last = replayer.lastBatch;
   const fold = replayer.fold;
   return (
-    <section className="at-replayer" aria-label="Spiral under load">
+    <section className="at-replayer" aria-label="Spiral at scale">
       <div className="at-replayer-status">
-        <h2 className="at-replayer-title">Spiral under load</h2>
+        <h2 className="at-replayer-title">Spiral at scale</h2>
         <p className="at-note">
           <Status tone={replayer.running && replayer.active ? "live" : "idle"}>{state}</Status>
         </p>
       </div>
-      {replayer.canChange ? (
-        <>
-          <Field
-            className="at-rate"
-            label="Sessions replaying at once"
-            hint="Applies at once: more sessions join part way through, fewer end the newest."
-          >
-            <div className="at-rate-control">
-              <Slider
-                min={0}
-                max={TARGETS.length - 1}
-                value={stop}
-                format={(i) => `${TARGETS[i]} sessions at once`}
-                // A drag that ends where it started commits nothing, so back on the saved stop there is no draft.
-                onValueChange={(i) => setDraft(i === nearestStop(replayer.activeSessions) ? undefined : TARGETS[i])}
-                onValueCommit={(i) => save(TARGETS[i])}
-              />
-              <output aria-hidden="true" className={draft !== undefined ? "is-pending" : undefined}>{compact(target)}</output>
-            </div>
-          </Field>
-          <Button
-            className="at-replayer-toggle"
-            variant={replayer.running ? "secondary" : "primary"}
-            disabled={saving}
-            onClick={() => void change({ running: !replayer.running })}
-          >
-            {replayer.running ? "Stop" : "Start"}
-          </Button>
-        </>
-      ) : (
-        <p className="at-note at-rate-readonly">
-          Only users who can write <span className="at-mono">observations_live_v2</span> can change how many sessions replay.
-        </p>
+      {replayer.canChange && (
+        <details className="at-load-generator">
+          <summary>Load generator</summary>
+          <div className="at-load-generator-controls">
+            <Field className="at-rate" label="Concurrent sessions" hint="Changes apply at once.">
+              <div className="at-rate-control">
+                <Slider
+                  min={0}
+                  max={TARGETS.length - 1}
+                  value={stop}
+                  format={(i) => `${TARGETS[i]} concurrent sessions`}
+                  // A drag that ends where it started commits nothing, so back on the saved stop there is no draft.
+                  onValueChange={(i) => setDraft(i === nearestStop(replayer.activeSessions) ? undefined : TARGETS[i])}
+                  onValueCommit={(i) => save(TARGETS[i])}
+                />
+                <output aria-hidden="true" className={draft !== undefined ? "is-pending" : undefined}>{compact(target)}</output>
+              </div>
+            </Field>
+            <Button
+              className="at-replayer-toggle"
+              variant={replayer.running ? "secondary" : "primary"}
+              disabled={saving}
+              onClick={() => void change({ running: !replayer.running })}
+            >
+              {replayer.running ? "Pause" : "Start"}
+            </Button>
+          </div>
+        </details>
       )}
       <dl className="at-scoreboard">
-        {/* Operators read the number beside the slider. */}
-        {!replayer.canChange && (
-          <div>
-            <dt>Sessions replaying at once</dt>
-            <dd>{compact(replayer.activeSessions)}</dd>
-          </div>
-        )}
+        <div>
+          <dt>Concurrent sessions</dt>
+          <dd>{compact(replayer.activeSessions)}</dd>
+        </div>
         <div>
           <dt>Sent an event, last {duration(activeMs)}</dt>
           <dd>{active === undefined ? "–" : compact(active)}</dd>
         </div>
         <div>
-          <dt>Ingest, last minute</dt>
+          <dt>Events, last minute</dt>
           <dd>
-            {perSecond(replayer.rowsPerSecond.lastMinute)} <small>rows/s</small>
+            {perSecond(replayer.rowsPerSecond.lastMinute)} <small>per second</small>
           </dd>
         </div>
         <div>
-          <dt>Ingest, 15 minutes</dt>
+          <dt>Events, 15 minutes</dt>
           <dd>
-            {perSecond(replayer.rowsPerSecond.last15Minutes)} <small>rows/s</small>
+            {perSecond(replayer.rowsPerSecond.last15Minutes)} <small>per second</small>
           </dd>
         </div>
         <div>
-          <dt>Last batch</dt>
-          <dd>{last ? ago(last.ingestedAt, now) : "–"}</dd>
-        </div>
-        <div>
-          <dt>Fold lag</dt>
+          <dt>Freshness</dt>
           <dd>
-            {fold && now - fold.measuredAt < FOLD_STALE_MS ? (
-              fold.waitingBatches === 0 ? (
-                "Caught up"
-              ) : (
-                duration(fold.lagMs)
-              )
-            ) : (
-              "–"
-            )}
+            {fold && now - fold.measuredAt < FOLD_STALE_MS
+              ? fold.waitingBatches === 0
+                ? "Up to date"
+                : <>{duration(fold.lagMs)} <small>behind</small></>
+              : "–"}
           </dd>
         </div>
         <div>
-          <dt>This page's read</dt>
+          <dt>This page's query</dt>
           <dd>{readMs === undefined ? "–" : readMs < 1_000 ? `${Math.round(readMs)} ms` : `${(readMs / 1_000).toFixed(1)} s`}</dd>
         </div>
       </dl>

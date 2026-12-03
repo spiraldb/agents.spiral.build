@@ -134,7 +134,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
   if (!session) {
     return (
       <SessionFrame isPanel={isPanel}>
-        <p className="at-note">{summary ? "This session has not been replayed yet." : "Loading the session…"}</p>
+        <p className="at-note">{summary ? "This session has no events yet." : "Loading the session…"}</p>
       </SessionFrame>
     );
   }
@@ -153,7 +153,6 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
           </div>
         )}
         {session.parentId && <div><dt>Type</dt><dd><SubagentTag session={session} /></dd></div>}
-        <div><dt>Replay</dt><dd title={session.sourceSessionId}>SWE-chat session <span className="at-mono">{shortId(session.sourceSessionId)}</span></dd></div>
         <div><dt>Agent</dt><dd><span className={`at-agent at-harness-${harnessKey(session.harness)}`}><span className="at-swatch" aria-hidden="true" />{session.harness ?? "Unknown"}</span></dd></div>
         {session.repo && <div><dt>Repository</dt><dd className="at-mono">{repoName(session.repo)}</dd></div>}
         {session.model && <div><dt>Model</dt><dd className="at-mono">{session.model}</dd></div>}
@@ -179,12 +178,10 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
           title="Transcript"
           description={
             <>
-              <p>
-                Found by session ID in <span className="at-mono">observations_live_v2</span>.
-              </p>
+              <p>Every event of the session, read from Spiral by its session ID.</p>
               <Facts className="at-section-facts">
-                <Fact label="Events read">{compact(loaded.events.length)}</Fact>
-                <Fact label="First read">{(loaded.firstReadMs / 1000).toFixed(1)} s</Fact>
+                <Fact label="Events">{compact(loaded.events.length)}</Fact>
+                <Fact label="Query time">{(loaded.firstReadMs / 1000).toFixed(1)} s</Fact>
               </Facts>
             </>
           }
@@ -435,12 +432,6 @@ function ReplayBar({ replay, span, steps }: { replay: Replay; span: number; step
       <Button variant="ghost" size="sm" onClick={replay.stop}>Show the whole session</Button>
     </div>
   );
-}
-
-/** The first block of the UUID in a SWE-chat session ID; some IDs start with a date. */
-function shortId(id: string | undefined): string {
-  if (!id) return "unknown";
-  return /[0-9a-f]{8}(?=-[0-9a-f]{4}-)/i.exec(id)?.[0] ?? id.slice(0, 8);
 }
 
 function bySeq(events: TraceEvent[]): TraceEvent[] {

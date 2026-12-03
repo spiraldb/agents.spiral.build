@@ -65,11 +65,11 @@ export function InsightsPage() {
       description={
         <>
           <p>
-            What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the range;
+            What agents did and how sessions ended. Tool, command, prompt and file counts cover every event in the range;
             outcomes cover the sessions that ended in it.
           </p>
           <Facts className="at-page-facts">
-            <Fact label="Counts again every">{duration(REFRESH_MS)}</Fact>
+            <Fact label="Refreshes every">{duration(REFRESH_MS)}</Fact>
           </Facts>
         </>
       }
