@@ -102,10 +102,13 @@ function IngestStatusPanel({ project }: { project: string }) {
   if (live.status === "error") line = `Reading failed: ${live.error}`;
   else if (live.status === "connecting") line = "Connecting to Spiral…";
   else if (live.rowsSeenAt === undefined) line = "Following main. Waiting for the next fold.";
-  else line = `Rows folded ${ago(live.rowsSeenAt, now)}`;
+  else line = fresh ? "Rows arriving" : "No new rows";
   return (
     <div className="at-ingest">
       <Status tone={live.status === "error" ? "error" : fresh ? "live" : "idle"} role="status">{line}</Status>
+      {live.rowsSeenAt !== undefined && live.status !== "error" && (
+        <p className="at-ingest-project"><span>Last fold</span>{ago(live.rowsSeenAt, now)}</p>
+      )}
       {live.status === "live" && (
         <p className="at-ingest-note">
           A live replay of SWE-chat. Every session plays a recorded one again under a new ID, its events spread over 30 minutes.

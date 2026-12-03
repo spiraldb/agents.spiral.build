@@ -315,7 +315,7 @@ export class LiveStore {
     if (delta.errors > 0) this.tell(s.id, "failed", delta.lastSeen, delta.errors === 1 ? undefined : `${delta.errors} tools`);
     if (delta.outcome) {
       const score = delta.outcome.success;
-      this.tell(s.id, "ended", delta.outcome.endedAt ?? delta.lastSeen, score === undefined ? undefined : `success ${Math.round(score)}`);
+      this.tell(s.id, "ended", delta.outcome.endedAt ?? delta.lastSeen, score === undefined ? undefined : `Success ${Math.round(score)}`);
     }
   }
 

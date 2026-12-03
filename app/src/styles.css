@@ -198,6 +198,11 @@
 .at-facts div { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .at-facts dt { font: 400 12px/1.2 var(--sp-font-mono); letter-spacing: 0.36px; text-transform: uppercase; color: var(--sp-ink-muted); }
 .at-facts dd { color: var(--sp-ink); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+/* Counts beside a page's or section's description, after any sentence of explanation. */
+.at-page-facts, .at-section-facts { gap: 8px 24px; }
+:is(.sp-app-page-description, .sp-app-section-description) > p + .at-facts { margin-top: 8px; }
+.at-pager-range { margin-right: auto; }
+.at-files-count { font-weight: 500; font-variant-numeric: tabular-nums; color: var(--sp-ink); }
 .at-loading { display: inline-flex; align-items: center; gap: 8px; }
 
 /* A replay's controls: the slider takes the room. */
@@ -316,6 +321,7 @@
 .at-happenings time { font-variant-numeric: tabular-nums; color: var(--sp-ink-muted); }
 .at-happening { display: grid; gap: 2px; min-width: 0; padding: 0; border: 0; background: none; text-align: left; color: inherit; font: inherit; cursor: pointer; }
 .at-happening-what { font-weight: 500; color: var(--sp-ink); }
+.at-happening-figure { margin-left: 8px; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--sp-ink-muted); }
 .at-happening-session { overflow: hidden; color: var(--sp-ink-body); text-overflow: ellipsis; white-space: nowrap; }
 .at-happening:hover .at-happening-session, .at-happening:focus-visible .at-happening-session { text-decoration: underline; }
 .at-happenings li.is-failed .at-happening-what { color: var(--sp-error-ink, var(--sp-status-error)); }

@@ -2,6 +2,7 @@ import { Section } from "@spiraldb/appkit";
 import { Link } from "react-router-dom";
 
 import type { Session } from "../data/liveStore.ts";
+import { Fact, Facts } from "./Facts.tsx";
 import { compact, duration, harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 
@@ -18,10 +19,10 @@ export function SubagentTag({ session }: { session: Session }) {
   );
 }
 
-/** How much a subagent did: its tool calls and how long it ran. */
+/** How much a subagent did: its tool calls and how long it ran, as two figures. */
 export function subagentWork(session: Session): string {
   const calls = session.toolCalls === 1 ? "1 tool call" : `${compact(session.toolCalls)} tool calls`;
-  return `${calls} in ${duration(session.lastSeen - session.firstSeen)}`;
+  return `${calls} · ${duration(session.lastSeen - session.firstSeen)}`;
 }
 
 /**
@@ -38,9 +39,15 @@ export function SubagentTimeline({ parent, subagents }: { parent: Session; subag
       title="Subagents"
       description={
         <>
-          {subagents.length === 1 ? "The subagent" : `The ${subagents.length} subagents`} this session's Task calls started.
-          {subagents.length > 1 && <> The bars span the {duration(span)} from the first one's start, {duration(start - parent.firstSeen)} into
-          the session, to the last one's end; bars that overlap ran at the same time.</>}
+          <p>
+            The subagents this session's Task calls started, each a bar from its start to its end on one timeline; bars that overlap
+            ran at the same time.
+          </p>
+          <Facts className="at-section-facts">
+            <Fact label="Subagents">{subagents.length}</Fact>
+            <Fact label="First starts">+{duration(start - parent.firstSeen)}</Fact>
+            <Fact label="Timeline spans">{duration(span)}</Fact>
+          </Facts>
         </>
       }
     >

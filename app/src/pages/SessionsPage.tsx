@@ -3,6 +3,7 @@ import { Button, Checkbox, NativeSelect, SearchField, SegmentedControl } from "@
 import { Fragment, useEffect, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
+import { Fact, Facts } from "../components/Facts.tsx";
 import { SuccessScore } from "../components/Outcome.tsx";
 import { SubagentTag } from "../components/Subagents.tsx";
 import { RANGES } from "../components/TimeControls.tsx";
@@ -134,9 +135,18 @@ export function SessionsPage() {
       layout="workspace"
       title="Sessions"
       description={
-        body
-          ? `${compact(body.sessions)} sessions active in the past ${reach.span}, newest activity first, with ${compact(body.subagents)} subagents listed under the sessions that started them. Each replays a recorded SWE-chat session under a new ID.`
-          : `Reading the sessions of the past ${reach.span}…`
+        <>
+          <p>
+            The sessions active in the window, newest activity first, with subagents listed under the sessions that started them.
+            Each replays a recorded SWE-chat session under a new ID.
+          </p>
+          {body && (
+            <Facts className="at-page-facts">
+              <Fact label="Sessions">{compact(body.sessions)}</Fact>
+              <Fact label="Subagents">{compact(body.subagents)}</Fact>
+            </Facts>
+          )}
+        </>
       }
     >
       <div className="at-filters">
@@ -181,9 +191,11 @@ export function SessionsPage() {
               Clear filters
             </Button>
           )}
-          <p className="at-note at-filter-count">
-            {body && body.matching !== body.sessions ? `${compact(body.matching)} of ${compact(body.sessions)} sessions` : ""}
-          </p>
+          {body && body.matching !== body.sessions && (
+            <Facts className="at-filter-count">
+              <Fact label="Matching">{compact(body.matching)}</Fact>
+            </Facts>
+          )}
         </div>
       </div>
       {error && <p className="at-error">Reading the sessions failed: {error}</p>}
@@ -266,9 +278,9 @@ export function SessionsPage() {
       </div>
       {body && body.matching > body.page && (
         <div className="at-pager">
-          <span>
-            Showing {compact(body.offset + 1)} to {compact(shownTo)} of {compact(body.matching)}
-          </span>
+          <Facts className="at-pager-range">
+            <Fact label="Showing">{compact(body.offset + 1)}–{compact(shownTo)}</Fact>
+          </Facts>
           <Button
             variant="ghost"
             size="sm"

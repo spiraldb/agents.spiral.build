@@ -7,6 +7,7 @@ import { FlowStrip } from "../components/FlowStrip.tsx";
 import { SessionPanel } from "../components/SessionPanel.tsx";
 import { SessionStates } from "../components/SessionStates.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
+import { Fact, Facts } from "../components/Facts.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
@@ -64,11 +65,16 @@ export function LivePage() {
       layout="workspace"
       title="Live"
       description={
-        pausedAt !== undefined
-          ? `Paused at ${clock(pausedAt)}.`
-          : trail > 0
-            ? `Showing ${clock(asOf)}, ${duration(trail)} behind the clock, so each fold plays in as it happened.`
-            : `Showing ${clock(asOf)}.`
+        // Paused, the time controls show the moment the page holds.
+        pausedAt === undefined && (
+          <>
+            {trail > 0 && <p>The page trails the clock so that each fold plays in as it happened.</p>}
+            <Facts className="at-page-facts">
+              <Fact label="Showing">{clock(asOf)}</Fact>
+              {trail > 0 && <Fact label="Behind the clock">{duration(trail)}</Fact>}
+            </Facts>
+          </>
+        )
       }
       actions={
         <TimeControls
@@ -92,8 +98,10 @@ export function LivePage() {
         title="Every event"
         description={
           <>
-            All {compact(minute.events)} events of the last full minute and the rest of the past {range.span}, stacked by kind,
-            each column a slice of time. Counted after every fold, so nothing is sampled.
+            <p>Every event in the range, stacked by kind, each column a slice of time. Counted after every fold, so nothing is sampled.</p>
+            <Facts className="at-section-facts">
+              <Fact label="Events, last full minute">{compact(minute.events)}</Fact>
+            </Facts>
           </>
         }
       >
@@ -105,8 +113,15 @@ export function LivePage() {
           title="Newest sessions"
           description={
             <>
-              The {followed.ids.length > 0 && `${followed.ids.length} `}newest sessions still working, every event a tick; each keeps
-              its lane while it works. A subagent runs as a bar under the session that started it.
+              <p>
+                The newest sessions still working, every event a tick; each keeps its lane while it works. A subagent runs as a bar
+                under the session that started it.
+              </p>
+              {followed.ids.length > 0 && (
+                <Facts className="at-section-facts">
+                  <Fact label="Sessions shown">{compact(followed.ids.length)}</Fact>
+                </Facts>
+              )}
             </>
           }
           actions={<RibbonLegend kinds={new Set(followed.ids.map((id) => harnessKey(live.byId.get(id)?.harness)))} />}
@@ -163,7 +178,7 @@ function Happenings({ items, byId, asOf, onOpen }: {
               <button type="button" className="at-happening" onClick={() => onOpen(item.sessionId)}>
                 <span className="at-happening-what">
                   {verb[item.what]}
-                  {item.what !== "prompted" && item.detail ? `, ${item.detail}` : ""}
+                  {item.what !== "prompted" && item.detail && <span className="at-happening-figure">{item.detail}</span>}
                 </span>
                 <span className="at-happening-session">
                   {item.what === "prompted" && item.detail ? item.detail : session ? sessionTitle(session) : item.sessionId}
