@@ -212,12 +212,7 @@ impl ReplayerRole {
         let config = &self.config;
         let project = &config.platform.project;
         let client = embedded_installation_client(&config.platform).await?;
-        let mut replay = Replay::open(
-            &client,
-            &config.platform.source_project,
-            config.interval_ns(),
-        )
-        .await?;
+        let mut replay = Replay::open(&client, project, config.interval_ns()).await?;
         let (sessions, rows) = replay.pool_size();
         log!(
             "replayer: read {POOL}: {sessions} sessions, {rows} rows; {} MB resident",

@@ -32,19 +32,13 @@ def client() -> spiral.Client:
     return spiral.Client(api_url=api_url, spfs_url=os.environ.get("SPIRAL__SPFS__URL"))
 
 
-def add_project_arguments(parser: argparse.ArgumentParser, *, source: bool = False) -> None:
+def add_project_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--project",
         default=os.environ.get("AGENT_TRACES_PROJECT"),
         required="AGENT_TRACES_PROJECT" not in os.environ,
-        help="the project of the live tables (default: $AGENT_TRACES_PROJECT)",
+        help="the project of the replay source and the live tables (default: $AGENT_TRACES_PROJECT)",
     )
-    if source:
-        parser.add_argument(
-            "--source-project",
-            default=os.environ.get("AGENT_TRACES_SOURCE_PROJECT"),
-            help="the project of the replay source, if not --project (default: $AGENT_TRACES_SOURCE_PROJECT)",
-        )
 
 
 def root_names(client: spiral.Client, project: str, commit_id: str) -> Iterator[str]:

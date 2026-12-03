@@ -102,13 +102,7 @@ async fn create_table(client: &Client, platform: &Platform) -> Result<()> {
         log!("kept {LIVE}");
         return Ok(());
     }
-    let source = main_head(client, &platform.source_project)
-        .await?
-        .table(SOURCE)
-        .await
-        .context(SOURCE)?
-        .schema()
-        .await?;
+    let source = head.table(SOURCE).await.context(SOURCE)?.schema().await?;
     let mut fields: Vec<Field> = source.fields().iter().map(|f| f.as_ref().clone()).collect();
     fields.extend(live_columns());
     let schema = Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));

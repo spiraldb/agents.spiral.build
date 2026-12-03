@@ -125,7 +125,7 @@ def write_env(values: dict[str, str]) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    add_project_arguments(parser, source=True)
+    add_project_arguments(parser)
     parser.add_argument("--name", default="Agent Traces (dev)")
     parser.add_argument("--origin", default="http://127.0.0.1:3100", help="where the app is served, without a path")
     parser.add_argument("--api-url", default="https://api.spiraldb.dev", help="the API, also the users' token audience")
@@ -148,7 +148,6 @@ def main() -> None:
         "AGENT_TRACES_INSTALLATION_ID": installation,
         "AGENT_TRACES_APP_JWK_FILE": str(KEY),
         "AGENT_TRACES_PROJECT": args.project,
-        "AGENT_TRACES_SOURCE_PROJECT": args.source_project or args.project,
         "AGENT_TRACES_PLATFORM_API_URL": args.api_url,
         "AGENT_TRACES_PLATFORM_AUTH_URL": args.auth_url,
         "AGENT_TRACES_SPFS_URL": args.spfs_url,

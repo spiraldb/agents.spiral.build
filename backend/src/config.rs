@@ -25,7 +25,6 @@ pub struct Platform {
     /// rather than on the ScanDAL server: for a local stack that runs none.
     pub read_in_process: bool,
     pub project: String,
-    pub source_project: String,
     pub installation_id: Option<String>,
     /// The Application's private JWK, which the replayer signs in with.
     pub app_key: Option<String>,
@@ -52,8 +51,6 @@ impl Platform {
             spfs_url: Url::parse(&required("AGENT_TRACES_SPFS_URL")?)
                 .context("AGENT_TRACES_SPFS_URL")?,
             read_in_process: optional("AGENT_TRACES_READ_IN_PROCESS").as_deref() == Some("on"),
-            source_project: optional("AGENT_TRACES_SOURCE_PROJECT")
-                .unwrap_or_else(|| project.clone()),
             project,
             installation_id: optional("AGENT_TRACES_INSTALLATION_ID"),
             app_key,

@@ -5,7 +5,7 @@
 
 `export` writes the first `--rows` rows of `observations_by_arrival` in arrival order, and the
 `session_windows` of the sessions that start within them. Run it signed in to the stack that holds
-the source (by default hosted `agent-traces-560644`), without a local stack's environment. `load`
+the source (by default hosted `agent-traces-recovery-545686`), without a local stack's environment. `load`
 creates both tables in `--project`, which must not have them yet. The Parquet files hold real
 traces: they stay in `data/`, which git ignores.
 """
@@ -25,7 +25,7 @@ from settings import BRANCH, SOURCE, WINDOWS, add_project_arguments, client, log
 from slices import slices
 
 DATA = Path(__file__).resolve().parent.parent / "data"
-HOSTED_SOURCE_PROJECT = "agent-traces-560644"
+HOSTED_SOURCE_PROJECT = "agent-traces-recovery-545686"
 CHUNK = 50_000
 
 

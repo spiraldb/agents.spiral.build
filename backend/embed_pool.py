@@ -1,6 +1,6 @@
 """Embed the replay pool for similarity search: a vector for each user prompt and each session.
 
-    embed_pool.py export [--source-project ID]          # the texts, from the pool to data/embeddings/
+    embed_pool.py export --project ID                   # the texts, from the pool to data/embeddings/
     embed_pool.py embed [--limit N]                      # their Vertex AI embeddings, beside them
     embed_pool.py load --project ID [--replace]          # the two tables and their Vector Indexes
     embed_pool.py search --project ID TEXT               # the prompts nearest TEXT, to check the index
@@ -124,9 +124,9 @@ def nonblank(value: object) -> str | None:
     return value if isinstance(value, str) and value.strip() else None
 
 
-def export(source_project: str) -> None:
+def export(project_id: str) -> None:
     """Write the prompts and the session documents to embed."""
-    pool = client().project(source_project).branch(BRANCH).table(POOL)
+    pool = client().project(project_id).branch(BRANCH).table(POOL)
 
     def named(name: str) -> spiral.Expression:
         return spiral.eq(spiral.column("name"), spiral.literal(name))
@@ -377,9 +377,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     exporting = commands.add_parser("export", help="write the texts to embed")
-    exporting.add_argument(
-        "--source-project", default=os.environ.get("AGENT_TRACES_SOURCE_PROJECT", "agent-traces-560644")
-    )
+    add_project_arguments(exporting)
     for name, help_text in (("embed", "embed the exported texts"), ("search", "search the prompt index")):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("--gcp-project", default=os.environ.get("GCP_PROJECT", "spiral-agent-traces"))
@@ -395,7 +393,7 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.command == "export":
-        export(args.source_project)
+        export(args.project)
     elif args.command == "embed":
         embed(args.limit, args.gcp_project, args.region)
     elif args.command == "load":

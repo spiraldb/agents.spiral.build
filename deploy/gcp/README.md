@@ -10,12 +10,12 @@ Every step below is for an operator.
 ## What to create first
 
 1. **Spiral.** Decide the live project (a project with a Worker pool; Spiral-managed pools run
-   fold Tasks since 2026-11-17) and copy or point at the source
-   (`AGENT_TRACES_SOURCE_PROJECT=agent-traces-560644`). Then, signed in as an owner of the
-   project's Organization:
+   fold Tasks since 2026-11-17; production's is `agent-traces-recovery-545686`) and load the
+   replay source into it with `copy_source.py` and `build_pool.py` ([README](../../README.md)).
+   Then, signed in as an owner of the project's Organization:
 
    ```bash
-   uv run backend/register_app.py --project <LIVE_PROJECT> --source-project agent-traces-560644 \
+   uv run backend/register_app.py --project <LIVE_PROJECT> \
      --name "Agent Traces" --origin https://agents.spiral.build \
      --scandal-url https://scandal.spiraldb.dev
    cargo build --release

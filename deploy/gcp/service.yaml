@@ -40,7 +40,6 @@ spec:
             - { name: AGENT_TRACES_APP_CLIENT_ID, value: <APPLICATION_ID> }
             - { name: AGENT_TRACES_INSTALLATION_ID, value: <INSTALLATION_ID> }
             - { name: AGENT_TRACES_PROJECT, value: <LIVE_PROJECT> }
-            - { name: AGENT_TRACES_SOURCE_PROJECT, value: agent-traces-560644 }
             - { name: AGENT_TRACES_PLATFORM_API_URL, value: https://api.spiraldb.dev }
             - { name: AGENT_TRACES_PLATFORM_AUTH_URL, value: https://auth.spiraldb.com }
             - { name: AGENT_TRACES_SCANDAL_URL, value: https://scandal.spiraldb.dev }

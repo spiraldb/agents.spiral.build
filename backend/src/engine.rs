@@ -349,8 +349,8 @@ pub struct Replay {
 }
 
 impl Replay {
-    pub async fn open(client: &Client, source_project: &str, interval_ns: i64) -> Result<Self> {
-        let head = client.project(source_project)?.branch(BRANCH).await?;
+    pub async fn open(client: &Client, project: &str, interval_ns: i64) -> Result<Self> {
+        let head = client.project(project)?.branch(BRANCH).await?;
         let table = head
             .table(POOL)
             .await

@@ -229,7 +229,7 @@ project. The backend uses the Rust `spiral-sdk` 0.1.23, whose embedded client ke
 amount of each payload it reads, so the replayer scans with one client for as long as it runs;
 the scripts use the Python `spiral-sdk` 0.16.67 or later.
 
-1. Copy a slice of the source. `export` reads hosted `agent-traces-560644`, so run it in a shell
+1. Copy a slice of the source. `export` reads hosted `agent-traces-recovery-545686`, so run it in a shell
    without the stack's environment, signed in with `spiral login`; it writes Parquet to `data/`,
    which git ignores. The other steps run with the stack's environment:
 
@@ -323,8 +323,7 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
   comes from the current SDK's `spiral login` ([deploy/gcp](deploy/gcp/README.md)).
 - A fresh start that keeps the old tables moves to new names instead: bump the generation suffix
   of the three table names in `backend/src/platform.rs`, run `setup` to create them, then deploy;
-  the replayer starts afresh on the empty tables. The first generation (`observations_live`,
-  `activity_rollup`, `session_rollup`, replayed until 2026-11-30) stays in the project.
+  the replayer starts afresh on the empty tables.
 - The backend stops its replayer after the current batch on SIGTERM.
 
 ## Known gaps
