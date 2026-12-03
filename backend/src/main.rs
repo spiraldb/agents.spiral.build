@@ -32,6 +32,7 @@ mod slices;
 mod snapshot;
 mod status;
 mod subagents;
+mod vectors;
 
 use std::process::ExitCode;
 

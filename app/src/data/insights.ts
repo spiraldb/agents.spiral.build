@@ -39,38 +39,39 @@ export async function search(
   return { matches: got.matches, sessions: new Map(Object.entries(got.sessions ?? {}).map(([id, s]) => [id, fromWire(s)])) };
 }
 
-/** A prompt close to a phrase in meaning, and the replay of its session on now, if one is. */
+/** A prompt close to a phrase in meaning, and the live session it came in. */
 export interface SimilarMatch {
-  sessionId: string | null;
-  sourceSessionId: string;
-  seq: number | null;
+  sessionId: string;
+  at: number | null;
   snippet: string;
   /** Cosine similarity, from 0 to 1. */
   score: number;
 }
 
-/** The prompts nearest `query` in meaning across every recorded session, and the sessions replaying them. */
+/** The prompts since `sinceMs` nearest `query` in meaning, each text once, and their sessions. */
 export async function searchSimilar(
   query: string,
+  sinceMs: number,
   signal?: AbortSignal,
 ): Promise<{ matches: SimilarMatch[]; sessions: Map<string, Session> }> {
-  const params = new URLSearchParams({ q: query });
+  const params = new URLSearchParams({ q: query, since_ms: String(Math.floor(sinceMs)) });
   const got = await api<{ matches: SimilarMatch[]; sessions: Record<string, WireSession> }>(`/api/search/similar?${params}`, { signal });
   return { matches: got.matches, sessions: new Map(Object.entries(got.sessions ?? {}).map(([id, s]) => [id, fromWire(s)])) };
 }
 
-/** A session like another, with its replay on now, if one is. */
+/** A live session like another. */
 export interface SimilarSession {
+  sessionId: string;
   session: Session | null;
-  sourceSessionId: string;
   title: string | null;
   snippet: string;
   score: number;
 }
 
-/** The sessions most like session `id`, each recorded conversation once. */
-export async function similarSessions(id: string, signal?: AbortSignal): Promise<SimilarSession[]> {
+/** The sessions of the last hour most like session `id`, each recorded conversation once; not
+ * `indexed` until the session's first prompt has a vector. */
+export async function similarSessions(id: string, signal?: AbortSignal): Promise<{ sessions: SimilarSession[]; indexed: boolean }> {
   type Wire = Omit<SimilarSession, "session"> & { session: WireSession | null };
-  const got = await api<{ sessions: Wire[] }>(`/api/sessions/${encodeURIComponent(id)}/similar`, { signal });
-  return got.sessions.map((s) => ({ ...s, session: s.session ? fromWire(s.session) : null }));
+  const got = await api<{ sessions: Wire[]; indexed: boolean }>(`/api/sessions/${encodeURIComponent(id)}/similar`, { signal });
+  return { indexed: got.indexed, sessions: got.sessions.map((s) => ({ ...s, session: s.session ? fromWire(s.session) : null })) };
 }

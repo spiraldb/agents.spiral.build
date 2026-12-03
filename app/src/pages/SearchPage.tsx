@@ -10,7 +10,8 @@ import type { Session } from "../data/liveStore.ts";
 import { clock } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 
-/** How far back a search for words reaches: it scans every prompt and tool input in the window. */
+/** How far back a search reaches: words scan every prompt and tool input in the window, and
+ * meaning searches the prompts in it. */
 const WINDOWS = [
   { key: "15m", label: "Past 15 minutes", ms: 15 * 60_000 },
   { key: "1h", label: "Past hour", ms: 60 * 60_000 },
@@ -28,7 +29,7 @@ const DESCRIPTION: Record<Mode, string> = {
   words:
     "Find a phrase in what users asked and what agents ran: prompts, commands, file paths and search patterns. Matches ignore case; the newest 60 come back.",
   meaning:
-    "Find what users asked by meaning, in any wording or language, across every recorded session. Spiral's vector search ranks the prompts nearest your phrase.",
+    "Find what users asked by meaning, in any wording or language. Spiral's vector search ranks the prompts in the window nearest your phrase; each text shows once.",
 };
 
 type Found =
@@ -54,7 +55,7 @@ export function SearchPage() {
     setParams({
       ...(merged.q ? { q: merged.q } : {}),
       ...(merged.mode !== "words" ? { mode: merged.mode } : {}),
-      ...(merged.mode === "words" && merged.window !== DEFAULT_WINDOW.key ? { window: merged.window } : {}),
+      ...(merged.window !== DEFAULT_WINDOW.key ? { window: merged.window } : {}),
     });
   };
 
@@ -66,7 +67,7 @@ export function SearchPage() {
     setSearching(true);
     const read: Promise<Found> =
       mode === "meaning"
-        ? searchSimilar(query, controller.signal).then((f) => ({ mode, ...f }))
+        ? searchSimilar(query, Date.now() - reach.ms, controller.signal).then((f) => ({ mode, ...f }))
         : search(query, Date.now() - reach.ms, controller.signal).then((f) => ({ mode, ...f }));
     read
       .then(setFound, (e: unknown) => !controller.signal.aborted && setError(e instanceof Error ? e.message : String(e)))
@@ -90,13 +91,11 @@ export function SearchPage() {
           value={draft}
           onValueChange={setDraft}
         />
-        {mode === "words" && (
-          <NativeSelect aria-label="How far back" className="at-select" value={reach.key} onChange={(e) => update({ window: e.target.value })}>
-            {WINDOWS.map((w) => (
-              <option key={w.key} value={w.key}>{w.label}</option>
-            ))}
-          </NativeSelect>
-        )}
+        <NativeSelect aria-label="How far back" className="at-select" value={reach.key} onChange={(e) => update({ window: e.target.value })}>
+          {WINDOWS.map((w) => (
+            <option key={w.key} value={w.key}>{w.label}</option>
+          ))}
+        </NativeSelect>
         <Button type="submit" variant="primary" disabled={draft.trim().length < 2}>Search</Button>
       </form>
 
@@ -146,7 +145,7 @@ function MeaningMatches({ found }: { found: Extract<Found, { mode: "meaning" }> 
   return (
     <section className="at-results">
       {matches.length === 0 ? (
-        <p className="at-note">No prompt is close to the search.</p>
+        <p className="at-note">No prompt in the range is close to the search.</p>
       ) : (
         <Facts>
           <Fact label="Closest prompts">{matches.length}</Fact>
@@ -154,17 +153,13 @@ function MeaningMatches({ found }: { found: Extract<Found, { mode: "meaning" }> 
       )}
       {matches.length > 0 && (
         <ol className="at-list at-matches">
-          {matches.map((m) => (
-            <li key={`${m.sourceSessionId}:${m.seq}`}>
-              <span className="at-similarity" title="How close in meaning, from 0 to 100">{Math.round(m.score * 100)}</span>
-              <span className="at-event-name">prompt</span>
+          {matches.map((m, i) => (
+            <li key={`${m.sessionId}:${m.at}:${i}`}>
+              <time>{m.at === null ? "" : clock(m.at)}</time>
+              <span className="at-similarity" title="How close in meaning, from 0 to 100">{Math.round(m.score * 100)} similar</span>
               <div className="at-match-body">
                 <p className="at-match-snippet">{m.snippet}</p>
-                {m.sessionId ? (
-                  <SessionLink id={m.sessionId} session={sessions.get(m.sessionId)} />
-                ) : (
-                  <span className="at-note">Not replaying right now</span>
-                )}
+                <SessionLink id={m.sessionId} session={sessions.get(m.sessionId)} />
               </div>
             </li>
           ))}

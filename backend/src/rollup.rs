@@ -7,6 +7,9 @@
 //! - `session_rollup`: per batch and session, its counts, when its events came, the latest state
 //!   its events put it in, its title and first prompt, and its outcome once it ended.
 //!
+//! With the pool's vectors it also appends the embeddings of the replayed prompts and sessions to
+//! `prompt_vectors` and `session_vectors` (see `vectors`).
+//!
 //! Pages read these instead of the rows themselves, so what a page reads grows with the seconds
 //! and sessions it shows, not with the events. The roller starts after the newest batch folded
 //! when it starts: a restart leaves a gap that passes out of the pages' windows rather than a
@@ -15,9 +18,9 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, Float64Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -32,13 +35,20 @@ use crate::engine::{FoldStatus, json_object};
 use crate::insights::is_failure;
 use crate::log;
 use crate::outcomes::{brief, is_session_span};
-use crate::platform::{ACTIVITY, LIVE, SESSIONS, main_head};
+use crate::platform::{
+    ACTIVITY, LIVE, PROMPT_VECTORS, SESSION_VECTORS, SESSIONS, has_table, main_head,
+};
 use crate::reads::{expression, named};
 use crate::role::ingest;
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
+use crate::vectors::{PoolVectors, prompt_vectors_schema, prompts_of, session_vectors_schema};
 
 /// How often the roller looks whether folds have reached new batches.
 const ROLL_CHECK: Duration = Duration::from_secs(5);
+/// How long the roller waits to read the pool's vectors again after it could not.
+const VECTOR_RETRY: Duration = Duration::from_secs(60);
+/// The tables the roller appends to, in the order of its progress entries.
+const OUTPUTS: [&str; 4] = [ACTIVITY, SESSIONS, PROMPT_VECTORS, SESSION_VECTORS];
 /// The most batches one read of the live table covers: half a minute at the replay's 10 s
 /// interval. A read decodes every row's output to find failed tools, and the replayer's memory
 /// holds the pool too: at 5,000 sessions, reads of 9 batches at a time grew it by 3 GB a minute.
@@ -481,9 +491,8 @@ fn sessions_batch(by_session: HashMap<(i64, String), SessionBatch>) -> Result<Re
     Ok(RecordBatch::try_new(sessions_schema(), columns)?)
 }
 
-/// The rows of batches `(from, to]` of the live table that rollups read, and the outcomes of the
-/// sessions that ended in them.
-async fn read_live(live: &Table, from: i64, to: i64) -> Result<Rolled> {
+/// The rollups of batches `(from, to]` of the live table, and their user prompts (see `vectors`).
+async fn read_live(live: &Table, from: i64, to: i64) -> Result<(Rolled, RecordBatch)> {
     let in_range = || {
         expr::and(
             expr::gt(expr::col("batch_seq"), expr::lit(from)),
@@ -508,6 +517,7 @@ async fn read_live(live: &Table, from: i64, to: i64) -> Result<Rolled> {
         "output_tokens",
         "prompt_text",
         "ai_title",
+        "session_seq",
     ]
     .into_iter()
     .map(|name| named(name, expr::col(name)))
@@ -548,26 +558,46 @@ async fn read_live(live: &Table, from: i64, to: i64) -> Result<Rolled> {
             outcomes.insert(span_sessions.value(i).to_owned(), (ended_at, parsed));
         }
     }
-    roll(&rows, &outcomes)
+    Ok((roll(&rows, &outcomes)?, prompts_of(&rows)?))
 }
 
-/// Rolls the batches folds reach after it starts into the rollup tables, until the task is aborted.
+/// Rolls the batches folds reach after it starts into the rollup and vector tables, until the
+/// task is aborted.
 pub async fn run_roller(client: Client, project: String, folds: Arc<Mutex<Option<FoldStatus>>>) {
-    // The newest batch each rollup table holds, activity's then sessions': each moves on as soon
-    // as a segment of it is stored, so a step that fails part way repeats nothing it stored.
-    let mut rolled: Option<[i64; 2]> = None;
+    // The newest batch each output table holds, in `OUTPUTS` order: each moves on as soon as a
+    // segment of it is stored, so a step that fails part way repeats nothing it stored.
+    let mut rolled: Option<[i64; 4]> = None;
+    // The pool's vectors, once they load and both vector tables exist; until then the vector
+    // tables skip batches, as a restart skips them.
+    let mut vectors: Option<PoolVectors> = None;
+    let mut next_load = Instant::now();
     loop {
         tokio::time::sleep(ROLL_CHECK).await;
+        if vectors.is_none() && Instant::now() >= next_load {
+            match load_vectors(&client, &project).await {
+                Ok(loaded) => {
+                    let (prompts, sessions) = loaded.size();
+                    log!(
+                        "roller: holds the pool's vectors of {prompts} prompts and {sessions} sessions"
+                    );
+                    vectors = Some(loaded);
+                }
+                Err(error) => {
+                    log!("roller: the vector tables wait: {error:#}");
+                    next_load = Instant::now() + VECTOR_RETRY;
+                }
+            }
+        }
         let status = *folds.lock();
         let Some(folded) = status.and_then(|status| status.batch) else {
             continue;
         };
         let at = rolled.get_or_insert_with(|| {
             log!("roller: starts after batch {folded}");
-            [folded; 2]
+            [folded; 4]
         });
-        if at[0].min(at[1]) < folded
-            && let Err(error) = roll_next(&client, &project, at, folded).await
+        if at.iter().any(|&batch| batch < folded)
+            && let Err(error) = roll_next(&client, &project, at, folded, vectors.as_ref()).await
         {
             let message: String = format!("{error:#}").chars().take(300).collect();
             log!("roller: {message}");
@@ -575,29 +605,62 @@ pub async fn run_roller(client: Client, project: String, folds: Arc<Mutex<Option
     }
 }
 
+/// The pool's vectors, when both vector tables exist to take the rows made from them.
+async fn load_vectors(client: &Client, project: &str) -> Result<PoolVectors> {
+    let head = main_head(client, project).await?;
+    for table in [PROMPT_VECTORS, SESSION_VECTORS] {
+        if !has_table(&head, table).await? {
+            bail!("{table} does not exist yet; `setup` creates it");
+        }
+    }
+    PoolVectors::load(client, project).await
+}
+
 /// Rolls the batches after `at` up to `folded`, at most `BATCHES_PER_READ` of them, moving each
 /// table's entry of `at` on as it stores them.
-async fn roll_next(client: &Client, project: &str, at: &mut [i64; 2], folded: i64) -> Result<()> {
+async fn roll_next(
+    client: &Client,
+    project: &str,
+    at: &mut [i64; 4],
+    folded: i64,
+    vectors: Option<&PoolVectors>,
+) -> Result<()> {
     let head = main_head(client, project).await?;
-    let from = at[0].min(at[1]);
+    let from = at.iter().copied().min().unwrap_or(folded);
     let to = folded.min(from + BATCHES_PER_READ);
-    let rolled_up = read_live(&head.table(LIVE).await?, from, to).await?;
-    let tables = [head.table(ACTIVITY).await?, head.table(SESSIONS).await?];
-    for (i, rows) in [&rolled_up.activity, &rolled_up.sessions]
-        .into_iter()
-        .enumerate()
-    {
-        for segment in segments(&batches_after(rows, at[i])?)? {
-            ingest(&tables[i], &segment).await?;
-            at[i] = at[i].max(newest_batch_of(&segment)?);
+    let (rolled_up, prompts) = read_live(&head.table(LIVE).await?, from, to).await?;
+    let (prompt_vectors, session_vectors) = match vectors {
+        Some(vectors) => vectors.rows(&prompts)?,
+        None => (
+            RecordBatch::new_empty(prompt_vectors_schema()),
+            RecordBatch::new_empty(session_vectors_schema()),
+        ),
+    };
+    let outputs = [
+        &rolled_up.activity,
+        &rolled_up.sessions,
+        &prompt_vectors,
+        &session_vectors,
+    ];
+    for (i, rows) in outputs.into_iter().enumerate() {
+        let pending = batches_after(rows, at[i])?;
+        if pending.num_rows() > 0 {
+            let table = head.table(OUTPUTS[i]).await?;
+            for segment in segments(&pending)? {
+                ingest(&table, &segment).await?;
+                at[i] = at[i].max(newest_batch_of(&segment)?);
+            }
         }
         at[i] = at[i].max(to);
     }
     log!(
-        "roller: rolled batches {}..={to}: {} activity cells, {} session rows",
+        "roller: rolled batches {}..={to}: {} activity cells, {} session rows, {} prompt vectors, \
+         {} session vectors",
         from + 1,
         rolled_up.activity.num_rows(),
-        rolled_up.sessions.num_rows()
+        rolled_up.sessions.num_rows(),
+        prompt_vectors.num_rows(),
+        session_vectors.num_rows(),
     );
     Ok(())
 }

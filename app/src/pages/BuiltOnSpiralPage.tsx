@@ -42,13 +42,15 @@ let sessions = summaries.scan(ScanOptions {
   {
     title: "Search by meaning",
     body:
-      "Every recorded prompt and session also has an embedding, in a Spiral table with a Vector Index over it. Search " +
-      "finds what users asked in any wording or language, and each session lists the sessions most like it.",
-    code: `// Search by meaning: the prompts nearest a phrase.
-let index = project.vector_index("main", "prompt_search").await?;
+      "Each prompt's and each session's embedding streams into Spiral tables beside the events. A Vector Index over each " +
+      "refreshes every minute with the rows that came, so Search finds what users asked in any wording or language, and " +
+      "each session lists the sessions most like it.",
+    code: `// Search by meaning: the prompts of the last hour nearest a phrase.
+let index = project.vector_index("main", "prompt_vector_search").await?;
 let nearest = index.search(embed(phrase).await?, VectorSearchOptions {
     limit: 30,
-    columns: vec!["source_session_id".into(), "text".into()],
+    filter: Some(observed_since(an_hour_ago)),
+    columns: vec!["session_id".into(), "text".into()],
     ..Default::default()
 }).await?;`,
   },

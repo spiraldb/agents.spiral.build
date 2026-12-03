@@ -7,33 +7,46 @@
 //! session IDs, which min/max statistics cannot rule out. Both are set right after creating the
 //! table, before any rows, because files written earlier never get them.
 //!
-//! The rollup tables (see `rollup`) are created the same way, with their own sort orders.
+//! The rollup and vector tables (see `rollup` and `vectors`) are created the same way, with their
+//! own sort orders. Each vector table gets a Vector Index over its `embedding` and an Automation
+//! that refreshes it every minute with the rows that came since its last build.
 //!
 //! Each fold appends a file, and every scan pays a request per file, so a maintenance Automation
-//! merges them. Existing tables and Automations are kept, so this is safe to rerun; `--reset`
-//! drops them first, and the replayer then starts the replay afresh.
+//! merges them. Existing tables, indexes and Automations are kept, so this is safe to rerun;
+//! `--reset` drops the tables and Automations first, and the replayer then starts the replay
+//! afresh. A commit cannot drop a Vector Index, so delete both indexes in Studio before a reset.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
-use spiral::{Client, SchemaChange, SortColumn};
+use spiral::{Client, Error, SchemaChange, SortColumn, VectorIndexOptions};
 
 use crate::config::Platform;
 use crate::log;
 use crate::platform::{
-    ACTIVITY, FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, SESSIONS, SOURCE, automations,
-    create_automation, delete_automation, fold_name, has_table, main_head, maintenance_name,
+    ACTIVITY, BRANCH, FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, PROMPT_VECTOR_INDEX,
+    PROMPT_VECTORS, SESSION_VECTOR_INDEX, SESSION_VECTORS, SESSIONS, SOURCE, automations,
+    create_automation, create_refresh_automation, delete_automation, fold_name, has_table,
+    main_head, maintenance_name, refresh_name,
 };
-use crate::rollup;
+use crate::{rollup, vectors};
 
 /// A session's rows sit together, so a scan for one session reads few zones of each file.
 const LIVE_ORDERING: [&str; 2] = ["session_id", "observed_time"];
 /// The column a reader looks sessions up by, which gets a bloom filter.
 const LIVE_LOOKUP: &str = "session_id";
 /// Every table setup creates, which the replayer writes and folds.
-const TABLES: [&str; 3] = [LIVE, ACTIVITY, SESSIONS];
+const TABLES: [&str; 5] = [LIVE, ACTIVITY, SESSIONS, PROMPT_VECTORS, SESSION_VECTORS];
+/// The Vector Index over each vector table's `embedding`.
+const INDEXES: [(&str, &str); 2] = [
+    (PROMPT_VECTORS, PROMPT_VECTOR_INDEX),
+    (SESSION_VECTORS, SESSION_VECTOR_INDEX),
+];
+/// How often an Automation refreshes each Vector Index with the rows that came since its last
+/// build, which is how fresh a similarity search is.
+const REFRESH_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const FOLD_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const MAINTAIN_EVERY: u32 = 900;
 
@@ -60,6 +73,9 @@ pub struct Intervals {
 }
 
 async fn reset(client: &Client, project: &str) -> Result<()> {
+    for (_, index) in INDEXES {
+        delete_automation(client, project, &refresh_name(index)).await?;
+    }
     for table in TABLES {
         for name in [fold_name(table), maintenance_name(table)] {
             delete_automation(client, project, &name).await?;
@@ -100,12 +116,12 @@ async fn create_table(client: &Client, platform: &Platform) -> Result<()> {
     order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
 }
 
-/// Create each rollup table, empty, sorted and with its lookup column's bloom filter, where it is
-/// missing.
+/// Create each rollup and vector table, empty, sorted and with its lookup column's bloom filter,
+/// where it is missing.
 async fn create_rollups(client: &Client, platform: &Platform) -> Result<()> {
     let project_id = &platform.project;
     let project = client.project(project_id)?;
-    for (name, schema, ordering, lookup) in rollup::tables() {
+    for (name, schema, ordering, lookup) in rollup::tables().into_iter().chain(vectors::tables()) {
         if has_table(&main_head(client, project_id).await?, name).await? {
             log!("kept {name}");
             continue;
@@ -203,6 +219,46 @@ async fn create_table_automations(
     Ok(())
 }
 
+/// Create the Vector Index over each vector table, and the Automation that refreshes it, where
+/// they are missing. An index over an empty table has nothing to build until rows come.
+async fn create_vector_indexes(client: &Client, project_id: &str) -> Result<()> {
+    let project = client.project(project_id)?;
+    let existing = automations(client, project_id).await?;
+    for (table_name, index_name) in INDEXES {
+        let head = main_head(client, project_id).await?;
+        let table = head.table(table_name).await?;
+        let index = match project.vector_index(BRANCH, index_name).await {
+            Ok(index) => {
+                log!("kept {index_name}");
+                index
+            }
+            Err(Error::NotFound(_)) => {
+                let created = project
+                    .create_vector_index(&table, "embedding", VectorIndexOptions::default())
+                    .await?;
+                let mut commit = head.commit().message(format!("Create {index_name}"));
+                commit.create_vector_index(index_name, &created)?;
+                let published = commit.publish().await?;
+                log!("created {index_name} in commit {}", published.commit_id().0);
+                created
+            }
+            Err(error) => return Err(error).context(format!("resolve {index_name}")),
+        };
+        let name = refresh_name(index_name);
+        if existing.contains_key(&name) {
+            log!("kept the Automation '{name}'");
+            continue;
+        }
+        let head = main_head(client, project_id).await?;
+        let trigger_id =
+            create_refresh_automation(client, &head, &name, &index, &table, REFRESH_EVERY)
+                .await
+                .with_context(|| format!("create the Automation '{name}'"))?;
+        log!("created the Automation '{name}' ({trigger_id}), every {REFRESH_EVERY} s");
+    }
+    Ok(())
+}
+
 /// Create the live table and its Automations where they are missing, after dropping them when
 /// `reset_first`. Without a reset and with both present, it only reads.
 pub async fn ensure_live(
@@ -219,5 +275,6 @@ pub async fn ensure_live(
     }
     create_table(client, platform).await?;
     create_rollups(client, platform).await?;
-    create_automations(client, &platform.project, intervals).await
+    create_automations(client, &platform.project, intervals).await?;
+    create_vector_indexes(client, &platform.project).await
 }

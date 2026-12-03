@@ -463,7 +463,7 @@ function preview(body: string): string {
 
 /** The sessions closest to this one in what was asked, each recorded conversation once. */
 function SimilarSessions({ id }: { id: string }) {
-  const [similar, setSimilar] = useState<SimilarSession[]>();
+  const [similar, setSimilar] = useState<{ sessions: SimilarSession[]; indexed: boolean }>();
   const [error, setError] = useState<string>();
   useEffect(() => {
     const controller = new AbortController();
@@ -475,7 +475,7 @@ function SimilarSessions({ id }: { id: string }) {
     return () => controller.abort();
   }, [id]);
   return (
-    <Section title="Similar sessions" description={<p>Sessions closest to this one in what the user asked, ranked by Spiral's vector search.</p>}>
+    <Section title="Similar sessions" description={<p>Sessions of the last hour closest to this one in what the user asked, ranked by Spiral's vector search.</p>}>
       {error ? (
         <p className="at-error">Cannot find similar sessions: {error}</p>
       ) : !similar ? (
@@ -483,19 +483,19 @@ function SimilarSessions({ id }: { id: string }) {
           <Spinner size="sm" />
           Finding similar sessions…
         </p>
-      ) : similar.length === 0 ? (
-        <p className="at-note">No similar session found.</p>
+      ) : !similar.indexed ? (
+        <p className="at-note">This session's first request is not indexed yet.</p>
+      ) : similar.sessions.length === 0 ? (
+        <p className="at-note">No similar session in the last hour.</p>
       ) : (
         <ol className="at-list at-matches at-similar">
-          {similar.map((s) => (
-            <li key={s.sourceSessionId}>
+          {similar.sessions.map((s) => (
+            <li key={s.sessionId}>
               <span className="at-similarity" title="How close in meaning, from 0 to 100">{Math.round(s.score * 100)}</span>
               <div className="at-match-body">
-                {s.session ? (
-                  <Link to={`/sessions/${encodeURIComponent(s.session.id)}`} className="at-feed-session">{sessionTitle(s.session)}</Link>
-                ) : (
-                  <span>{s.title ?? "Not replaying right now"}</span>
-                )}
+                <Link to={`/sessions/${encodeURIComponent(s.sessionId)}`} className="at-feed-session">
+                  {s.session ? sessionTitle(s.session) : (s.title ?? s.sessionId)}
+                </Link>
                 <p className="at-note">{s.snippet}</p>
               </div>
             </li>

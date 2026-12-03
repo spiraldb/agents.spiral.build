@@ -1,12 +1,10 @@
 //! Similarity search: the prompts nearest a phrase, and the sessions nearest a session.
 //!
-//! `embed_pool.py` embeds the pool once: `prompt_embeddings` holds a vector for each user prompt
-//! and `session_embeddings` one for each session, keyed by the pool session's own ID, which the
-//! live tables keep as `source_session_id`. Their Vector Indexes answer with the viewer's own
-//! credentials. A phrase is embedded as a query with the model the pool was embedded with, Vertex
-//! AI's `gemini-embedding-001`, as the service account the app runs as. A match leads to the
-//! newest replay of its pool session in the last hour, which is nearly always there: every pool
-//! session replays several times an hour.
+//! It searches the live vector tables, which grow with the stream (see `vectors`): the Vector
+//! Indexes over them answer with the viewer's own credentials, and an Automation refreshes each
+//! every minute, so a search covers what arrived a minute or two ago. A phrase is embedded as a
+//! query with the model the vectors came from, Vertex AI's `gemini-embedding-001`, as the service
+//! account the app runs as.
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -22,23 +20,22 @@ use reqwest_middleware::ClientWithMiddleware;
 use serde_json::{Value, json};
 use spiral::expr;
 use spiral::scandal::vector::DISTANCE_COLUMN;
-use spiral::{ScanOptions, VectorIndex, VectorSearchOptions};
+use spiral::{Expression, ScanOptions, VectorIndex, VectorSearchOptions};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
-use crate::platform::{BRANCH, SESSIONS};
-use crate::reads::{ROW_ID, expression, user_table};
+use crate::platform::{
+    BRANCH, PROMPT_VECTOR_INDEX, SESSION_VECTOR_INDEX, SESSION_VECTORS, SESSIONS,
+};
+use crate::reads::{ROW_ID, expression, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
-use crate::sessions::{Session, active_since, sessions};
+use crate::sessions::by_id;
 use crate::snapshot::admit;
-
-const PROMPT_INDEX: &str = "prompt_search";
-const SESSION_INDEX: &str = "session_search";
-const SESSION_EMBEDDINGS: &str = "session_embeddings";
 
 const MODEL: &str = "gemini-embedding-001";
 const DIMENSIONS: usize = 1024;
-/// How far back a match looks for a replay of its pool session.
-const REPLAY_WINDOW_MS: i64 = 60 * 60_000;
+const NS_PER_MS: i64 = 1_000_000;
+/// How far back a search reaches unless it names a time: the last hour.
+const WINDOW_MS: i64 = 60 * 60_000;
 /// A match's text as the page shows it.
 const SNIPPET_CHARS: usize = 280;
 /// The longest phrase a search embeds.
@@ -156,7 +153,8 @@ fn unit(values: Vec<f64>) -> Vec<f64> {
     }
 }
 
-/// `GET /api/search/similar?q=&limit=`: the prompts nearest the phrase `q` in meaning.
+/// `GET /api/search/similar?q=&since_ms=&limit=`: the prompts since `since_ms` nearest the phrase
+/// `q` in meaning, each prompt text once.
 pub async fn similar_prompts(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -174,9 +172,10 @@ pub async fn similar_prompts(
         _ => {}
     }
     let limit = query_int(&query, "limit", DEFAULT_PROMPTS)?.clamp(1, MAX_PROMPTS) as usize;
+    let since_ms = query_int(&query, "since_ms", now_ms() - WINDOW_MS)?;
     // The model call is paid for by the app: only a caller whose own credentials open the index
     // makes one.
-    let index = user_index(&state, &headers, PROMPT_INDEX).await?;
+    let index = user_index(&state, &headers, PROMPT_VECTOR_INDEX).await?;
     let vector = state
         .embedder
         .embed_query(&q)
@@ -187,87 +186,66 @@ pub async fn similar_prompts(
             &index,
             vector,
             limit * 3,
-            &["source_session_id", "session_seq", "text"],
+            Some(observed_since(since_ms)?),
+            &["session_id", "observed_time", "text"],
             vec![],
         )
         .await?;
-        let sources = strings(column(&rows, "source_session_id")?.as_ref())?;
-        let seqs = i64_values(column(&rows, "session_seq")?.as_ref())?;
+        let sessions = strings(column(&rows, "session_id")?.as_ref())?;
+        let times = i64_values(column(&rows, "observed_time")?.as_ref())?;
         let texts = strings(column(&rows, "text")?.as_ref())?;
         let distances = column(&rows, DISTANCE_COLUMN)?
             .as_primitive::<Float64Type>()
             .clone();
+        // Replays send the same prompts again: show each text once, where it ranked first.
         let mut seen = HashSet::new();
-        let found: Vec<(String, Option<i64>, String, f64)> = (0..rows.num_rows())
-            .filter(|&i| seen.insert(collapsed(texts.value(i))))
+        let found: Vec<Value> = (0..rows.num_rows())
+            .filter(|&i| sessions.is_valid(i) && seen.insert(collapsed(texts.value(i))))
             .take(limit)
             .map(|i| {
-                (
-                    sources.value(i).to_owned(),
-                    seqs[i],
-                    texts.value(i).to_owned(),
-                    distances.value(i),
-                )
+                json!({
+                    "sessionId": sessions.value(i),
+                    "at": times[i].map(|ns| ns.div_euclid(NS_PER_MS)),
+                    "snippet": snippet(texts.value(i)),
+                    "score": score(distances.value(i)),
+                })
             })
             .collect();
         Ok::<_, anyhow::Error>(found)
     };
-    let found = read.await.map_err(ApiError::internal)?;
-    let replays = latest_replays(&state, &headers).await?;
-    let mut shown = serde_json::Map::new();
-    let matches: Vec<Value> = found
-        .into_iter()
-        .map(|(source, seq, text, distance)| {
-            let replay = replays.get(&source);
-            if let Some(session) = replay {
-                shown.insert(session.id.clone(), session.json());
-            }
-            json!({
-                "sessionId": replay.map(|s| s.id.as_str()),
-                "sourceSessionId": source,
-                "seq": seq,
-                "snippet": snippet(&text),
-                "score": score(distance),
-            })
-        })
+    let matches = read.await.map_err(ApiError::internal)?;
+    let ids: HashSet<String> = matches
+        .iter()
+        .filter_map(|m| m["sessionId"].as_str().map(str::to_owned))
         .collect();
+    let shown = sessions_by_id(&state, &headers, &ids, since_ms).await?;
     Ok(Json(json!({ "matches": matches, "sessions": shown })))
 }
 
-/// `GET /api/sessions/{session_id}/similar`: the sessions nearest this one, each pool session once.
+/// `GET /api/sessions/{session_id}/similar`: the sessions of the last hour nearest this one, each
+/// recorded conversation once. A session has a vector from its first prompt on.
 pub async fn similar_sessions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let replays = latest_replays(&state, &headers).await?;
-    let source = match replays.values().find(|s| s.id == session_id) {
-        Some(session) => session.source.clone(),
-        None => {
-            let table = user_table(&state, &headers, SESSIONS).await?;
-            let filter = expr::eq(expr::col("session_id"), expr::lit(session_id.as_str()));
-            sessions(&table, filter)
-                .await
-                .map_err(ApiError::internal)?
-                .into_iter()
-                .next()
-                .and_then(|s| s.source)
-        }
-    };
-    let Some(source) = source else {
-        return Ok(Json(json!({ "sessions": [] })));
-    };
-    let (embeddings, index) = tokio::try_join!(
-        user_table(&state, &headers, SESSION_EMBEDDINGS),
-        user_index(&state, &headers, SESSION_INDEX),
+    let since_ms = now_ms() - WINDOW_MS;
+    let (vectors, index) = tokio::try_join!(
+        user_table(&state, &headers, SESSION_VECTORS),
+        user_index(&state, &headers, SESSION_VECTOR_INDEX),
     )?;
     let read = async {
-        let scan = embeddings
+        // `session_vectors` keeps a bloom filter on `session_id`, so this reads few files.
+        let scan = vectors
             .scan(ScanOptions {
-                columns: Some(vec!["embedding".to_owned(), "text".to_owned()]),
+                columns: Some(
+                    ["embedding", "source_session_id", "text"]
+                        .map(str::to_owned)
+                        .to_vec(),
+                ),
                 filter: Some(expression(expr::eq(
-                    expr::col("source_session_id"),
-                    expr::lit(source.as_str()),
+                    expr::col("session_id"),
+                    expr::lit(session_id.as_str()),
                 ))?),
                 row_id_column: Some(ROW_ID.to_owned()),
                 ..ScanOptions::default()
@@ -275,57 +253,70 @@ pub async fn similar_sessions(
             .await?;
         let own = read_all(scan).await?;
         if own.num_rows() == 0 {
-            return Ok(Vec::new());
+            return Ok(None);
         }
+        let own_source = strings(column(&own, "source_session_id")?.as_ref())?
+            .value(0)
+            .to_owned();
         let own_text = collapsed(strings(column(&own, "text")?.as_ref())?.value(0));
         let own_row = i64_values(column(&own, ROW_ID)?.as_ref())?[0].map(|id| id as u64);
         let rows = neighbors(
             &index,
             vector(&own)?,
-            SIMILAR_SESSIONS * 6,
-            &["source_session_id", "title", "text"],
+            SIMILAR_SESSIONS * 10,
+            Some(observed_since(since_ms)?),
+            &["session_id", "source_session_id", "title", "text"],
             own_row.into_iter().collect(),
         )
         .await?;
+        let sessions = strings(column(&rows, "session_id")?.as_ref())?;
         let sources = strings(column(&rows, "source_session_id")?.as_ref())?;
         let titles = strings(column(&rows, "title")?.as_ref())?;
         let texts = strings(column(&rows, "text")?.as_ref())?;
         let distances = column(&rows, DISTANCE_COLUMN)?
             .as_primitive::<Float64Type>()
             .clone();
-        // Checkpoints of one conversation share its document: show the conversation once.
-        let mut seen = HashSet::from([own_text]);
-        Ok::<_, anyhow::Error>(
+        // Replays of one recorded conversation, and checkpoints of it, share its vector: show
+        // each conversation once, and none of this session's own.
+        let mut seen_sources = HashSet::from([own_source]);
+        let mut seen_texts = HashSet::from([own_text]);
+        Ok::<_, anyhow::Error>(Some(
             (0..rows.num_rows())
-                .filter(|&i| sources.value(i) != source && seen.insert(collapsed(texts.value(i))))
+                .filter(|&i| {
+                    sessions.is_valid(i)
+                        && seen_sources.insert(sources.value(i).to_owned())
+                        && seen_texts.insert(collapsed(texts.value(i)))
+                })
                 .take(SIMILAR_SESSIONS)
                 .map(|i| {
-                    let title = titles.is_valid(i).then(|| titles.value(i).to_owned());
                     (
-                        sources.value(i).to_owned(),
-                        title,
+                        sessions.value(i).to_owned(),
+                        titles.is_valid(i).then(|| titles.value(i).to_owned()),
                         texts.value(i).to_owned(),
                         distances.value(i),
                     )
                 })
-                .collect(),
-        )
+                .collect::<Vec<_>>(),
+        ))
     };
-    let found: Vec<(String, Option<String>, String, f64)> =
-        read.await.map_err(ApiError::internal)?;
+    let Some(found) = read.await.map_err(ApiError::internal)? else {
+        return Ok(Json(json!({ "sessions": [], "indexed": false })));
+    };
+    let ids: HashSet<String> = found.iter().map(|(id, ..)| id.clone()).collect();
+    let shown = sessions_by_id(&state, &headers, &ids, since_ms).await?;
     let similar: Vec<Value> = found
         .into_iter()
-        .map(|(source, title, text, distance)| {
+        .map(|(id, title, text, distance)| {
             json!({
-                "session": replays.get(&source).map(Session::json),
-                "sourceSessionId": source,
+                "session": shown.get(&id),
+                "sessionId": id,
                 "title": title,
                 "snippet": snippet(&text),
                 "score": score(distance),
             })
         })
         .collect();
-    Ok(Json(json!({ "sessions": similar })))
+    Ok(Json(json!({ "sessions": similar, "indexed": true })))
 }
 
 /// The Vector Index `name`, opened with the caller's own credentials.
@@ -345,11 +336,13 @@ async fn user_index(
         .map_err(unreadable)
 }
 
-/// The `limit` rows of `index` nearest `query`, with `columns`, distances and RowIDs.
+/// The `limit` rows of `index` that `filter` keeps nearest `query`, with `columns`, distances and
+/// RowIDs.
 async fn neighbors(
     index: &VectorIndex,
     query: Vec<f64>,
     limit: usize,
+    filter: Option<Expression>,
     columns: &[&str],
     exclude_row_ids: Vec<u64>,
 ) -> Result<RecordBatch> {
@@ -361,6 +354,7 @@ async fn neighbors(
                 limit: u32::try_from(limit)?,
                 columns: columns.clone(),
                 exclude_row_ids,
+                filter,
                 ..VectorSearchOptions::default()
             },
         )
@@ -381,41 +375,39 @@ fn vector(rows: &RecordBatch) -> Result<Vec<f64>> {
         .collect())
 }
 
-/// The newest top-level replay of each pool session in the last hour, by pool session ID.
-async fn latest_replays(
+/// What the summaries hold of the sessions `ids`, active since `since_ms`, by ID: from the
+/// backend's snapshot when it holds that window, or read with the caller's credentials.
+async fn sessions_by_id(
     state: &AppState,
     headers: &HeaderMap,
-) -> Result<HashMap<String, Session>, ApiError> {
-    let since_ms = chrono::Utc::now().timestamp_millis() - REPLAY_WINDOW_MS;
-    let all = match state.snapshot.sessions_since(since_ms) {
-        Some(all) => {
-            admit(state, headers, &[SESSIONS]).await?;
-            all
-        }
-        None => {
-            let table = user_table(state, headers, SESSIONS).await?;
-            sessions(&table, active_since(since_ms).map_err(ApiError::internal)?)
-                .await
-                .map_err(ApiError::internal)?
-        }
-    };
-    Ok(newest_by_source(all))
+    ids: &HashSet<String>,
+    since_ms: i64,
+) -> Result<serde_json::Map<String, Value>, ApiError> {
+    if ids.is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    if let Some(all) = state.snapshot.sessions_since(since_ms) {
+        admit(state, headers, &[SESSIONS]).await?;
+        return Ok(all
+            .into_iter()
+            .filter(|s| ids.contains(&s.id))
+            .map(|s| (s.id.clone(), s.json()))
+            .collect());
+    }
+    let table = user_table(state, headers, SESSIONS).await?;
+    by_id(&table, ids).await.map_err(ApiError::internal)
 }
 
-fn newest_by_source(all: Vec<Session>) -> HashMap<String, Session> {
-    let mut newest: HashMap<String, Session> = HashMap::new();
-    for session in all.into_iter().filter(|s| s.parent.is_none()) {
-        let Some(source) = session.source.clone() else {
-            continue;
-        };
-        match newest.get(&source) {
-            Some(held) if held.last_at >= session.last_at => {}
-            _ => {
-                newest.insert(source, session);
-            }
-        }
-    }
-    newest
+/// Rows observed at or after `since_ms`.
+fn observed_since(since_ms: i64) -> Result<Expression> {
+    expression(expr::gt_eq(
+        expr::col("observed_time"),
+        timestamp_literal(since_ms.saturating_mul(NS_PER_MS))?,
+    ))
+}
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
 }
 
 /// `text` with runs of whitespace as one space, lowercased: the same text however it was spaced.
@@ -442,29 +434,6 @@ fn score(distance: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn replay(id: &str, source: &str, last_at: i64, parent: Option<&str>) -> Session {
-        Session {
-            id: id.to_owned(),
-            source: Some(source.to_owned()),
-            last_at,
-            parent: parent.map(str::to_owned),
-            ..Session::default()
-        }
-    }
-
-    #[test]
-    fn a_pool_session_leads_to_its_newest_top_level_replay() {
-        let newest = newest_by_source(vec![
-            replay("a~p1", "a", 10, None),
-            replay("a~p2", "a", 30, None),
-            replay("a~p2:sub", "a", 40, Some("a~p2")),
-            replay("b~p1", "b", 20, None),
-        ]);
-        assert_eq!(newest["a"].id, "a~p2");
-        assert_eq!(newest["b"].id, "b~p1");
-        assert_eq!(newest.len(), 2);
-    }
 
     #[test]
     fn snippets_flatten_and_cut_long_text() {

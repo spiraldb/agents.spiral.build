@@ -9,14 +9,14 @@ use arrow_array::Array as _;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use futures::TryStreamExt as _;
-use serde_json::json;
+use serde_json::{Value, json};
 use spiral::emit::{Emit, SortKey, TopK};
 use spiral::resources::task::{
     RunTriggerRequest, TaskSpecId, TaskTrigger, TriggerAction, TriggerDefinition,
     TriggerPageRequest, TriggerSource, TriggerSourceInterval,
 };
 use spiral::scandal::ScandalConfig;
-use spiral::{BranchHead, Client, ClientBuilder, ScanOptions, Table};
+use spiral::{BranchHead, Client, ClientBuilder, ScanOptions, Table, VectorIndex};
 use uuid::Uuid;
 
 use crate::arrow_util::{column, read_all, row_ids};
@@ -27,18 +27,29 @@ use crate::log;
 pub const SOURCE: &str = "observations_by_arrival";
 /// The sessions the replay plays, which `build_pool.py` picks from `SOURCE`.
 pub const POOL: &str = "observations_pool";
-/// The table the replayer ingests into. The replay's three tables carry a generation suffix: a
+/// The table the replayer ingests into. The replay's live tables carry a generation suffix: a
 /// fresh start moves to new names and leaves the previous generation's tables in place.
 pub const LIVE: &str = "observations_live_v2";
 /// Per batch, second and kind of event, the events and tokens of `LIVE` (see `rollup`).
 pub const ACTIVITY: &str = "activity_rollup_v2";
 /// Per batch and session, what `LIVE` holds of each session (see `rollup`).
 pub const SESSIONS: &str = "session_rollup_v2";
+/// Per user prompt of `LIVE`, its embedding (see `vectors`).
+pub const PROMPT_VECTORS: &str = "prompt_vectors_v2";
+/// Per session of `LIVE`, the embedding of what it is about, from its first prompt on.
+pub const SESSION_VECTORS: &str = "session_vectors_v2";
+/// The Vector Indexes over the `embedding` of `PROMPT_VECTORS` and of `SESSION_VECTORS`.
+pub const PROMPT_VECTOR_INDEX: &str = "prompt_vector_search_v2";
+pub const SESSION_VECTOR_INDEX: &str = "session_vector_search_v2";
+/// The pool's embeddings, which `embed_pool.py` made once; the roller attaches them to the replay.
+pub const POOL_PROMPT_EMBEDDINGS: &str = "prompt_embeddings";
+pub const POOL_SESSION_EMBEDDINGS: &str = "session_embeddings";
 /// Folds append only to `main`.
 pub const BRANCH: &str = "main";
 
 pub const FOLD: (&str, u32) = ("spiral.table.fold", 1);
 pub const MAINTENANCE: (&str, u32) = ("spiral.table.maintenance", 2);
+pub const VECTOR_INDEX_REFRESH: (&str, u32) = ("spiral.vector_index.refresh", 2);
 /// The shortest interval an Automation takes.
 pub const MIN_INTERVAL_SECONDS: u32 = 60;
 /// The column a scan names for each row's stable row ID. Folds append rows in batch order, with
@@ -51,6 +62,10 @@ pub fn fold_name(table: &str) -> String {
 
 pub fn maintenance_name(table: &str) -> String {
     format!("Maintain {table}")
+}
+
+pub fn refresh_name(index: &str) -> String {
+    format!("Refresh {index}")
 }
 
 /// The Application's client acting as its installation, running Table operations on the ScanDAL
@@ -153,6 +168,46 @@ pub async fn create_automation(
     table: &Table,
     every: u32,
 ) -> Result<Uuid> {
+    let input = json!({
+        "readTarget": latest_on(head),
+        "tableResourceId": table.identity().resource_id.to_string(),
+    });
+    create_trigger(client, head, name, spec, input, every).await
+}
+
+/// An Automation that refreshes `index`, over `source`, from the latest version of `main` every
+/// `every` seconds, adding the rows that came since its last build; its trigger ID.
+pub async fn create_refresh_automation(
+    client: &Client,
+    head: &BranchHead,
+    name: &str,
+    index: &VectorIndex,
+    source: &Table,
+    every: u32,
+) -> Result<Uuid> {
+    let index_id = index.resource_id().to_string();
+    let input = json!({
+        "readTarget": latest_on(head),
+        "vectorIndexId": index_id,
+        "vectorIndexResourceId": index_id,
+        "sourceResourceId": source.identity().resource_id.to_string(),
+        "mode": "auto",
+    });
+    create_trigger(client, head, name, VECTOR_INDEX_REFRESH, input, every).await
+}
+
+fn latest_on(head: &BranchHead) -> Value {
+    json!({"type": "latestOnBranch", "branchId": head.branch_id().to_string()})
+}
+
+async fn create_trigger(
+    client: &Client,
+    head: &BranchHead,
+    name: &str,
+    spec: (&str, u32),
+    input: Value,
+    every: u32,
+) -> Result<Uuid> {
     let definition = TriggerDefinition {
         name: name.to_owned(),
         enabled: true,
@@ -165,10 +220,7 @@ pub async fn create_automation(
                 name: spec.0.to_owned(),
                 version: spec.1,
             },
-            input: json!({
-                "readTarget": {"type": "latestOnBranch", "branchId": head.branch_id().to_string()},
-                "tableResourceId": table.identity().resource_id.to_string(),
-            }),
+            input,
             options: None,
         },
     };
