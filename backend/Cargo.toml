@@ -13,12 +13,12 @@ path = "src/main.rs"
 [dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
-arrow-array = "59.2"
-arrow-buffer = "59.2"
-arrow-cast = "59.2"
-arrow-ord = "59.2"
-arrow-schema = "59.2"
-arrow-select = "59.2"
+arrow-array = "60.2"
+arrow-buffer = "60.2"
+arrow-cast = "60.2"
+arrow-ord = "60.2"
+arrow-schema = "60.2"
+arrow-select = "60.2"
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
@@ -35,7 +35,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 # `embedded` links libspiral, which `deploy/native-runtime.sh` prepares before the build.
-spiral-sdk = { version = "0.1.29", features = ["embedded"] }
+spiral-sdk = { version = "0.1.32", features = ["embedded"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time", "net"] }
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 url = "2"
