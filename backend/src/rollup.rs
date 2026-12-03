@@ -32,7 +32,6 @@ use spiral::{Client, ScanOptions, Table, expr};
 
 use crate::arrow_util::{batch_bytes, column, i64_values, read_all, strings};
 use crate::engine::{FoldStatus, json_object};
-use crate::insights::is_failure;
 use crate::log;
 use crate::outcomes::{brief, is_session_span};
 use crate::platform::{
@@ -522,13 +521,7 @@ async fn read_live(live: &Table, from: i64, to: i64) -> Result<(Rolled, RecordBa
     .into_iter()
     .map(|name| named(name, expr::col(name)))
     .collect::<Result<Vec<_>>>()?;
-    projection.push(named(
-        "failed",
-        expr::and(
-            expr::eq(expr::col("event_name"), expr::lit("tool_result")),
-            is_failure(),
-        ),
-    )?);
+    projection.push(named("failed", expr::col("tool_failed"))?);
     let rows = live.scan(ScanOptions {
         projection: Some(projection),
         filter: Some(expression(in_range())?),

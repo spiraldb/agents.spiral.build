@@ -70,12 +70,12 @@ and return JSON columns:
   the sessions active in a window, filtered, newest activity first, one page of 300 with their
   subagents, and each filter's values;
 - `GET /api/sessions/{id}/summary`: a session, its parent and its subagents, added up;
-- `GET /api/sessions/{id}/events?after=`: one session's rows, found through the bloom filter, and
-  the session's outcome once it has ended;
+- `GET /api/sessions/{id}/events?after=`: one session's rows, from its first event on, and the
+  session's outcome once it has ended. Every fold's file holds most live sessions, so the bound
+  on `observed_time` is what skips older files; the snapshot knows when each session began;
 - `GET /api/insights?since_ms=`: tool calls and failures per tool, Bash commands by kind, prompts
   by intent and pushback, and the most-touched files, for the rows observed since a time. The
-  scan reads SWE-chat's JSON fields with `spql.json.get` and counts groups, so only counts leave
-  ScanDAL;
+  scan counts groups of plain columns, so only counts leave ScanDAL;
 - `GET /api/search?q=&since_ms=`: the newest prompts and tool calls whose text contains `q`,
   matched by `spql.str.contains` in the scan.
 
@@ -140,10 +140,12 @@ that joined last at once; a higher one adds players that join then.
   row titled with the call's description, and tool calls and their results become `TOOL` and
   `tool_result` rows paired by `correlation_id`. The app lists subagents under their parents,
   draws their runs under the parent's ribbon lane and opens their steps under the `Task` call.
-- **JSON values get plain columns.** SWE-chat keeps token counts, the repo, the user's prompt and
-  the AI title in JSON text. The replayer copies the counts into `input_tokens` and
-  `output_tokens` where those are null, and the others into `repo_id`, `prompt_text` and
-  `ai_title`, so readers sum, filter and list plain columns. The JSON columns stay as they were.
+- **JSON values get plain columns.** SWE-chat keeps token counts, the repo, the user's prompt,
+  the AI title and the values Insights groups by in JSON text. The replayer copies the counts
+  into `input_tokens` and `output_tokens` where those are null, and the others into `repo_id`,
+  `prompt_text`, `ai_title`, `tool_failed`, `bash_category`, `prompt_intent`,
+  `prompt_pushback` and `file_path`, so readers sum, filter and group plain columns instead of
+  parsing JSON in every scan. The JSON columns stay as they were.
 
 Every 10 s the rows due by then form one batch, of at most `AGENT_TRACES_MAX_BATCH_ROWS` rows
 (20,000) and 100 MiB; a replay that has fallen behind takes batch after batch until it is

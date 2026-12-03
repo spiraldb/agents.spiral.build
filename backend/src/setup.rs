@@ -63,6 +63,15 @@ fn live_columns() -> Vec<Field> {
         Field::new("repo_id", DataType::Utf8, true),
         Field::new("prompt_text", DataType::Utf8, true),
         Field::new("ai_title", DataType::Utf8, true),
+        // Values readers would otherwise parse out of JSON in every scan: whether a tool result
+        // failed, `attributes.bash_category`, `prompt_intent` and `prompt_pushback`, and the
+        // `file_path` in a tool call's input. Older tables gain them nullable (see
+        // `add_live_columns`), so every one is nullable.
+        Field::new("tool_failed", DataType::Boolean, true),
+        Field::new("bash_category", DataType::Utf8, true),
+        Field::new("prompt_intent", DataType::Utf8, true),
+        Field::new("prompt_pushback", DataType::Utf8, true),
+        Field::new("file_path", DataType::Utf8, true),
     ]
 }
 
@@ -99,8 +108,7 @@ async fn create_table(client: &Client, platform: &Platform) -> Result<()> {
     let project = client.project(project_id)?;
     let head = main_head(client, project_id).await?;
     if has_table(&head, LIVE).await? {
-        log!("kept {LIVE}");
-        return Ok(());
+        return add_live_columns(client, project_id).await;
     }
     let source = head.table(SOURCE).await.context(SOURCE)?.schema().await?;
     let mut fields: Vec<Field> = source.fields().iter().map(|f| f.as_ref().clone()).collect();
@@ -108,6 +116,55 @@ async fn create_table(client: &Client, platform: &Platform) -> Result<()> {
     let schema = Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));
     create_empty(client, &project, project_id, LIVE, schema).await?;
     order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
+}
+
+/// How often adding columns to `LIVE` starts again when a fold published first.
+const ALTER_ATTEMPTS: u32 = 10;
+
+/// Add the live columns an older `LIVE` lacks, at its end; rows written before hold nulls in them.
+/// The replayer must not write a column before the table has it, as a fold rejects the segment.
+async fn add_live_columns(client: &Client, project_id: &str) -> Result<()> {
+    for attempt in 1..=ALTER_ATTEMPTS {
+        let head = main_head(client, project_id).await?;
+        let table = head.table(LIVE).await?;
+        let schema = table.schema().await?;
+        let missing: Vec<Field> = live_columns()
+            .into_iter()
+            .filter(|field| schema.field_with_name(field.name()).is_err())
+            .collect();
+        if missing.is_empty() {
+            log!("kept {LIVE}");
+            return Ok(());
+        }
+        let names: Vec<String> = missing.iter().map(|f| f.name().clone()).collect();
+        let changes: Vec<SchemaChange> = missing
+            .into_iter()
+            .map(|field| SchemaChange::AddColumn {
+                field: Arc::new(field),
+                after: None,
+            })
+            .collect();
+        let altered = table.alter_schema(changes).await?;
+        let mut commit = head
+            .commit()
+            .message(format!("Add {} to {LIVE}", names.join(", ")));
+        commit.update_table(&altered)?;
+        match commit.publish().await {
+            Ok(published) => {
+                log!(
+                    "added {} to {LIVE} in commit {}",
+                    names.join(", "),
+                    published.commit_id().0
+                );
+                return Ok(());
+            }
+            Err(error) if attempt < ALTER_ATTEMPTS => {
+                log!("adding columns to {LIVE} starts again: {error}");
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    bail!("could not add columns to {LIVE}")
 }
 
 /// Create each rollup and vector table, empty, sorted and with its lookup column's bloom filter,

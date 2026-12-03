@@ -297,6 +297,11 @@ impl Snapshot {
         )
     }
 
+    /// When session `id`'s first event came, in ns, when the snapshot holds every row of it.
+    pub fn first_event_at(&self, id: &str) -> Option<i64> {
+        Some(self.sessions.read().as_ref()?.whole(id)?.first_at)
+    }
+
     /// Session `id`, its parent and its subagents, when the snapshot holds every row of each.
     pub fn family(&self, id: &str) -> Option<Family> {
         if !self.is_current() {

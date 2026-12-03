@@ -43,19 +43,6 @@ pub(crate) fn since(since_ms: i64) -> Result<Expr> {
     ))
 }
 
-/// A top-level member of the JSON text in `column`, as text; null when the text is not JSON.
-fn json_member(json: Expr, key: &str) -> Expr {
-    expr::call(
-        "spql.json.get",
-        vec![json, expr::lit(key), expr::lit("coerce")],
-    )
-}
-
-/// The JSON text SWE-chat wraps a payload in, `{"content": ...}`, unwrapped.
-fn payload(column: &str) -> Expr {
-    json_member(expr::col(column), "content")
-}
-
 pub(crate) fn all(terms: impl IntoIterator<Item = Expr>) -> Expr {
     expr::and_collect(terms).expect("at least one term")
 }
@@ -108,18 +95,12 @@ pub(crate) fn counts() -> [Count; 5] {
             groups: vec![("name", expr::col("name"))],
         },
         Count {
-            filter: all([
-                expr::eq(expr::col("event_name"), expr::lit("tool_result")),
-                is_failure(),
-            ]),
+            filter: expr::eq(expr::col("tool_failed"), expr::lit(true)),
             groups: vec![("name", expr::col("name"))],
         },
         Count {
             filter: all([is_tool(), named_tool("Bash")]),
-            groups: vec![(
-                "category",
-                json_member(expr::col("attributes"), "bash_category"),
-            )],
+            groups: vec![("category", expr::col("bash_category"))],
         },
         Count {
             filter: all([
@@ -127,14 +108,8 @@ pub(crate) fn counts() -> [Count; 5] {
                 expr::is_null(expr::col("parent_session_id")),
             ]),
             groups: vec![
-                (
-                    "intent",
-                    json_member(expr::col("attributes"), "prompt_intent"),
-                ),
-                (
-                    "pushback",
-                    json_member(expr::col("attributes"), "prompt_pushback"),
-                ),
+                ("intent", expr::col("prompt_intent")),
+                ("pushback", expr::col("prompt_pushback")),
             ],
         },
         Count {
@@ -147,7 +122,7 @@ pub(crate) fn counts() -> [Count; 5] {
             ]),
             groups: vec![
                 ("repo", expr::col("repo_id")),
-                ("file", json_member(payload("input"), "file_path")),
+                ("file", expr::col("file_path")),
                 ("tool", expr::col("name")),
             ],
         },
@@ -186,21 +161,6 @@ pub(crate) fn counted(batch: &arrow_array::RecordBatch, names: &[&str]) -> Resul
             (values, counts[i].unwrap_or(0))
         })
         .collect())
-}
-
-/// Whether a tool result reports a failure: a tool error, or a command's nonzero exit code.
-pub(crate) fn is_failure() -> Expr {
-    let output = payload("output");
-    expr::or(
-        expr::call(
-            "spql.str.starts_with",
-            vec![output.clone(), expr::lit("<tool_use_error>")],
-        ),
-        expr::call(
-            "spql.str.contains",
-            vec![output, expr::lit("^Exit code [1-9]"), expr::lit(true)],
-        ),
-    )
 }
 
 /// What agents did in a window: tool calls and failures per tool, Bash commands by category,

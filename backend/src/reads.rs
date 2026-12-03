@@ -253,8 +253,28 @@ pub(crate) async fn user_table(
         .map_err(|_| ApiError::new(404, format!("{name} is not readable")))
 }
 
-/// One session's rows after row ID `after`; the bloom filter on `session_id` lets the scan skip
-/// every file without the session.
+/// How long before a session's first event in the rollups its rows may start: the roller resumes
+/// after the newest fold when it restarts, so a session that started in that gap shows a later
+/// first event there than in `events`.
+const ROLLUP_GAP_NS: i64 = 10 * 60 * 1_000_000_000;
+
+/// The rows of session `session_id`, at or after `since_ns` when it is known. Every file of a fold
+/// holds most live sessions, so neither statistics nor the bloom filter on `session_id` skip the
+/// files of the session's own lifetime; the time bound skips every older fold's, and lets the scan
+/// leave their manifests unopened.
+pub(crate) fn in_session(session_id: &str, since_ns: Option<i64>) -> Result<Expr> {
+    let session = expr::eq(expr::col("session_id"), expr::lit(session_id));
+    Ok(match since_ns {
+        Some(ns) => expr::and(
+            session,
+            expr::gt_eq(expr::col("observed_time"), timestamp_literal(ns)?),
+        ),
+        None => session,
+    })
+}
+
+/// One session's rows after row ID `after`, bounded by the session's first event when the
+/// snapshot holds it.
 pub async fn session_events(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -263,6 +283,10 @@ pub async fn session_events(
 ) -> Result<Json<Value>, ApiError> {
     let after = query_int(&query, "after", -1)?;
     let table = user_table(&state, &headers, LIVE).await?;
+    let since_ns = state
+        .snapshot
+        .first_event_at(&session_id)
+        .map(|ns| ns - ROLLUP_GAP_NS);
     let read = async {
         let scan = table
             .scan(ScanOptions {
@@ -280,10 +304,7 @@ pub async fn session_events(
                     .map(str::to_owned)
                     .to_vec(),
                 ),
-                filter: Some(expression(expr::eq(
-                    expr::col("session_id"),
-                    expr::lit(session_id.as_str()),
-                ))?),
+                filter: Some(expression(in_session(&session_id, since_ns)?)?),
                 row_ids: row_ids((after + 1).max(0) as u64..u64::MAX),
                 row_id_column: Some(ROW_ID.to_owned()),
                 ..ScanOptions::default()
@@ -291,7 +312,11 @@ pub async fn session_events(
             .await?;
         let (rows, outcome) = tokio::try_join!(
             read_all(scan),
-            session_outcome(&table, &session_id, (after + 1).max(0) as u64..u64::MAX),
+            session_outcome(
+                &table,
+                in_session(&session_id, since_ns)?,
+                (after + 1).max(0) as u64..u64::MAX
+            ),
         )?;
         let ids = arrow_cast::cast(column(&rows, ROW_ID)?, &DataType::UInt64)?;
         let through = arrow_arith_max(ids.as_primitive::<UInt64Type>());

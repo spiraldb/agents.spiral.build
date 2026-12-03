@@ -10,7 +10,8 @@ use std::ops::Range;
 use anyhow::{Result, anyhow};
 use arrow_array::Array;
 use serde_json::{Map, Value, json};
-use spiral::{Expression, ScanOptions, Table, expr};
+use spiral::expr::{self, Expr};
+use spiral::{Expression, ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
 use crate::engine::json_object;
@@ -89,19 +90,16 @@ pub fn outcome(attributes: &Map<String, Value>, ended_at_ms: Option<i64>) -> Val
     })
 }
 
-/// The outcome of session `session_id` if it ended in `rows`.
+/// The outcome of the session that `session` selects, if it ended in `rows`.
 pub async fn session_outcome(
     table: &Table,
-    session_id: &str,
+    session: Expr,
     rows: Range<u64>,
 ) -> Result<Option<Value>> {
     let scan = table
         .scan(ScanOptions {
             columns: Some(["observed_time", "attributes"].map(str::to_owned).to_vec()),
-            filter: Some(expression(expr::and(
-                expr::eq(expr::col("session_id"), expr::lit(session_id)),
-                is_session_span(),
-            ))?),
+            filter: Some(expression(expr::and(session, is_session_span()))?),
             row_ids: row_ids(rows),
             ..ScanOptions::default()
         })
