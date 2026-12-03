@@ -22,7 +22,7 @@ pub async fn status(client: &Client, project: &str) -> Result<Integrity> {
     let table = main_head(client, project).await?.table(LIVE).await?;
     let scan = table
         .scan(ScanOptions {
-            columns: Some(vec!["batch_seq".to_owned(), "id".to_owned()]),
+            columns: Some(vec!["batch_seq".to_owned(), "event_id".to_owned()]),
             ..ScanOptions::default()
         })
         .await?;
@@ -53,7 +53,7 @@ pub async fn status(client: &Client, project: &str) -> Result<Integrity> {
         .flatten()
         .collect();
     let newest = batches.iter().copied().max().unwrap_or(-1);
-    let ids = strings(column(&rows, "id")?.as_ref())?;
+    let ids = strings(column(&rows, "event_id")?.as_ref())?;
     // Distinct non-null IDs, as `pc.count_distinct` counts them.
     let distinct: HashSet<&str> = ids.iter().flatten().collect();
     let repeated = rows.num_rows() - distinct.len();

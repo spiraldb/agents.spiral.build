@@ -292,14 +292,18 @@ pub async fn session_events(
             .scan(ScanOptions {
                 columns: Some(
                     [
-                        "session_seq",
-                        "start_time",
-                        "type",
-                        "name",
-                        "correlation_id",
-                        "provided_model_name",
-                        "input",
-                        "output",
+                        "sequence",
+                        "event_time",
+                        "kind",
+                        "event_name",
+                        "tool_name",
+                        "tool_call_id",
+                        "tool_failed",
+                        "model",
+                        "prompt_text",
+                        "response_text",
+                        "tool_input",
+                        "tool_output",
                     ]
                     .map(str::to_owned)
                     .to_vec(),

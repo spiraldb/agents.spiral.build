@@ -32,6 +32,7 @@ use spiral::{Client, ScanOptions, Table, expr};
 
 use crate::arrow_util::{batch_bytes, column, i64_values, read_all, strings};
 use crate::engine::{FoldStatus, json_object};
+use crate::events::{PROMPT, RESPONSE, THINKING, TOOL_CALL, TOOL_RESULT};
 use crate::log;
 use crate::outcomes::{brief, is_session_span};
 use crate::platform::{
@@ -101,23 +102,15 @@ impl Kind {
         }
     }
 
-    fn of(
-        event_type: Option<&str>,
-        name: Option<&str>,
-        event_name: Option<&str>,
-        failed: bool,
-    ) -> Self {
-        if event_type == Some("TOOL") {
-            Self::Tool
-        } else if event_name == Some("tool_result") {
-            if failed { Self::Error } else { Self::Result }
-        } else {
-            match name {
-                Some("user_prompt") => Self::Prompt,
-                Some("assistant_thinking" | "other:codex_reasoning_block") => Self::Thinking,
-                Some("assistant_response") => Self::Reply,
-                _ => Self::Other,
-            }
+    fn of(kind: Option<&str>, failed: bool) -> Self {
+        match kind {
+            Some(TOOL_CALL) => Self::Tool,
+            Some(TOOL_RESULT) if failed => Self::Error,
+            Some(TOOL_RESULT) => Self::Result,
+            Some(PROMPT) => Self::Prompt,
+            Some(THINKING) => Self::Thinking,
+            Some(RESPONSE) => Self::Reply,
+            _ => Self::Other,
         }
     }
 }
@@ -306,22 +299,16 @@ fn roll(
     let get = |name: &str| strings(column(rows, name)?.as_ref());
     let batches = i64_values(column(rows, "batch_seq")?.as_ref())?;
     let sessions = get("session_id")?;
-    let (parents, sources, scopes, services, models, repos, users) = (
+    let (parents, sources, agent_types, agents, models, repos, users) = (
         get("parent_session_id")?,
         get("source_session_id")?,
-        get("scope_name")?,
-        get("service_name")?,
-        get("provided_model_name")?,
-        get("repo_id")?,
+        get("agent_type")?,
+        get("agent")?,
+        get("model")?,
+        get("repo")?,
         get("user_id")?,
     );
-    let (types, names, event_names, prompts, titles) = (
-        get("type")?,
-        get("name")?,
-        get("event_name")?,
-        get("prompt_text")?,
-        get("ai_title")?,
-    );
+    let (kinds, prompts, titles) = (get("kind")?, get("prompt_text")?, get("ai_title")?);
     let observed = i64_values(column(rows, "observed_time")?.as_ref())?;
     let input_tokens = i64_values(column(rows, "input_tokens")?.as_ref())?;
     let output_tokens = i64_values(column(rows, "output_tokens")?.as_ref())?;
@@ -334,12 +321,7 @@ fn roll(
         else {
             continue;
         };
-        let kind = Kind::of(
-            value(&types, i),
-            value(&names, i),
-            value(&event_names, i),
-            failed.is_valid(i) && failed.value(i),
-        );
+        let kind = Kind::of(value(&kinds, i), failed.is_valid(i) && failed.value(i));
         let tokens_in = input_tokens[i].unwrap_or(0);
         let tokens_out = output_tokens[i].unwrap_or(0);
         let second = at.div_euclid(1_000_000_000) * 1_000_000_000;
@@ -356,9 +338,9 @@ fn roll(
             });
         keep_max(&mut s.parent_session_id, value(&parents, i));
         keep_max(&mut s.source_session_id, value(&sources, i));
-        keep_max(&mut s.agent_type, value(&scopes, i));
+        keep_max(&mut s.agent_type, value(&agent_types, i));
         // A session's rows name one harness, or "unknown", which sorts after every name.
-        keep_min(&mut s.harness, value(&services, i));
+        keep_min(&mut s.harness, value(&agents, i));
         keep_max(&mut s.model, value(&models, i));
         keep_max(&mut s.repo_id, value(&repos, i));
         keep_max(&mut s.user_id, value(&users, i));
@@ -503,20 +485,18 @@ async fn read_live(live: &Table, from: i64, to: i64) -> Result<(Rolled, RecordBa
         "session_id",
         "parent_session_id",
         "source_session_id",
-        "scope_name",
-        "service_name",
-        "provided_model_name",
-        "repo_id",
+        "agent_type",
+        "agent",
+        "model",
+        "repo",
         "user_id",
         "observed_time",
-        "type",
-        "name",
-        "event_name",
+        "kind",
         "input_tokens",
         "output_tokens",
         "prompt_text",
         "ai_title",
-        "session_seq",
+        "sequence",
     ]
     .into_iter()
     .map(|name| named(name, expr::col(name)))
@@ -729,39 +709,13 @@ mod tests {
 
     #[test]
     fn events_are_kinds_of_work() {
-        assert_eq!(
-            Kind::of(Some("TOOL"), Some("Bash"), Some("tool_use"), false),
-            Kind::Tool
-        );
-        assert_eq!(
-            Kind::of(Some("EVENT"), Some("Bash"), Some("tool_result"), false),
-            Kind::Result
-        );
-        assert_eq!(
-            Kind::of(Some("EVENT"), Some("Bash"), Some("tool_result"), true),
-            Kind::Error
-        );
-        assert_eq!(
-            Kind::of(
-                Some("EVENT"),
-                Some("user_prompt"),
-                Some("user_prompt"),
-                false
-            ),
-            Kind::Prompt
-        );
-        assert_eq!(
-            Kind::of(Some("EVENT"), Some("assistant_thinking"), None, false),
-            Kind::Thinking
-        );
-        assert_eq!(
-            Kind::of(Some("EVENT"), Some("assistant_response"), None, false),
-            Kind::Reply
-        );
-        assert_eq!(
-            Kind::of(Some("EVENT"), Some("progress"), Some("progress"), false),
-            Kind::Other
-        );
+        assert_eq!(Kind::of(Some(TOOL_CALL), false), Kind::Tool);
+        assert_eq!(Kind::of(Some(TOOL_RESULT), false), Kind::Result);
+        assert_eq!(Kind::of(Some(TOOL_RESULT), true), Kind::Error);
+        assert_eq!(Kind::of(Some(PROMPT), false), Kind::Prompt);
+        assert_eq!(Kind::of(Some(THINKING), false), Kind::Thinking);
+        assert_eq!(Kind::of(Some(RESPONSE), false), Kind::Reply);
+        assert_eq!(Kind::of(Some("other"), false), Kind::Other);
     }
 
     #[test]
@@ -784,8 +738,8 @@ mod tests {
         assert!(!is_boilerplate("<local-command->x"));
     }
 
-    /// A live row: batch, session, observed time, type, name and event name, prompt, failed.
-    type Event<'a> = (i64, &'a str, i64, &'a str, &'a str, Option<&'a str>, bool);
+    /// A live row: batch, session, observed time, kind, prompt, failed.
+    type Event<'a> = (i64, &'a str, i64, &'a str, Option<&'a str>, bool);
 
     fn rows(events: &[Event<'_>]) -> RecordBatch {
         let strings = |f: &dyn Fn(&Event<'_>) -> Option<String>| -> ArrayRef {
@@ -800,10 +754,10 @@ mod tests {
             ("session_id", strings(&|e| Some(e.1.to_owned()))),
             ("parent_session_id", strings(&none)),
             ("source_session_id", strings(&none)),
-            ("scope_name", strings(&none)),
-            ("service_name", strings(&|_| Some("claude-code".to_owned()))),
-            ("provided_model_name", strings(&none)),
-            ("repo_id", strings(&none)),
+            ("agent_type", strings(&none)),
+            ("agent", strings(&|_| Some("claude_code".to_owned()))),
+            ("model", strings(&none)),
+            ("repo", strings(&none)),
             ("user_id", strings(&none)),
             (
                 "observed_time",
@@ -811,9 +765,7 @@ mod tests {
                     events.iter().map(|e| e.2),
                 )),
             ),
-            ("type", strings(&|e| Some(e.3.to_owned()))),
-            ("name", strings(&|e| Some(e.4.to_owned()))),
-            ("event_name", strings(&|e| Some(e.4.to_owned()))),
+            ("kind", strings(&|e| Some(e.3.to_owned()))),
             (
                 "input_tokens",
                 Arc::new(Int64Array::from_iter_values(events.iter().map(|_| 1))),
@@ -822,11 +774,11 @@ mod tests {
                 "output_tokens",
                 Arc::new(Int64Array::from_iter_values(events.iter().map(|_| 2))),
             ),
-            ("prompt_text", strings(&|e| e.5.map(str::to_owned))),
+            ("prompt_text", strings(&|e| e.4.map(str::to_owned))),
             ("ai_title", strings(&none)),
             (
                 "failed",
-                Arc::new(events.iter().map(|e| Some(e.6)).collect::<BooleanArray>()),
+                Arc::new(events.iter().map(|e| Some(e.5)).collect::<BooleanArray>()),
             ),
         ];
         RecordBatch::try_from_iter(columns).unwrap()
@@ -836,28 +788,12 @@ mod tests {
     fn rollups_count_each_batch_second_and_session() {
         const S: i64 = 1_000_000_000;
         let rows = rows(&[
-            (
-                1,
-                "a",
-                10 * S,
-                "EVENT",
-                "user_prompt",
-                Some("<system-reminder>x"),
-                false,
-            ),
-            (
-                1,
-                "a",
-                10 * S + 1,
-                "EVENT",
-                "user_prompt",
-                Some("Fix the build"),
-                false,
-            ),
-            (1, "a", 11 * S, "TOOL", "Bash", None, false),
-            (1, "a", 12 * S, "EVENT", "progress", None, false),
-            (1, "b", 12 * S, "EVENT", "tool_result", None, true),
-            (2, "a", 21 * S, "EVENT", "assistant_response", None, false),
+            (1, "a", 10 * S, PROMPT, Some("<system-reminder>x"), false),
+            (1, "a", 10 * S + 1, PROMPT, Some("Fix the build"), false),
+            (1, "a", 11 * S, TOOL_CALL, None, false),
+            (1, "a", 12 * S, "other", None, false),
+            (1, "b", 12 * S, TOOL_RESULT, None, true),
+            (2, "a", 21 * S, RESPONSE, None, false),
         ]);
         let attributes = json_object(Some(r#"{"session_success": 70}"#));
         let ended = HashMap::from([("b".to_owned(), (12 * S, attributes))]);

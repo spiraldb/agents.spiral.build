@@ -20,7 +20,7 @@ use spiral::expr::{self, Expr};
 use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
-use crate::engine::content;
+use crate::events::{PROMPT, TOOL_CALL};
 use crate::platform::{LIVE, SESSIONS};
 use crate::reads::{expression, named, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
@@ -87,16 +87,16 @@ pub(crate) struct Count {
 /// category, top-level prompts by intent and pushback, and file reads and changes by repository,
 /// file and tool.
 pub(crate) fn counts() -> [Count; 5] {
-    let is_tool = || expr::eq(expr::col("type"), expr::lit("TOOL"));
-    let named_tool = |name: &str| expr::eq(expr::col("name"), expr::lit(name));
+    let is_tool = || expr::eq(expr::col("kind"), expr::lit(TOOL_CALL));
+    let named_tool = |name: &str| expr::eq(expr::col("tool_name"), expr::lit(name));
     [
         Count {
             filter: is_tool(),
-            groups: vec![("name", expr::col("name"))],
+            groups: vec![("name", expr::col("tool_name"))],
         },
         Count {
             filter: expr::eq(expr::col("tool_failed"), expr::lit(true)),
-            groups: vec![("name", expr::col("name"))],
+            groups: vec![("name", expr::col("tool_name"))],
         },
         Count {
             filter: all([is_tool(), named_tool("Bash")]),
@@ -104,7 +104,7 @@ pub(crate) fn counts() -> [Count; 5] {
         },
         Count {
             filter: all([
-                named_tool("user_prompt"),
+                expr::eq(expr::col("kind"), expr::lit(PROMPT)),
                 expr::is_null(expr::col("parent_session_id")),
             ]),
             groups: vec![
@@ -121,9 +121,9 @@ pub(crate) fn counts() -> [Count; 5] {
                 ),
             ]),
             groups: vec![
-                ("repo", expr::col("repo_id")),
+                ("repo", expr::col("repo")),
                 ("file", expr::col("file_path")),
-                ("tool", expr::col("name")),
+                ("tool", expr::col("tool_name")),
             ],
         },
     ]
@@ -372,12 +372,12 @@ pub async fn search(
             since(since_ms)?,
             expr::or(
                 all([
-                    expr::eq(expr::col("name"), expr::lit("user_prompt")),
+                    expr::eq(expr::col("kind"), expr::lit(PROMPT)),
                     contains("prompt_text"),
                 ]),
                 all([
-                    expr::eq(expr::col("type"), expr::lit("TOOL")),
-                    contains("input"),
+                    expr::eq(expr::col("kind"), expr::lit(TOOL_CALL)),
+                    contains("tool_input"),
                 ]),
             ),
         ]);
@@ -387,10 +387,9 @@ pub async fn search(
                     [
                         "session_id",
                         "observed_time",
-                        "type",
-                        "name",
+                        "tool_name",
                         "prompt_text",
-                        "input",
+                        "tool_input",
                     ]
                     .map(str::to_owned)
                     .to_vec(),
@@ -410,24 +409,23 @@ pub async fn search(
         let rows = read_all(scan).await?;
         let sessions = strings(column(&rows, "session_id")?.as_ref())?;
         let times = i64_values(column(&rows, "observed_time")?.as_ref())?;
-        let names = strings(column(&rows, "name")?.as_ref())?;
+        let tools = strings(column(&rows, "tool_name")?.as_ref())?;
         let prompts = strings(column(&rows, "prompt_text")?.as_ref())?;
-        let inputs = strings(column(&rows, "input")?.as_ref())?;
+        let inputs = strings(column(&rows, "tool_input")?.as_ref())?;
         let mut matches: Vec<(i64, Value)> = (0..rows.num_rows())
             .map(|i| {
                 let text = if prompts.is_valid(i) {
                     prompts.value(i).to_owned()
+                } else if inputs.is_valid(i) {
+                    readable(inputs.value(i))
                 } else {
-                    readable(
-                        &content(inputs.is_valid(i).then(|| inputs.value(i)))
-                            .unwrap_or_else(|| inputs.value(i).to_owned()),
-                    )
+                    String::new()
                 };
                 let at = times[i].map_or(0, |ns| ns / 1_000_000);
                 let found = json!({
                     "sessionId": sessions.is_valid(i).then(|| sessions.value(i)),
                     "at": at,
-                    "name": names.is_valid(i).then(|| names.value(i)),
+                    "name": if tools.is_valid(i) { tools.value(i) } else { "prompt" },
                     "snippet": snippet(&text, &q),
                 });
                 (at, found)

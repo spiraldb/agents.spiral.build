@@ -20,6 +20,7 @@ use arrow_select::take::take;
 use spiral::{Client, ScanOptions};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
+use crate::events::PROMPT;
 use crate::platform::{
     BRANCH, POOL_PROMPT_EMBEDDINGS, POOL_SESSION_EMBEDDINGS, PROMPT_VECTORS, SESSION_VECTORS,
 };
@@ -33,7 +34,7 @@ const PROMPT_COLUMNS: [&str; 7] = [
     "session_id",
     "parent_session_id",
     "source_session_id",
-    "session_seq",
+    "sequence",
     "observed_time",
     "prompt_text",
 ];
@@ -56,7 +57,7 @@ pub fn prompt_vectors_schema() -> SchemaRef {
         text("session_id"),
         text("parent_session_id"),
         text("source_session_id"),
-        Field::new("session_seq", DataType::Int64, true),
+        Field::new("sequence", DataType::Int64, true),
         Field::new("observed_time", time_type(), true),
         text("text"),
         Field::new("embedding", embedding_type(), false),
@@ -103,10 +104,10 @@ pub fn tables() -> [(
 /// The user prompts among `rows`, which the roller read from the live table, with the columns
 /// their vector rows copy.
 pub fn prompts_of(rows: &RecordBatch) -> Result<RecordBatch> {
-    let names = strings(column(rows, "name")?.as_ref())?;
+    let kinds = strings(column(rows, "kind")?.as_ref())?;
     let texts = strings(column(rows, "prompt_text")?.as_ref())?;
     let keep: BooleanArray = (0..rows.num_rows())
-        .map(|i| Some(names.is_valid(i) && names.value(i) == "user_prompt" && texts.is_valid(i)))
+        .map(|i| Some(kinds.is_valid(i) && kinds.value(i) == PROMPT && texts.is_valid(i)))
         .collect();
     let schema = rows.schema();
     let indices = PROMPT_COLUMNS
@@ -202,7 +203,7 @@ impl PoolVectors {
     pub fn rows(&self, prompts: &RecordBatch) -> Result<(RecordBatch, RecordBatch)> {
         let sources = strings(column(prompts, "source_session_id")?.as_ref())?;
         let parents = strings(column(prompts, "parent_session_id")?.as_ref())?;
-        let seqs = i64_values(column(prompts, "session_seq")?.as_ref())?;
+        let seqs = i64_values(column(prompts, "sequence")?.as_ref())?;
         let (mut prompt_at, mut prompt_from) = (Vec::new(), Vec::new());
         let (mut session_at, mut session_from) = (Vec::new(), Vec::new());
         for (i, seq) in seqs.into_iter().enumerate() {
@@ -243,7 +244,7 @@ impl PoolVectors {
                 live("session_id", &prompt_at)?,
                 live("parent_session_id", &prompt_at)?,
                 live("source_session_id", &prompt_at)?,
-                live("session_seq", &prompt_at)?,
+                live("sequence", &prompt_at)?,
                 live("observed_time", &prompt_at)?,
                 live("prompt_text", &prompt_at)?,
                 take(self.prompts.as_ref(), &UInt32Array::from(prompt_from), None)?,
@@ -338,7 +339,7 @@ mod tests {
                 Arc::new(StringArray::from(vec!["s"; n])),
             ),
             (
-                "session_seq",
+                "sequence",
                 Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.2))),
             ),
             (

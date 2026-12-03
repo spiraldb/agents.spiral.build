@@ -20,18 +20,18 @@ const RECORD_MS = 10 * 60_000;
 /** As the backend: sessions the lanes follow, and how long a quiet one keeps its lane. */
 const FOLLOWED = 14;
 const FOLLOW_QUIET_MS = 2 * 60_000;
-/** How each kind of event looks in `events`, as the lanes read it. */
-const EVENT_FIELDS: Record<Kind, { type: string; name: string; turn?: string }> = {
-  prompt: { type: "EVENT", name: "user_prompt" },
-  thinking: { type: "EVENT", name: "assistant_thinking" },
-  reply: { type: "EVENT", name: "assistant_response" },
-  tool: { type: "TOOL", name: "Bash", turn: "tool_use" },
-  result: { type: "EVENT", name: "Bash", turn: "tool_result" },
-  error: { type: "EVENT", name: "Bash", turn: "tool_result" },
-  other: { type: "EVENT", name: "progress", turn: "progress" },
+/** The `events.kind` each kind of activity the simulation plays records, as the lanes read it. */
+const EVENT_KINDS: Record<Kind, string> = {
+  prompt: "prompt",
+  thinking: "thinking",
+  reply: "response",
+  tool: "tool_call",
+  result: "tool_result",
+  error: "tool_result",
+  other: "other",
 };
 const MIX: Record<Kind, number> ={ prompt: 0.02, thinking: 0.15, reply: 0.2, tool: 0.28, result: 0.28, error: 0.02, other: 0.05 };
-const HARNESSES = ["Claude Code", "Codex"];
+const HARNESSES = ["claude_code", "codex"];
 const MODELS = ["claude-sonnet-4-5", "claude-opus-4-1", "gpt-5-codex"];
 const REPOS = ["spiraldb/spiraldb", "vortex-data/vortex", "apache/datafusion", "pola-rs/polars", "astral-sh/uv"];
 const PROMPTS = [
@@ -251,16 +251,13 @@ class Simulation {
       else this.recorded.set(id, events.filter((e) => e.at >= now - 60 * 60_000));
     }
     const shown = this.followedIds.flatMap((id) => this.recorded.get(id) ?? []).filter((e) => e.at >= since && e.at <= now - FOLD_LAG_MS);
-    const fields = shown.map((e) => EVENT_FIELDS[e.kind]);
     return {
       ids: this.followedIds,
       events: {
         _row_id: shown.map((e) => e.rowId),
         session_id: shown.map((e) => e.sessionId),
         observed_time: shown.map((e) => Math.round(e.at)),
-        type: fields.map((f) => f.type),
-        name: fields.map((f) => f.name),
-        event_name: fields.map((f) => f.turn ?? null),
+        kind: shown.map((e) => EVENT_KINDS[e.kind]),
       },
     };
   }

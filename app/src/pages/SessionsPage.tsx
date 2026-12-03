@@ -10,7 +10,7 @@ import { RANGES } from "../components/TimeControls.tsx";
 import { useNow } from "../data/live.tsx";
 import { fromWire, type Session, type WireSession } from "../data/liveStore.ts";
 import { pollLoop } from "../data/poll.ts";
-import { ago, compact, duration, harnessKey, modelName, repoName } from "../format.ts";
+import { agentName, ago, compact, duration, harnessKey, modelName, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
 
@@ -162,7 +162,7 @@ export function SessionsPage() {
             size="sm"
             value={agent}
             onValueChange={(value) => setParam("agent", value)}
-            options={[{ value: "", label: "All agents" }, ...agents.map(([value]) => ({ value, label: value }))]}
+            options={[{ value: "", label: "All agents" }, ...agents.map(([value]) => ({ value, label: agentName(value) }))]}
           />
         </div>
         <div className="at-toolbar" role="group" aria-label="Filters">
@@ -301,7 +301,7 @@ export function SessionsPage() {
 function SessionCells({ session: s, now }: { session: Session; now: number }) {
   return (
     <>
-      <td><span className={`at-agent at-harness-${harnessKey(s.harness)}`}><span className="at-swatch" aria-hidden="true" />{s.harness ?? "Unknown"}</span></td>
+      <td><span className={`at-agent at-harness-${harnessKey(s.harness)}`}><span className="at-swatch" aria-hidden="true" />{agentName(s.harness)}</span></td>
       <td className="at-mono" title={s.model}><Value text={modelName(s.model)} /></td>
       <td className="at-mono at-repo"><Value text={repoName(s.repo)} /></td>
       <td className="is-num">{s.outcome?.success !== undefined ? <SuccessScore score={s.outcome.success} /> : <span className="at-empty">—</span>}</td>

@@ -21,7 +21,7 @@ import {
 } from "../data/sessionEvents.ts";
 import { OutcomeCard } from "../components/Outcome.tsx";
 import { similarSessions, type SimilarSession } from "../data/insights.ts";
-import { ago, compact, duration, harnessKey, repoName } from "../format.ts";
+import { agentName, ago, compact, duration, harnessKey, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
 
@@ -154,7 +154,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
           </div>
         )}
         {session.parentId && <div><dt>Type</dt><dd><SubagentTag session={session} /></dd></div>}
-        <div><dt>Agent</dt><dd><span className={`at-agent at-harness-${harnessKey(session.harness)}`}><span className="at-swatch" aria-hidden="true" />{session.harness ?? "Unknown"}</span></dd></div>
+        <div><dt>Agent</dt><dd><span className={`at-agent at-harness-${harnessKey(session.harness)}`}><span className="at-swatch" aria-hidden="true" />{agentName(session.harness)}</span></dd></div>
         {session.repo && <div><dt>Repository</dt><dd className="at-mono">{repoName(session.repo)}</dd></div>}
         {session.model && <div><dt>Model</dt><dd className="at-mono">{session.model}</dd></div>}
         <div><dt>Last activity</dt><dd>{ago(session.lastSeen, now)}</dd></div>
@@ -252,7 +252,7 @@ function TranscriptRow({ step: { event, result }, origin, subagent, isNested = f
   isNested?: boolean;
   rowRef?: Ref<HTMLLIElement>;
 }) {
-  const body = event.input ?? event.output;
+  const body = event.toolInput ?? event.prompt ?? event.response;
   const marker = markerText(event);
   if (marker) {
     return (
@@ -263,14 +263,14 @@ function TranscriptRow({ step: { event, result }, origin, subagent, isNested = f
       </li>
     );
   }
-  const kind = event.type === "TOOL" ? "tool" : event.name === "user_prompt" ? "prompt" : event.name === "assistant_response" ? "turn" : "other";
-  const output = result?.output ?? result?.input;
+  const kind = event.kind === "tool_call" ? "tool" : event.kind === "prompt" ? "prompt" : event.kind === "response" ? "turn" : "other";
+  const output = result?.toolOutput;
   const failed = isFailure(result);
   const took = result?.at !== undefined && event.at !== undefined ? result.at - event.at : undefined;
   return (
     <li ref={rowRef} className={`at-t-row is-${kind}${failed ? " is-failed" : ""}`}>
       <time>{event.at !== undefined && origin !== undefined ? offset(event.at - origin) : ""}</time>
-      <span className="at-event-name">{event.type === "TOOL" ? event.name : event.name.replace(/_/g, " ")}</span>
+      <span className="at-event-name">{event.kind === "tool_call" ? event.toolName : (event.eventName ?? event.kind).replace(/_/g, " ")}</span>
       <div className="at-t-body">
         {(body || output) && (
           <details open={!isNested && (kind === "prompt" || kind === "turn")}>

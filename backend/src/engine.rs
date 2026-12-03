@@ -23,7 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
+    Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::interleave::interleave_record_batch;
@@ -32,6 +32,7 @@ use serde_json::{Map, Value};
 use spiral::{Client, ScanOptions, Table};
 
 use crate::arrow_util::{batch_bytes, cast_to, column, i64_values, read_batches, strings, without};
+use crate::events::from_observations;
 use crate::platform::{BRANCH, POOL};
 use crate::subagents::{Children, Spawns, as_child_sessions};
 
@@ -54,8 +55,6 @@ const TIME_COLUMNS: [&str; 4] = [
     "completion_start_time",
     "observed_time",
 ];
-/// Token counts SWE-chat keeps in `attributes`, copied into the typed columns that readers sum.
-const TOKEN_COLUMNS: [&str; 2] = ["input_tokens", "output_tokens"];
 /// A batch stops this long before the interval boundary it reaches, so that a row placed exactly
 /// on it is never emitted by a clock that has barely passed it.
 const DUE_MARGIN_NS: i64 = 1_000_000;
@@ -621,126 +620,11 @@ async fn read_pool(table: &Table) -> Result<Pool> {
     Pool::new(read_batches(scan).await?)
 }
 
-/// A batch's rows as `events` stores them.
-///
-/// Subagents' messages move to the subagents' own sessions (see `subagents`). Readers sum, filter
-/// and group by values that SWE-chat keeps in JSON text, so they are copied into plain columns
-/// here, once, rather than parsed by every scan: token counts into the typed columns where those
-/// are null; the repo, the user's prompt and the AI title into `repo_id`, `prompt_text` and
-/// `ai_title`; whether a tool result failed into `tool_failed`; the Bash category, prompt intent
-/// and pushback; and the file a tool call names. A subagent's title is the description of the
-/// `Task` call that started it. The JSON columns stay as they are.
+/// A batch's rows as `events` stores them: subagents' messages moved to the subagents' own
+/// sessions (see `subagents`), then mapped onto the agent-neutral columns (see `events`).
 fn live_rows(rows: &RecordBatch, batch_seq: i64, spawns: &Spawns) -> Result<RecordBatch> {
-    let Children {
-        rows,
-        titles: subagent_titles,
-    } = as_child_sessions(rows, spawns)?;
-    let count = rows.num_rows();
-    let attributes: Vec<Map<String, Value>> = strings(column(&rows, "attributes")?.as_ref())?
-        .iter()
-        .map(json_object)
-        .collect();
-    let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
-    for name in TOKEN_COLUMNS {
-        let values = i64_values(column(&rows, name)?.as_ref())?;
-        let filled: Int64Array = values
-            .into_iter()
-            .zip(&attributes)
-            .map(|(value, attributes)| value.or_else(|| count_of(attributes.get(name))))
-            .collect();
-        replaced.insert(
-            name,
-            arrow_cast::cast(&filled, column(&rows, name)?.data_type())?,
-        );
-    }
-    let names = strings(column(&rows, "name")?.as_ref())?;
-    let inputs = strings(column(&rows, "input")?.as_ref())?;
-    let outputs = strings(column(&rows, "output")?.as_ref())?;
-    let repo_ids: StringArray = attributes
-        .iter()
-        .map(|attributes| text(attributes.get("repo_id")))
-        .collect();
-    let prompts: StringArray = (0..count)
-        .map(|i| {
-            (names.is_valid(i) && names.value(i) == "user_prompt")
-                .then(|| content(inputs.is_valid(i).then(|| inputs.value(i))))
-                .flatten()
-        })
-        .collect();
-    let titles: StringArray = (0..count)
-        .map(|i| {
-            (names.is_valid(i) && names.value(i) == "ai_title")
-                .then(|| {
-                    let title = content(outputs.is_valid(i).then(|| outputs.value(i)));
-                    text(json_object(title.as_deref()).get("aiTitle"))
-                })
-                .flatten()
-                .or_else(|| subagent_titles[i].clone())
-        })
-        .collect();
-
-    let types = strings(column(&rows, "type")?.as_ref())?;
-    let event_names = strings(column(&rows, "event_name")?.as_ref())?;
-    let tool_failed: BooleanArray = (0..count)
-        .map(|i| {
-            (event_names.is_valid(i) && event_names.value(i) == "tool_result").then(|| {
-                content(outputs.is_valid(i).then(|| outputs.value(i)))
-                    .is_some_and(|output| reports_failure(&output))
-            })
-        })
-        .collect();
-    let attribute = |key: &str| -> StringArray {
-        attributes
-            .iter()
-            .map(|attributes| member_text(attributes.get(key)))
-            .collect()
-    };
-    let file_paths: StringArray = (0..count)
-        .map(|i| {
-            (types.is_valid(i) && types.value(i) == "TOOL")
-                .then(|| file_path(inputs.is_valid(i).then(|| inputs.value(i))))
-                .flatten()
-        })
-        .collect();
-
-    let schema = rows.schema();
-    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
-    let mut columns: Vec<ArrayRef> = schema
-        .fields()
-        .iter()
-        .zip(rows.columns())
-        .map(|(field, values)| {
-            replaced
-                .get(field.name().as_str())
-                .cloned()
-                .unwrap_or_else(|| Arc::clone(values))
-        })
-        .collect();
-    fields.push(Field::new("batch_seq", DataType::Int64, false));
-    columns.push(Arc::new(Int64Array::from(vec![batch_seq; count])));
-    for (name, values) in [
-        ("repo_id", repo_ids),
-        ("prompt_text", prompts),
-        ("ai_title", titles),
-    ] {
-        fields.push(Field::new(name, DataType::Utf8, true));
-        columns.push(Arc::new(values));
-    }
-    fields.push(Field::new("tool_failed", DataType::Boolean, true));
-    columns.push(Arc::new(tool_failed));
-    for (name, values) in [
-        ("bash_category", attribute("bash_category")),
-        ("prompt_intent", attribute("prompt_intent")),
-        ("prompt_pushback", attribute("prompt_pushback")),
-        ("file_path", file_paths),
-    ] {
-        fields.push(Field::new(name, DataType::Utf8, true));
-        columns.push(Arc::new(values));
-    }
-    Ok(RecordBatch::try_new(
-        Arc::new(Schema::new(fields)),
-        columns,
-    )?)
+    let Children { rows, titles } = as_child_sessions(rows, spawns)?;
+    from_observations(&rows, batch_seq, &titles)
 }
 
 /// A JSON object from text, or an empty one when the text is missing, invalid or not an object.
@@ -767,38 +651,9 @@ pub(crate) fn content(payload: Option<&str>) -> Option<String> {
     text(json_object(payload).get("content"))
 }
 
-/// A JSON value as `spql.json.get` coerces it to text: a string as it is, other scalars and
-/// containers as JSON text, null as none.
-fn member_text(value: Option<&Value>) -> Option<String> {
-    match value? {
-        Value::Null => None,
-        Value::String(text) => Some(text.clone()),
-        other => Some(other.to_string()),
-    }
-}
-
-/// Whether a tool result's text reports a failure: a tool error, or a command's nonzero exit code.
-fn reports_failure(output: &str) -> bool {
-    output.starts_with("<tool_use_error>")
-        || output
-            .strip_prefix("Exit code ")
-            .and_then(|rest| rest.chars().next())
-            .is_some_and(|digit| ('1'..='9').contains(&digit))
-}
-
-/// The `file_path` a tool call's input names, from its `content` object or the JSON text of one.
-fn file_path(input: Option<&str>) -> Option<String> {
-    let object = match json_object(input).remove("content")? {
-        Value::Object(object) => object,
-        Value::String(text) => json_object(Some(&text)),
-        _ => return None,
-    };
-    member_text(object.get("file_path"))
-}
-
 /// A token count as Python's `int()` reads it from a JSON value: integers, truncated floats,
 /// booleans and integer strings.
-fn count_of(value: Option<&Value>) -> Option<i64> {
+pub(crate) fn count_of(value: Option<&Value>) -> Option<i64> {
     match value? {
         Value::Bool(flag) => Some(i64::from(*flag)),
         Value::Number(number) => number.as_i64().or_else(|| {
@@ -839,25 +694,6 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-
-    #[test]
-    fn ingest_copies_failures_and_file_paths_as_the_scans_read_them() {
-        assert!(reports_failure(
-            "<tool_use_error>File has not been read yet</tool_use_error>"
-        ));
-        assert!(reports_failure("Exit code 2\nerror: no such file"));
-        assert!(!reports_failure("Exit code 0"));
-        assert!(!reports_failure("ok\nExit code 1"));
-
-        let object = r#"{"content": {"file_path": "src/a.rs", "old_string": "x"}}"#;
-        let text = r#"{"content": "{\"file_path\": \"src/b.rs\"}"}"#;
-        assert_eq!(file_path(Some(object)).as_deref(), Some("src/a.rs"));
-        assert_eq!(file_path(Some(text)).as_deref(), Some("src/b.rs"));
-        assert_eq!(file_path(Some(r#"{"content": "ls -la"}"#)), None);
-
-        assert_eq!(member_text(Some(&json!(true))).as_deref(), Some("true"));
-        assert_eq!(member_text(Some(&json!(null))), None);
-    }
 
     #[test]
     fn counts_read_like_python_int() {

@@ -1,7 +1,7 @@
 //! `setup`: create `events` and its rollups, empty, and the Automations that fold and
 //! maintain them.
 //!
-//! The table takes the source's schema plus the replay's columns. It is sorted by session and
+//! The table takes the agent-neutral columns of `events::schema`. It is sorted by session and
 //! time, so each fold writes a session's rows together, and keeps a bloom filter on `session_id`,
 //! so a lookup of one session skips the files without it: every file spans the whole range of
 //! session IDs, which min/max statistics cannot rule out. Both are set right after creating the
@@ -12,26 +12,28 @@
 //! that refreshes it every minute with the rows that came since its last build.
 //!
 //! Each fold appends a file, and every scan pays a request per file, so a maintenance Automation
-//! merges them. Existing tables, indexes and Automations are kept, so this is safe to rerun;
-//! `--reset` drops the tables and Automations first, and the replayer then starts the replay
-//! afresh. A commit cannot drop a Vector Index, so delete both indexes in Studio before a reset.
+//! merges them. Existing tables, indexes and Automations are kept, so this is safe to rerun, and a
+//! nullable column `events::schema` gained since is added to an existing `events`. `--reset`
+//! drops the tables and Automations first, and the replayer then starts the replay afresh; a
+//! commit through the SDK cannot drop a Vector Index, so a fresh start that keeps the old tables
+//! moves them and their indexes aside in one catalog publication instead (see the README).
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Field, Schema};
+use arrow_schema::Field;
 use spiral::{Client, Error, SchemaChange, SortColumn, VectorIndexOptions};
 
 use crate::config::Platform;
 use crate::log;
 use crate::platform::{
     ACTIVITY, BRANCH, FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, PROMPT_VECTOR_INDEX,
-    PROMPT_VECTORS, SESSION_VECTOR_INDEX, SESSION_VECTORS, SESSIONS, SOURCE, automations,
+    PROMPT_VECTORS, SESSION_VECTOR_INDEX, SESSION_VECTORS, SESSIONS, automations,
     create_automation, create_refresh_automation, delete_automation, fold_name, has_table,
     main_head, maintenance_name, refresh_name,
 };
-use crate::{rollup, vectors};
+use crate::{events, rollup, vectors};
 
 /// A session's rows sit together, so a scan for one session reads few zones of each file.
 const LIVE_ORDERING: [&str; 2] = ["session_id", "observed_time"];
@@ -49,31 +51,6 @@ const INDEXES: [(&str, &str); 2] = [
 const REFRESH_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const FOLD_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const MAINTAIN_EVERY: u32 = 900;
-
-/// The columns `events` adds to the source's.
-fn live_columns() -> Vec<Field> {
-    vec![
-        // Every pass replays each source session again as a new session, with new IDs.
-        Field::new("replay_pass", DataType::Int64, false),
-        Field::new("source_session_id", DataType::Utf8, true),
-        Field::new("batch_seq", DataType::Int64, false),
-        // Plain copies of values SWE-chat keeps in JSON text, which readers filter, aggregate
-        // and list: `attributes.repo_id`, the `content` of a user prompt's `input`, and the
-        // `aiTitle` in the `content` of an AI title's `output`.
-        Field::new("repo_id", DataType::Utf8, true),
-        Field::new("prompt_text", DataType::Utf8, true),
-        Field::new("ai_title", DataType::Utf8, true),
-        // Values readers would otherwise parse out of JSON in every scan: whether a tool result
-        // failed, `attributes.bash_category`, `prompt_intent` and `prompt_pushback`, and the
-        // `file_path` in a tool call's input. Older tables gain them nullable (see
-        // `add_live_columns`), so every one is nullable.
-        Field::new("tool_failed", DataType::Boolean, true),
-        Field::new("bash_category", DataType::Utf8, true),
-        Field::new("prompt_intent", DataType::Utf8, true),
-        Field::new("prompt_pushback", DataType::Utf8, true),
-        Field::new("file_path", DataType::Utf8, true),
-    ]
-}
 
 /// Intervals of the fold and maintenance Automations, in seconds.
 pub struct Intervals {
@@ -110,27 +87,26 @@ async fn create_table(client: &Client, platform: &Platform) -> Result<()> {
     if has_table(&head, LIVE).await? {
         return add_live_columns(client, project_id).await;
     }
-    let source = head.table(SOURCE).await.context(SOURCE)?.schema().await?;
-    let mut fields: Vec<Field> = source.fields().iter().map(|f| f.as_ref().clone()).collect();
-    fields.extend(live_columns());
-    let schema = Arc::new(Schema::new_with_metadata(fields, source.metadata().clone()));
-    create_empty(client, &project, project_id, LIVE, schema).await?;
+    create_empty(client, &project, project_id, LIVE, events::schema()).await?;
     order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
 }
 
 /// How often adding columns to `LIVE` starts again when a fold published first.
 const ALTER_ATTEMPTS: u32 = 10;
 
-/// Add the live columns an older `LIVE` lacks, at its end; rows written before hold nulls in them.
-/// The replayer must not write a column before the table has it, as a fold rejects the segment.
+/// Add the columns of `events::schema` an older `LIVE` lacks, at its end; rows written before
+/// hold nulls in them. The replayer must not write a column before the table has it, as a fold
+/// rejects the segment.
 async fn add_live_columns(client: &Client, project_id: &str) -> Result<()> {
     for attempt in 1..=ALTER_ATTEMPTS {
         let head = main_head(client, project_id).await?;
         let table = head.table(LIVE).await?;
         let schema = table.schema().await?;
-        let missing: Vec<Field> = live_columns()
-            .into_iter()
-            .filter(|field| schema.field_with_name(field.name()).is_err())
+        let missing: Vec<Field> = events::schema()
+            .fields()
+            .iter()
+            .filter(|field| field.is_nullable() && schema.field_with_name(field.name()).is_err())
+            .map(|field| field.as_ref().clone())
             .collect();
         if missing.is_empty() {
             log!("kept {LIVE}");

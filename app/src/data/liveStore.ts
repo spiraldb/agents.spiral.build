@@ -76,10 +76,8 @@ export interface LiveEvent {
   rowId: number;
   sessionId: string;
   at: number;
-  type: string;
-  name: string;
-  /** SWE-chat's turn type, such as `tool_use`, `tool_result` or `progress`. */
-  turn?: string;
+  /** What happened, as `events.kind` records it: `prompt`, `tool_call`, `session`... */
+  kind: string;
 }
 
 /** Something a session did that the feed tells. */

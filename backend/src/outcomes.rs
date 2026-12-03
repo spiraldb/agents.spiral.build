@@ -15,13 +15,11 @@ use spiral::{Expression, ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
 use crate::engine::json_object;
+use crate::events::SESSION;
 
-/// The span SWE-chat writes when a session ends.
-pub(crate) fn is_session_span() -> expr::Expr {
-    expr::and(
-        expr::eq(expr::col("type"), expr::lit("SPAN")),
-        expr::eq(expr::col("name"), expr::lit("session")),
-    )
+/// The row of the session as a whole, which carries its outcome once it ended.
+pub(crate) fn is_session_span() -> Expr {
+    expr::eq(expr::col("kind"), expr::lit(SESSION))
 }
 
 fn expression(tree: expr::Expr) -> Result<Expression> {

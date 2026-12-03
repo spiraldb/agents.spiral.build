@@ -47,9 +47,7 @@ export function useFollowedSessions(sinceMs: number): Followed {
               rowId: num(c._row_id?.[i]),
               sessionId: text(id),
               at: num(c.observed_time?.[i]),
-              type: text(c.type?.[i]),
-              name: text(c.name?.[i]),
-              turn: text(c.event_name?.[i]) || undefined,
+              kind: text(c.kind?.[i]),
             }))
             .sort((a, b) => a.at - b.at || a.rowId - b.rowId);
           setFollowed({ ids: got.ids, events, isReady: true });

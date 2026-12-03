@@ -47,8 +47,30 @@ export function repoName(repo: string | undefined): string | undefined {
 
 export type HarnessKey = "claude" | "codex" | "other";
 
-export function harnessKey(harness: string | undefined): HarnessKey {
-  if (harness === "Claude Code") return "claude";
-  if (harness === "Codex") return "codex";
+/** The color family of an agent, by its `events.agent` ID. */
+export function harnessKey(agent: string | undefined): HarnessKey {
+  if (agent === "claude_code") return "claude";
+  if (agent === "codex") return "codex";
   return "other";
+}
+
+/** Agents' names, by their `events.agent` IDs. */
+const AGENT_NAMES: Record<string, string> = {
+  claude_code: "Claude Code",
+  codex: "Codex",
+  gemini_cli: "Gemini CLI",
+  copilot: "Copilot",
+  cursor: "Cursor",
+  opencode: "OpenCode",
+  pi: "Pi",
+  oh_my_pi: "Oh My Pi",
+  kimi_code: "Kimi Code",
+  grok_cli: "Grok CLI",
+  factory_ai_droid: "Factory AI Droid",
+};
+
+/** An agent's name from its `events.agent` ID: a known agent's own name, else the ID in words. */
+export function agentName(agent: string | undefined): string {
+  if (!agent) return "Unknown";
+  return AGENT_NAMES[agent] ?? agent.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }

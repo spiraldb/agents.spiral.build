@@ -47,8 +47,6 @@ struct Event {
     session_id: String,
     at_ms: i64,
     kind: String,
-    name: String,
-    turn: Option<String>,
 }
 
 /// The followed sessions, newest pick last, and their events through row `cursor`.
@@ -94,16 +92,8 @@ impl FollowedSessions {
             json!(shown.iter().map(|e| e.at_ms).collect::<Vec<_>>()),
         );
         columns.insert(
-            "type".to_owned(),
+            "kind".to_owned(),
             json!(shown.iter().map(|e| &e.kind).collect::<Vec<_>>()),
-        );
-        columns.insert(
-            "name".to_owned(),
-            json!(shown.iter().map(|e| &e.name).collect::<Vec<_>>()),
-        );
-        columns.insert(
-            "event_name".to_owned(),
-            json!(shown.iter().map(|e| &e.turn).collect::<Vec<_>>()),
         );
         Some(json!({ "ids": held.ids, "events": columns }))
     }
@@ -273,7 +263,7 @@ async fn events_of(
     let scan = table
         .scan(ScanOptions {
             columns: Some(
-                ["session_id", "observed_time", "type", "name", "event_name"]
+                ["session_id", "observed_time", "kind"]
                     .map(str::to_owned)
                     .to_vec(),
             ),
@@ -290,9 +280,7 @@ fn events(rows: &RecordBatch) -> Result<Vec<Event>> {
     let row_ids = i64_values(column(rows, ROW_ID)?.as_ref())?;
     let sessions = strings(column(rows, "session_id")?.as_ref())?;
     let times = i64_values(column(rows, "observed_time")?.as_ref())?;
-    let kinds = strings(column(rows, "type")?.as_ref())?;
-    let names = strings(column(rows, "name")?.as_ref())?;
-    let turns = strings(column(rows, "event_name")?.as_ref())?;
+    let kinds = strings(column(rows, "kind")?.as_ref())?;
     let text = |array: &StringArray, i: usize| array.is_valid(i).then(|| array.value(i).to_owned());
     Ok((0..rows.num_rows())
         .filter_map(|i| {
@@ -301,8 +289,6 @@ fn events(rows: &RecordBatch) -> Result<Vec<Event>> {
                 session_id: text(&sessions, i)?,
                 at_ms: times[i]?.div_euclid(NS_PER_MS),
                 kind: text(&kinds, i).unwrap_or_default(),
-                name: text(&names, i).unwrap_or_default(),
-                turn: text(&turns, i),
             })
         })
         .collect())
@@ -340,9 +326,7 @@ mod tests {
             row_id,
             session_id: session.to_owned(),
             at_ms: 100,
-            kind: "TOOL".to_owned(),
-            name: "Bash".to_owned(),
-            turn: None,
+            kind: "tool_call".to_owned(),
         };
         let followed = FollowedSessions::default();
         followed.publish(

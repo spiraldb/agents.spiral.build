@@ -23,9 +23,7 @@ use crate::arrow_util::{column, read_all, row_ids};
 use crate::config::Platform;
 use crate::log;
 
-/// SWE-chat's recorded events in arrival order, whose columns the live table takes.
-pub const SOURCE: &str = "recorded_events";
-/// The sessions the replay plays, which `build_pool.py` picks from `SOURCE`.
+/// The sessions the replay plays, which `build_pool.py` picks from SWE-chat's recorded events.
 pub const POOL: &str = "replay_pool";
 /// The table the replayer ingests into.
 pub const LIVE: &str = "events";

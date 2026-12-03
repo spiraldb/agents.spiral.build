@@ -127,7 +127,7 @@ function WordMatches({ found, query }: { found: Extract<Found, { mode: "words" }
           {matches.map((m, i) => (
             <li key={`${m.sessionId}:${m.at}:${i}`}>
               <time>{clock(m.at)}</time>
-              <span className="at-event-name">{m.name === "user_prompt" ? "prompt" : m.name}</span>
+              <span className="at-event-name">{m.name}</span>
               <div className="at-match-body">
                 <p className="at-match-snippet"><Highlight text={m.snippet} query={query} /></p>
                 {m.sessionId && <SessionLink id={m.sessionId} session={sessions.get(m.sessionId)} />}

@@ -135,24 +135,28 @@ that joined last at once; a higher one adds players that join then.
 - **Subagents become sessions.** Claude Code logs a subagent's messages into its parent's
   transcript, and SWE-chat keeps them as the parent's `progress` rows of type `agent_progress`.
   The replayer writes each of them as a row of the subagent's own session, `<parent>:<call>`,
-  where `<call>` is the `Task` call that started it. `parent_session_id` names the parent and
-  `scope_name` the subagent's type (`Explore`, `Plan`, ...). The prompt becomes a `user_prompt`
-  row titled with the call's description, and tool calls and their results become `TOOL` and
-  `tool_result` rows paired by `correlation_id`. The app lists subagents under their parents,
-  draws their runs under the parent's ribbon lane and opens their steps under the `Task` call.
-- **JSON values get plain columns.** SWE-chat keeps token counts, the repo, the user's prompt,
-  the AI title and the values Insights groups by in JSON text. The replayer copies the counts
-  into `input_tokens` and `output_tokens` where those are null, and the others into `repo_id`,
-  `prompt_text`, `ai_title`, `tool_failed`, `bash_category`, `prompt_intent`,
-  `prompt_pushback` and `file_path`, so readers sum, filter and group plain columns instead of
-  parsing JSON in every scan. The JSON columns stay as they were.
+  where `<call>` is the `Task` call that started it. `parent_session_id` names the parent,
+  `root_session_id` the top-level session and `agent_type` the subagent's type (`Explore`,
+  `Plan`, ...). The prompt becomes a `prompt` row titled with the call's description, and tool
+  calls and their results become `tool_call` and `tool_result` rows paired by `tool_call_id`.
+  The app lists subagents under their parents, draws their runs under the parent's ribbon lane
+  and opens their steps under the `Task` call.
+- **Observations become agent events.** `events` holds what coding agents' telemetry records,
+  not SWE-chat's shape (`backend/src/events.rs`): a stable `agent` ID, the agent run's
+  `session_id`, a `kind` (`prompt`, `response`, `thinking`, `tool_call`, `tool_result`,
+  `compaction`, `queued_prompt`, `session`, `other`) beside the agent's own `event_name`, the
+  tool's name, call ID, input, output and whether it failed, the model, tokens counted the same
+  way for every agent (input without cached input, output with reasoning), the prompt and
+  response text, and every attribute as JSON text. SWE-chat records no per-request usage, cache
+  tokens or cost, so the replay leaves those null. Values SWE-chat keeps in JSON that readers
+  filter and group by get plain columns too: the repo, the AI title, the Bash category, the
+  prompt's intent and pushback, and a tool call's file path.
 
 Every 10 s the rows due by then form one batch, of at most `AGENT_TRACES_MAX_BATCH_ROWS` rows
 (20,000) and 100 MiB; a replay that has fallen behind takes batch after batch until it is
-caught up, and logs how far behind it is. `events` holds the source's columns plus
-`replay_pass`, `source_session_id`, the `batch_seq` that ingested the row, `repo_id`,
-`prompt_text` and `ai_title`. It is sorted by `session_id`, `observed_time`, and keeps a bloom
-filter on `session_id`.
+caught up, and logs how far behind it is. Each row also records `replay_pass`,
+`source_session_id` and the `batch_seq` that ingested it. `events` is sorted by `session_id`,
+`observed_time`, and keeps a bloom filter on `session_id`.
 
 ## Rollups
 
@@ -331,8 +335,8 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 
 ## Known gaps
 
-- A session's harness is the least `service_name` among its rows and its model the greatest
-  `provided_model_name`: aggregates offer min and max, not the most common value.
+- A session's agent is the least `agent` among its rows and its model the greatest `model`:
+  aggregates offer min and max, not the most common value.
 - Unlike o11y, tabs do not coordinate session renewal through Web Locks: two tabs renewing at
   once can each redeem the same rotating refresh grant, and the loser signs in again.
 - The replayer needs CPU between requests and one instance that stays up: its Cloud Run service

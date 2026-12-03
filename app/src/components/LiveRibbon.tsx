@@ -34,7 +34,8 @@ type Lane = { session: Session; group: Group; lastAt: number; tools: number };
 const BAND_TRACKS = 2;
 /** Turns the ribbon does not mark: a tool's result follows its call's tick, and progress rows
     stream a running command's output. They still keep a session's lane active. */
-const UNMARKED_TURNS = new Set(["tool_result", "progress"]);
+/** Events a lane draws no tick for: tool results, which their call already marks, and bookkeeping. */
+const UNMARKED_KINDS = new Set(["tool_result", "other"]);
 
 /**
  * The sessions in each row, top first, given the rows before and the active lanes, most recently
@@ -244,7 +245,7 @@ const LaneTicks = memo(function LaneTicks({ events, bands, origin, pxPerMs }: {
         </rect>
       ))}
       {events.map((e) =>
-        e.turn && UNMARKED_TURNS.has(e.turn) ? null : (
+        UNMARKED_KINDS.has(e.kind) ? null : (
           <Tick key={String(e.rowId)} event={e} x={(e.at - origin) * pxPerMs} mid={LANE / 2} />
         ),
       )}
@@ -300,7 +301,7 @@ function useDrift(
 /** Tool calls among the first `shown` of `events` at or after `from`. */
 function toolCalls(events: LiveEvent[], from: number, shown: number): number {
   let count = 0;
-  for (let i = 0; i < shown; i++) if (events[i].type === "TOOL" && events[i].at >= from) count++;
+  for (let i = 0; i < shown; i++) if (events[i].kind === "tool_call" && events[i].at >= from) count++;
   return count;
 }
 
@@ -352,10 +353,10 @@ export function RibbonLegend({ kinds }: { kinds: ReadonlySet<HarnessKey> }) {
 }
 
 function Tick({ event, x, mid }: { event: LiveEvent; x: number; mid: number }) {
-  if (event.type === "SPAN" && event.name === "session") return <rect className="at-tick-end" x={x - 1.5} y={mid - 10} width={3} height={20} rx={1} />;
-  if (event.type === "TOOL") return <rect className="at-tick-tool" x={x - 1} y={mid - 8} width={2} height={16} />;
-  if (event.name === "user_prompt") return <circle className="at-tick-prompt" cx={x} cy={mid} r={3.5} />;
-  if (event.name === "assistant_response") return <rect className="at-tick-turn" x={x - 1} y={mid - 4} width={2} height={8} />;
+  if (event.kind === "session") return <rect className="at-tick-end" x={x - 1.5} y={mid - 10} width={3} height={20} rx={1} />;
+  if (event.kind === "tool_call") return <rect className="at-tick-tool" x={x - 1} y={mid - 8} width={2} height={16} />;
+  if (event.kind === "prompt") return <circle className="at-tick-prompt" cx={x} cy={mid} r={3.5} />;
+  if (event.kind === "response") return <rect className="at-tick-turn" x={x - 1} y={mid - 4} width={2} height={8} />;
   return <rect className="at-tick-other" x={x - 0.5} y={mid - 1.5} width={1} height={3} />;
 }
 
