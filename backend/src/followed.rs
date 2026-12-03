@@ -1,7 +1,7 @@
 //! The newest sessions, event by event: the sessions the Live page's lanes follow, with every
 //! event of each and of the subagents they start, held in memory.
 //!
-//! Each viewer used to pick its own sessions and read their events from `observations_live`:
+//! Each viewer used to pick its own sessions and read their events from `events`:
 //! about 10 s for the first read and 8 s for each later one, and every change of the set read all
 //! of them again, so the lanes started empty and blanked about once a minute. The backend instead
 //! picks them for every viewer from the session snapshot, reads a newly picked session's events

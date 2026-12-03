@@ -3,8 +3,8 @@
     copy_source.py export [--rows N]      # from the hosted source project to data/
     copy_source.py load --project ID      # from data/ into a project of the current stack
 
-`export` writes the first `--rows` rows of `observations_by_arrival` in arrival order, and the
-`session_windows` of the sessions that start within them. Run it signed in to the stack that holds
+`export` writes the first `--rows` rows of `recorded_events` in arrival order, and the
+`recorded_sessions` of the sessions that start within them. Run it signed in to the stack that holds
 the source (by default hosted `agent-traces-recovery-545686`), without a local stack's environment. `load`
 creates both tables in `--project`, which must not have them yet. The Parquet files hold real
 traces: they stay in `data/`, which git ignores.

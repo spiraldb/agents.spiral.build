@@ -1,5 +1,5 @@
 # The first Cloud Run revision of agent-traces-replayer: the backend's replayer and roller alone,
-# which keep observations_live and its rollups growing. Its settings mirror the app's backend
+# which keep `events` and the tables derived from it growing. Its settings mirror the app's backend
 # (service.yaml). Replace every <...>, then:
 #   gcloud run services replace deploy/gcp/replayer.yaml --project=<PROJECT> --region=<REGION>
 #   gcloud run services add-iam-policy-binding agent-traces-replayer --member=allUsers \

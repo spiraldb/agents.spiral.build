@@ -15,8 +15,8 @@ import spiral
 from spiral.services.catalog.wire import CatalogEmpty, CatalogListNamespaceRequest, CatalogNamespaceParent
 
 # The replay source: SWE-chat's sessions in arrival order, and each session's first and last time.
-SOURCE = "observations_by_arrival"
-WINDOWS = "session_windows"
+SOURCE = "recorded_events"
+WINDOWS = "recorded_sessions"
 BRANCH = "main"
 
 

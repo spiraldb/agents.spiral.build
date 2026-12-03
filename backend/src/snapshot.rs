@@ -1,7 +1,7 @@
 //! The live snapshot: the last hour of the rollups, held in memory and served to every page.
 //!
 //! Each read of a rollup through the ScanDAL server takes seconds before its first row, and
-//! adding up half an hour of `session_rollup` takes a minute and more, so pages that read them
+//! adding up half an hour of `session_updates` takes a minute and more, so pages that read them
 //! for themselves waited that long on every load. The backend instead reads them once, as the
 //! installation, then follows each batch the roller adds, and answers `/api/live`, the Sessions
 //! list and session headers from memory, to callers whose own credential opens the rollups.
@@ -35,7 +35,7 @@ use crate::sessions::{Session, Tally, active_since, tallies, tallies_where};
 
 /// How much of the past the snapshot holds: the longest window a page shows, with room.
 pub const KEEP_MS: i64 = 65 * 60_000;
-/// How much of `session_rollup` the first read adds up before the snapshot serves; the rest of
+/// How much of `session_updates` the first read adds up before the snapshot serves; the rest of
 /// the hour follows.
 const FIRST_MS: i64 = 10 * 60_000;
 /// The newest batches whose rows the snapshot keeps apart, for reads that pass a cursor: five
@@ -87,7 +87,7 @@ impl<T> Recent<T> {
     }
 }
 
-/// `activity_rollup`: every row of the seconds from `from` (ms) on, through batch `batch`.
+/// `activity_by_second`: every row of the seconds from `from` (ms) on, through batch `batch`.
 struct Activity {
     cells: BTreeMap<(i64, String), (i64, i64)>,
     from: i64,
@@ -95,7 +95,7 @@ struct Activity {
     recent: Recent<Cell>,
 }
 
-/// `session_rollup`: the sessions with rows from `from` (ms) on, through batch `batch`.
+/// `session_updates`: the sessions with rows from `from` (ms) on, through batch `batch`.
 struct Sessions {
     tallies: HashMap<String, Tally>,
     from: i64,

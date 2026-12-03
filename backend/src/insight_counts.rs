@@ -1,4 +1,4 @@
-//! The Insights page's counts, held in memory per batch of `observations_live` for the last hour.
+//! The Insights page's counts, held in memory per batch of `events` for the last hour.
 //!
 //! The page counts tool calls, failures, Bash commands, prompts and files over a window of the
 //! live table's rows; reading those counts for a viewer took 17 s for five minutes and over a

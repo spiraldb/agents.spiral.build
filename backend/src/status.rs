@@ -1,4 +1,4 @@
-//! `status`: what `observations_live` holds on `main`, how its folds have gone, and whether it is
+//! `status`: what `events` holds on `main`, how its folds have gone, and whether it is
 //! whole.
 //!
 //! Rows show up here only once a fold has appended them. Each batch is one segment, so the folded

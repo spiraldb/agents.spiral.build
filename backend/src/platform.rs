@@ -23,27 +23,26 @@ use crate::arrow_util::{column, read_all, row_ids};
 use crate::config::Platform;
 use crate::log;
 
-/// SWE-chat's sessions in arrival order, whose columns the live table takes.
-pub const SOURCE: &str = "observations_by_arrival";
+/// SWE-chat's recorded events in arrival order, whose columns the live table takes.
+pub const SOURCE: &str = "recorded_events";
 /// The sessions the replay plays, which `build_pool.py` picks from `SOURCE`.
-pub const POOL: &str = "observations_pool";
-/// The table the replayer ingests into. The replay's live tables carry a generation suffix: a
-/// fresh start moves to new names and leaves the previous generation's tables in place.
-pub const LIVE: &str = "observations_live_v2";
+pub const POOL: &str = "replay_pool";
+/// The table the replayer ingests into.
+pub const LIVE: &str = "events";
 /// Per batch, second and kind of event, the events and tokens of `LIVE` (see `rollup`).
-pub const ACTIVITY: &str = "activity_rollup_v2";
+pub const ACTIVITY: &str = "activity_by_second";
 /// Per batch and session, what `LIVE` holds of each session (see `rollup`).
-pub const SESSIONS: &str = "session_rollup_v2";
+pub const SESSIONS: &str = "session_updates";
 /// Per user prompt of `LIVE`, its embedding (see `vectors`).
-pub const PROMPT_VECTORS: &str = "prompt_vectors_v2";
+pub const PROMPT_VECTORS: &str = "prompt_embeddings";
 /// Per session of `LIVE`, the embedding of what it is about, from its first prompt on.
-pub const SESSION_VECTORS: &str = "session_vectors_v2";
+pub const SESSION_VECTORS: &str = "session_embeddings";
 /// The Vector Indexes over the `embedding` of `PROMPT_VECTORS` and of `SESSION_VECTORS`.
-pub const PROMPT_VECTOR_INDEX: &str = "prompt_vector_search_v2";
-pub const SESSION_VECTOR_INDEX: &str = "session_vector_search_v2";
+pub const PROMPT_VECTOR_INDEX: &str = "prompt_vector_index";
+pub const SESSION_VECTOR_INDEX: &str = "session_vector_index";
 /// The pool's embeddings, which `embed_pool.py` made once; the roller attaches them to the replay.
-pub const POOL_PROMPT_EMBEDDINGS: &str = "prompt_embeddings";
-pub const POOL_SESSION_EMBEDDINGS: &str = "session_embeddings";
+pub const POOL_PROMPT_EMBEDDINGS: &str = "replay_pool_prompt_embeddings";
+pub const POOL_SESSION_EMBEDDINGS: &str = "replay_pool_session_embeddings";
 /// Folds append only to `main`.
 pub const BRANCH: &str = "main";
 

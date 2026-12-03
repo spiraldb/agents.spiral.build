@@ -1,6 +1,6 @@
 //! The replay: SWE-chat as a live stream of coding-agent sessions, as many at once as asked for.
 //!
-//! `observations_pool` holds SWE-chat sessions of similar size and length, every timestamp the time
+//! `replay_pool` holds SWE-chat sessions of similar size and length, every timestamp the time
 //! since its session's first event (see `build_pool.py`). The replay reads it into memory once and
 //! plays it with players: while the replay runs `n` players, players `0..n` each play one pool
 //! session after another, back to back, at their original pace. Which sessions a player plays, and
@@ -99,7 +99,7 @@ pub struct PlayerGroup {
     pub group: u64,
 }
 
-/// How far folds have reached: the newest batch in `observations_live`, and the batches ingested
+/// How far folds have reached: the newest batch in `events`, and the batches ingested
 /// after it, which wait for a fold.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FoldStatus {
@@ -133,7 +133,7 @@ pub fn now_ns() -> i64 {
         .unwrap_or_default()
 }
 
-/// `observations_pool` in memory: its rows as the scan returned them, and each session's rows in
+/// `replay_pool` in memory: its rows as the scan returned them, and each session's rows in
 /// the order they arrive.
 struct Pool {
     batches: Vec<RecordBatch>,
@@ -422,7 +422,7 @@ impl Replay {
         });
     }
 
-    /// The next due batch as `observations_live` rows, and the state after it; None when no row is
+    /// The next due batch as `events` rows, and the state after it; None when no row is
     /// due yet.
     pub fn take(
         &mut self,
@@ -621,7 +621,7 @@ async fn read_pool(table: &Table) -> Result<Pool> {
     Pool::new(read_batches(scan).await?)
 }
 
-/// A batch's rows as `observations_live` stores them.
+/// A batch's rows as `events` stores them.
 ///
 /// Subagents' messages move to the subagents' own sessions (see `subagents`). Readers sum, filter
 /// and list values that SWE-chat keeps in JSON text, so they are copied into plain columns here:

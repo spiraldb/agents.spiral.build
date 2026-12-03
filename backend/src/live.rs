@@ -38,7 +38,7 @@ pub fn after_batch(after: i64) -> Expr {
     expr::gt(expr::col("batch_seq"), expr::lit(after))
 }
 
-/// `activity_rollup` rows whose second is at or after `since_ms`.
+/// `activity_by_second` rows whose second is at or after `since_ms`.
 pub fn second_since(since_ms: i64) -> Result<Expr> {
     Ok(expr::gt_eq(
         expr::col("second"),
@@ -46,7 +46,7 @@ pub fn second_since(since_ms: i64) -> Result<Expr> {
     ))
 }
 
-/// `rows` of `activity_rollup`, or as an aggregate adds them up by second and kind, as cells and
+/// `rows` of `activity_by_second`, or as an aggregate adds them up by second and kind, as cells and
 /// the batch each came from (for an aggregate, the newest).
 pub fn cells(rows: &RecordBatch) -> Result<Vec<(i64, Cell)>> {
     let batches = i64_values(column(rows, "batch_seq")?.as_ref())?;
@@ -77,8 +77,8 @@ pub fn cell_json((second, kind, events, tokens): &Cell) -> Value {
     json!([second, kind, events, tokens])
 }
 
-/// `activity_rollup` rows after batch `after` whose second is at or after `since_ms`, added up by
-/// second and kind.
+/// `activity_by_second` rows after batch `after` whose second is at or after `since_ms`, added up
+/// by second and kind.
 pub async fn activity_rows(table: &Table, after: i64, since_ms: i64) -> Result<RecordBatch> {
     let sum = |name: &str, function: fn(ColumnAggregate) -> AggregateFunction| NamedAggregate {
         name: name.to_owned(),

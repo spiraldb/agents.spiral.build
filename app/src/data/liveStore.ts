@@ -157,7 +157,7 @@ export function fromWire(wire: WireSession): Session {
 }
 
 /**
- * Follows the rollups of `observations_live` through the backend: polls back to back, at most
+ * Follows the rollups of `events` through the backend: polls back to back, at most
  * once a second. Each read takes only what the rollup tables gained after the batches it has, so
  * what it reads grows with the seconds and sessions on screen, never with the events. It keeps
  * the activity per second of the last half hour, or of a longer range a view asks for, and the

@@ -2,13 +2,14 @@
 
     embed_pool.py export --project ID                   # the texts, from the pool to data/embeddings/
     embed_pool.py embed [--limit N]                      # their Vertex AI embeddings, beside them
-    embed_pool.py load --project ID [--replace]          # the two tables and their Vector Indexes
-    embed_pool.py search --project ID TEXT               # the prompts nearest TEXT, to check the index
+    embed_pool.py load --project ID [--replace]          # the two tables
 
-The pool never changes, so its vectors are made once. They are keyed by the pool session's own ID,
-which the live tables keep as `source_session_id`, and a prompt also by its `session_seq`, so a
-match leads to every replay of its session. `prompt_embeddings` holds what users asked, one row a
-prompt; `session_embeddings` holds one document a session: its AI title, its first prompt and
+The pool never changes, so its vectors are made once; the replayer attaches them to the prompts
+and sessions it replays, in the live tables that the app's Vector Indexes cover (see
+`vectors.rs`). They are keyed by the pool session's own ID, which the live tables keep as
+`source_session_id`, and a prompt also by its `session_seq`, so a match leads to every replay of
+its session. `replay_pool_prompt_embeddings` holds what users asked, one row a prompt;
+`replay_pool_session_embeddings` holds one document a session: its AI title, its first prompt and
 SWE-chat's intent and outcome. Harness context and utility commands are not embedded, as the app
 does not count them as prompts.
 
@@ -41,10 +42,9 @@ from copy_source import append
 from settings import BRANCH, add_project_arguments, client, log, root_names
 from slices import slices
 
-POOL = "observations_pool"
-PROMPTS = "prompt_embeddings"
-SESSIONS = "session_embeddings"
-INDEXES = {PROMPTS: "prompt_search", SESSIONS: "session_search"}
+POOL = "replay_pool"
+PROMPTS = "replay_pool_prompt_embeddings"
+SESSIONS = "replay_pool_session_embeddings"
 DATA = Path(__file__).resolve().parents[1] / "data" / "embeddings"
 
 MODEL = "gemini-embedding-001"
@@ -317,13 +317,10 @@ def publish(project: spiral.Project, message: str, change) -> spiral.BranchHead:
 
 
 def load(project_id: str, replace: bool) -> None:
-    """Create both tables in `project_id`, their Vector Indexes over `embedding`, and build them."""
+    """Create both tables in `project_id`."""
     spiral_client = client()
     project = spiral_client.project(project_id)
     existing = set(root_names(spiral_client, project_id, project.branch(BRANCH).commit_id))
-    # A commit can drop a table but not a Vector Index, and an index over a dropped table is lost.
-    if indexed := existing & set(INDEXES.values()):
-        raise SystemExit(f"{project_id} already has {', '.join(sorted(indexed))}; delete them in Studio first")
     if (present := existing & {PROMPTS, SESSIONS}) and not replace:
         raise SystemExit(f"{project_id} already has {', '.join(sorted(present))}; pass --replace to rebuild")
 
@@ -344,52 +341,19 @@ def load(project_id: str, replace: bool) -> None:
 
     log(f"published the tables in commit {publish(project, 'Load the embedding tables', tables).commit_id}")
 
-    def indexes(commit, head) -> None:
-        for table, index in INDEXES.items():
-            commit.create_vector_index(index, project.create_vector_index(head.table(table), "embedding"))
-
-    log(f"published the Vector Indexes in commit {publish(project, 'Index the embeddings', indexes).commit_id}")
-
-    for index in INDEXES.values():
-        task = project.branch(BRANCH).vector_index(index).refresh(mode="full")
-        if task is None:
-            log(f"a build of {index} is already waiting")
-            continue
-        log(f"building {index}…")
-        log(f"built {index}: version {task.wait().versions[0].version_id}")
-
-
-# ---------- search ----------
-
-
-def search(project_id: str, text: str, limit: int, gcp_project: str, region: str) -> None:
-    """Print the prompts nearest `text`, to check the prompt index."""
-    query = Vertex(gcp_project, region).embed([text[:MAX_CHARS]], "RETRIEVAL_QUERY")[0]
-    index = client().project(project_id).branch(BRANCH).vector_index(INDEXES[PROMPTS])
-    results = index.search(query, limit=limit)
-    page = results.page(0, len(results), columns=["source_session_id", "session_seq", "text"])
-    for row in page.to_pylist():
-        snippet = " ".join(row["text"].split())[:140]
-        print(f"{row['source_session_id'][:8]} #{row['session_seq']:<5} {snippet}")
-
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     exporting = commands.add_parser("export", help="write the texts to embed")
     add_project_arguments(exporting)
-    for name, help_text in (("embed", "embed the exported texts"), ("search", "search the prompt index")):
-        command = commands.add_parser(name, help=help_text)
-        command.add_argument("--gcp-project", default=os.environ.get("GCP_PROJECT", "spiral-agent-traces"))
-        command.add_argument("--region", default=os.environ.get("GCP_REGION", "us-east4"))
-    commands.choices["embed"].add_argument("--limit", type=int, help="embed only the first N rows of each file")
-    loading = commands.add_parser("load", help="create the tables and their Vector Indexes")
+    embedding = commands.add_parser("embed", help="embed the exported texts")
+    embedding.add_argument("--gcp-project", default=os.environ.get("GCP_PROJECT", "spiral-agent-traces"))
+    embedding.add_argument("--region", default=os.environ.get("GCP_REGION", "us-east4"))
+    embedding.add_argument("--limit", type=int, help="embed only the first N rows of each file")
+    loading = commands.add_parser("load", help="create the tables")
     add_project_arguments(loading)
-    loading.add_argument("--replace", action="store_true", help="drop and recreate tables and indexes that exist")
-    searching = commands.choices["search"]
-    add_project_arguments(searching)
-    searching.add_argument("text")
-    searching.add_argument("--limit", type=int, default=10)
+    loading.add_argument("--replace", action="store_true", help="drop and recreate tables that exist")
     args = parser.parse_args()
 
     if args.command == "export":
@@ -398,8 +362,6 @@ def main() -> None:
         embed(args.limit, args.gcp_project, args.region)
     elif args.command == "load":
         load(args.project, args.replace)
-    elif args.command == "search":
-        search(args.project, args.text, args.limit, args.gcp_project, args.region)
 
 
 if __name__ == "__main__":

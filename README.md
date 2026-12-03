@@ -22,8 +22,9 @@ and lets its operators start, stop and pace the replay.
                      Cloud Run service agent-traces-replayer
                      [ backend :8081, replayer and roller ] ──▶ PostgreSQL
                        installation credential
- observations_pool ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ observations_live
- observations_live ──roller, after each fold──▶ activity_rollup, session_rollup ──▶ the pages
+ replay_pool ──replayer──ingest──▶ segments ──fold Task, per ingest──▶ events
+ events ──roller, after each fold──▶ activity_by_second, session_updates,
+                                       prompt_embeddings, session_embeddings ──▶ the pages
 ```
 
 ## The backend
@@ -64,7 +65,7 @@ and return JSON columns:
   the sessions active in the last five minutes. What it sends grows with the window and the
   sessions on screen, never with the events;
 - `GET /api/live/ticks?ids=&since_ms=&after=`: the events of up to 20 followed sessions and their
-  subagents in `observations_live`, from a row ID on, for the session lanes;
+  subagents in `events`, from a row ID on, for the session lanes;
 - `GET /api/sessions?since_ms=&q=&agent=&repo=&user=&model=&persona=&outcome=&subagents=&offset=`:
   the sessions active in a window, filtered, newest activity first, one page of 300 with their
   subagents, and each filter's values;
@@ -88,7 +89,7 @@ sessions replay at once (`activeSessions`), whether a backend holds the replay, 
 and the rows ingested per second over the last minute and the last 15 minutes. `PUT
 /api/replayer` changes `running` and `activeSessions`, from 1 to 100,000. Anyone signed in sees
 the status; a change needs the user's own
-authority over the live table: the user must read `observations_live` and hold `table:write` on
+authority over the live table: the user must read `events` and hold `table:write` on
 its Project, as Spiral's permission check reports for that user. So that the check reports the
 user's real permission, sessions request `tables:write`; the backend uses the token only to read
 and check. Changes must come from the app's origin. The Live page starts and stops the replayer
@@ -107,9 +108,9 @@ requests while its replayer waits for the lock, and takes over when the first st
 
 ## How the replay works
 
-The source is `observations_by_arrival`: SWE-chat's observations in the order they arrived, with
+The source is `recorded_events`: SWE-chat's observations in the order they arrived, with
 `observed_time` as the arrival time. `build_pool.py` picks the sessions the replay plays into
-`observations_pool`:
+`replay_pool`:
 
 - **Sessions of 100 to 800 events that lasted 15 to 60 minutes,** about 3,000 of them and a
   million rows. Each one's events are spread to last 30 minutes: every time since the session's
@@ -146,7 +147,7 @@ that joined last at once; a higher one adds players that join then.
 
 Every 10 s the rows due by then form one batch, of at most `AGENT_TRACES_MAX_BATCH_ROWS` rows
 (20,000) and 100 MiB; a replay that has fallen behind takes batch after batch until it is
-caught up, and logs how far behind it is. `observations_live` holds the source's columns plus
+caught up, and logs how far behind it is. `events` holds the source's columns plus
 `replay_pass`, `source_session_id`, the `batch_seq` that ingested the row, `repo_id`,
 `prompt_text` and `ai_title`. It is sorted by `session_id`, `observed_time`, and keeps a bloom
 filter on `session_id`.
@@ -156,13 +157,13 @@ filter on `session_id`.
 The pages read two small tables the replayer's roller appends after each fold, instead of the
 rows themselves (`backend/src/rollup.rs`):
 
-- `activity_rollup`: per batch, second and kind of event (prompt, thinking, reply, tool call, tool
-  result, tool failure, other), how many events and tokens came;
-- `session_rollup`: per batch and session, its counts, first and last event, its latest state,
+- `activity_by_second`: per batch, second and kind of event (prompt, thinking, reply, tool call,
+  tool result, tool failure, other), how many events and tokens came;
+- `session_updates`: per batch and session, its counts, first and last event, its latest state,
   first prompt and newest title, and its outcome once it ended. State, prompt and title lead with
   the time they came, so an aggregate's max and min find the latest and the first.
 
-Whenever folds reach new batches, the roller reads those batches of `observations_live`, a few
+Whenever folds reach new batches, the roller reads those batches of `events`, a few
 batches at a time, rolls them up and ingests the rollups like any table, whole batches per
 segment. The roller starts after the newest batch folded when it starts, so it rolls each batch
 once and never catches up: a restart leaves a gap of the minute it was down, which passes out of
@@ -170,7 +171,7 @@ the pages' windows.
 The Live page's flow strip, rates and session field, the Sessions list, a session's header and the
 Insights outcomes read these, so a page's reads grow with the seconds and sessions it shows, not
 with the events: about ten thousand rows a minute at 5,000 sessions become a few hundred cells and
-one row per session and batch. `setup` creates both tables, sorted (`session_rollup` by session,
+one row per session and batch. `setup` creates both tables, sorted (`session_updates` by session,
 with a bloom filter), and their fold and maintenance Automations.
 
 ## Writing through ingest and folds
@@ -262,7 +263,7 @@ the scripts use the Python `spiral-sdk` 0.16.67 or later.
      --scandal-audience https://scandal.spiraldb.dev
    ```
 
-3. Build the backend, then create `observations_live` and its fold and maintenance Automations.
+3. Build the backend, then create `events` and its fold and maintenance Automations.
    Spiral runs an Automation as the user or workload that created it, so `setup` acts with a
    user's access token in `AGENT_TRACES_SETUP_TOKEN`, here the stack's CLI login; the
    installation alone can only check that both are there:
@@ -321,9 +322,9 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 - `agent-traces setup --reset` drops the table and its Automations and creates them again, with
   `AGENT_TRACES_SETUP_TOKEN`; the replayer then starts the replay afresh. In production the token
   comes from the current SDK's `spiral login` ([deploy/gcp](deploy/gcp/README.md)).
-- A fresh start that keeps the old tables moves to new names instead: bump the generation suffix
-  of the three table names in `backend/src/platform.rs`, run `setup` to create them, then deploy;
-  the replayer starts afresh on the empty tables.
+- A fresh start that keeps the old tables renames them aside first, with the two Vector Indexes,
+  in one commit; `setup` then creates empty ones under the same names, and after a deploy the
+  replayer starts afresh on them.
 - The backend stops its replayer after the current batch on SIGTERM.
 
 ## Known gaps

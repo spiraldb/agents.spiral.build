@@ -20,7 +20,7 @@ interface Replayer {
   rowsPerSecond: { lastMinute: number; last15Minutes: number };
   /** How far folds had reached when the replay took its last batch. */
   fold: { batch: number | null; waitingBatches: number; lagMs: number; measuredAt: number } | null;
-  /** Whether this user may change the settings: they can write `observations_live`. */
+  /** Whether this user may change the settings: they can write `events`. */
   canChange: boolean;
 }
 

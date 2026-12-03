@@ -1,7 +1,7 @@
 //! `/api/replayer`: the replayer's settings and status, and changes to them.
 //!
 //! Anyone signed in may read them. Changing them takes the user's own authority over the live
-//! table: the user must be able to read `observations_live` and hold `table:write` on its Project,
+//! table: the user must be able to read `events` and hold `table:write` on its Project,
 //! as the platform's permission check reports for that same user. The replayer itself writes as
 //! the installation; this check decides only who may steer it.
 

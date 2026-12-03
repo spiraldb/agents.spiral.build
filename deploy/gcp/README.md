@@ -31,7 +31,7 @@ Every step below is for an operator.
    checkout without a local stack's `data/`: it writes `data/backend.env` and reuses an existing
    `data/app-key.json`. Keep the key only long enough to store it in Secret Manager.
 
-   `setup` creates `observations_live`, its rollups `activity_rollup` and `session_rollup`, and
+   `setup` creates `events`, its rollups `activity_by_second` and `session_updates`, and
    each one's fold and maintenance Automations; rerun it to add what an older setup lacks. Spiral runs an
    Automation as the user or workload that created it, so `setup` acts with a user's access token
    rather than as the installation. The token must be one `auth.spiraldb.com` issued, which the

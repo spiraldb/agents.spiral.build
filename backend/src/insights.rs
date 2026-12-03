@@ -1,7 +1,7 @@
 //! Questions across sessions: what agents do, where they fail, what users ask, which files they
 //! touch, and where a phrase was used.
 //!
-//! Each route reads one window of `observations_live` (rows observed since `since_ms`) with the
+//! Each route reads one window of `events` (rows observed since `since_ms`) with the
 //! user's credential, and lets the scan do the work: filters skip rows, `spql.json.get` reads a
 //! field of SWE-chat's JSON `attributes` or a tool's input inside the scan, and aggregates count
 //! groups, so only counts and matches leave ScanDAL.

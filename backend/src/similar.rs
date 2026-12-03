@@ -235,7 +235,7 @@ pub async fn similar_sessions(
         user_index(&state, &headers, SESSION_VECTOR_INDEX),
     )?;
     let read = async {
-        // `session_vectors` keeps a bloom filter on `session_id`, so this reads few files.
+        // `session_embeddings` keeps a bloom filter on `session_id`, so this reads few files.
         let scan = vectors
             .scan(ScanOptions {
                 columns: Some(

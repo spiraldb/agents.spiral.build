@@ -1,4 +1,4 @@
-//! The replayer: a background role of the backend that keeps `observations_live` growing.
+//! The replayer: a background role of the backend that keeps `events` growing.
 //!
 //! It acts as the Application's installation, never as a signed-in user. Only one backend
 //! replays a project at a time: the role holds a PostgreSQL lease, and a second backend waits for

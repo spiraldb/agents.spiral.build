@@ -1,4 +1,4 @@
-"""Build `observations_pool`: the SWE-chat sessions the replay plays, all lasting the same time.
+"""Build `replay_pool`: the SWE-chat sessions the replay plays, all lasting the same time.
 
     build_pool.py build [--source PARQUET] [--out PARQUET] [--minutes N]   # pick and time the sessions
     build_pool.py load --project ID [--replace]                             # that Parquet as the table
@@ -34,7 +34,7 @@ from copy_source import DATA, append
 from settings import BRANCH, SOURCE, add_project_arguments, client, log, root_names
 from slices import slices
 
-POOL = "observations_pool"
+POOL = "replay_pool"
 POOL_SESSION = "pool_session"
 MIN_ROWS, MAX_ROWS = 100, 800
 MIN_MINUTES, MAX_MINUTES = 15, 60

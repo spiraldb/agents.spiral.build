@@ -1,4 +1,4 @@
-//! The app's reads of `observations_live`, run with the signed-in user's own credential.
+//! The app's reads of `events`, run with the signed-in user's own credential.
 //!
 //! The browser holds no Spiral token, so the backend scans for it. Each route reads one table
 //! version and returns columns as JSON, with times in milliseconds since the epoch.

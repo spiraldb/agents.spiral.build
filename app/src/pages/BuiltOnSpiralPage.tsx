@@ -46,7 +46,7 @@ let sessions = summaries.scan(ScanOptions {
       "refreshes every minute with the rows that came, so Search finds what users asked in any wording or language, and " +
       "each session lists the sessions most like it.",
     code: `// Search by meaning: the prompts of the last hour nearest a phrase.
-let index = project.vector_index("main", "prompt_vector_search").await?;
+let index = project.vector_index("main", "prompt_vector_index").await?;
 let nearest = index.search(embed(phrase).await?, VectorSearchOptions {
     limit: 30,
     filter: Some(observed_since(an_hour_ago)),

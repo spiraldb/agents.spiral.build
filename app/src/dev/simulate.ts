@@ -20,7 +20,7 @@ const RECORD_MS = 10 * 60_000;
 /** As the backend: sessions the lanes follow, and how long a quiet one keeps its lane. */
 const FOLLOWED = 14;
 const FOLLOW_QUIET_MS = 2 * 60_000;
-/** How each kind of event looks in `observations_live`, as the lanes read it. */
+/** How each kind of event looks in `events`, as the lanes read it. */
 const EVENT_FIELDS: Record<Kind, { type: string; name: string; turn?: string }> = {
   prompt: { type: "EVENT", name: "user_prompt" },
   thinking: { type: "EVENT", name: "assistant_thinking" },

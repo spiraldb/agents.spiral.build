@@ -1,4 +1,4 @@
-//! `setup`: create `observations_live` and its rollups, empty, and the Automations that fold and
+//! `setup`: create `events` and its rollups, empty, and the Automations that fold and
 //! maintain them.
 //!
 //! The table takes the source's schema plus the replay's columns. It is sorted by session and
@@ -50,7 +50,7 @@ const REFRESH_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const FOLD_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const MAINTAIN_EVERY: u32 = 900;
 
-/// The columns `observations_live` adds to the source's.
+/// The columns `events` adds to the source's.
 fn live_columns() -> Vec<Field> {
     vec![
         // Every pass replays each source session again as a new session, with new IDs.

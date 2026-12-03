@@ -1,4 +1,4 @@
-//! Sessions as `session_rollup` aggregates them: the Sessions list, a session's header, and the
+//! Sessions as `session_updates` aggregates them: the Sessions list, a session's header, and the
 //! sessions the Live page and Insights show.
 //!
 //! The list reads the sessions active in a window, filters, sorts and pages them here, and sends
@@ -135,7 +135,7 @@ pub fn session_and_subagents(id: &str) -> Expr {
     )
 }
 
-/// The sessions of `session_rollup` rows that `filter` keeps, each its rows added up.
+/// The sessions of `session_updates` rows that `filter` keeps, each its rows added up.
 pub async fn sessions(table: &Table, filter: Expr) -> Result<Vec<Session>> {
     Ok(tallies_where(table, filter)
         .await?
@@ -144,7 +144,7 @@ pub async fn sessions(table: &Table, filter: Expr) -> Result<Vec<Session>> {
         .collect())
 }
 
-/// The `session_rollup` rows that `filter` keeps, added up by session.
+/// The `session_updates` rows that `filter` keeps, added up by session.
 pub async fn tallies_where(table: &Table, filter: Expr) -> Result<Vec<Tally>> {
     use AggregateFunction::{Max, Min, Sum};
     let aggregate =
@@ -199,7 +199,7 @@ pub async fn tallies_where(table: &Table, filter: Expr) -> Result<Vec<Tally>> {
     tallies(&read_all(scan).await?)
 }
 
-/// One session's `session_rollup` rows added up as the aggregate adds them. The state, prompt and
+/// One session's `session_updates` rows added up as the aggregate adds them. The state, prompt and
 /// title keep the time that leads them, so adding more rows picks what the aggregate would.
 #[derive(Clone, Debug, Default)]
 pub struct Tally {
@@ -307,7 +307,7 @@ impl Tally {
     }
 }
 
-/// `rows` as tallies: rows the aggregate added up, or `session_rollup`'s own, whose columns have
+/// `rows` as tallies: rows the aggregate added up, or `session_updates`'s own, whose columns have
 /// the same names.
 pub fn tallies(rows: &RecordBatch) -> Result<Vec<Tally>> {
     let text = |name: &str| strings(column(rows, name)?.as_ref());
@@ -382,7 +382,7 @@ pub fn tallies(rows: &RecordBatch) -> Result<Vec<Tally>> {
     Ok(tallies)
 }
 
-/// `session_rollup`, read with the signed-in user's own credential.
+/// `session_updates`, read with the signed-in user's own credential.
 pub async fn rollup_table(state: &AppState, headers: &HeaderMap) -> Result<Table, ApiError> {
     user_table(state, headers, SESSIONS).await
 }
@@ -582,7 +582,7 @@ pub async fn by_id(table: &Table, ids: &HashSet<String>) -> Result<serde_json::M
 
 #[cfg(test)]
 impl Tally {
-    /// A `session_rollup` row of session `id` in `batch`: `events` events, the last at `at_ms`.
+    /// A `session_updates` row of session `id` in `batch`: `events` events, the last at `at_ms`.
     pub fn row(id: &str, batch: i64, at_ms: i64, events: i64) -> Tally {
         Tally {
             id: id.to_owned(),

@@ -1,13 +1,13 @@
 //! Live vector tables: the embedding of each user prompt and each session the replay streams.
 //!
-//! `embed_pool.py` embedded the pool once into `prompt_embeddings` and `session_embeddings`. The
-//! roller attaches those vectors to the prompts of each range of the live table it reads and
-//! appends them, with their live session IDs, to `prompt_vectors`: a row for each replayed prompt
-//! the pool has a vector for, which leaves out harness context and utility commands. When a
-//! top-level replay reaches its session's first embedded prompt, it also appends the session's
-//! vector to `session_vectors`. Both grow with the stream, as the tables of an app that embeds its
-//! traces as they arrive would, and an Automation refreshes the Vector Index over each (see
-//! `setup`).
+//! `embed_pool.py` embedded the pool once into `replay_pool_prompt_embeddings` and
+//! `replay_pool_session_embeddings`. The roller attaches those vectors to the prompts of each range
+//! of the live table it reads and appends them, with their live session IDs, to
+//! `prompt_embeddings`: a row for each replayed prompt the pool has a vector for, which leaves out
+//! harness context and utility commands. When a top-level replay reaches its session's first
+//! embedded prompt, it also appends the session's vector to `session_embeddings`. Both grow with
+//! the stream, as the tables of an app that embeds its traces as they arrive would, and an
+//! Automation refreshes the Vector Index over each (see `setup`).
 
 use std::collections::HashMap;
 use std::sync::Arc;

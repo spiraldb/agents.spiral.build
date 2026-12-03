@@ -40,7 +40,7 @@ export interface SessionOutcome {
 const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
 
 /**
- * A session's events in `observations_live`, those after row ID `after` when it is given, and the
+ * A session's events in `events`, those after row ID `after` when it is given, and the
  * newest row ID read. The backend finds them by session ID: the table's bloom filter on
  * `session_id` lets the scan skip every file without the session.
  */

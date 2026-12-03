@@ -1,14 +1,14 @@
 //! Rollups: what the Live, Sessions and Insights pages read instead of every row.
 //!
-//! After each fold of `observations_live`, the roller reads the rows of the batches folded since
+//! After each fold of `events`, the roller reads the rows of the batches folded since
 //! it last looked and appends two small tables:
 //!
-//! - `activity_rollup`: per batch, second and kind of event, how many events and tokens came.
-//! - `session_rollup`: per batch and session, its counts, when its events came, the latest state
+//! - `activity_by_second`: per batch, second and kind of event, how many events and tokens came.
+//! - `session_updates`: per batch and session, its counts, when its events came, the latest state
 //!   its events put it in, its title and first prompt, and its outcome once it ended.
 //!
 //! With the pool's vectors it also appends the embeddings of the replayed prompts and sessions to
-//! `prompt_vectors` and `session_vectors` (see `vectors`).
+//! `prompt_embeddings` and `session_embeddings` (see `vectors`).
 //!
 //! Pages read these instead of the rows themselves, so what a page reads grows with the seconds
 //! and sessions it shows, not with the events. The roller starts after the newest batch folded

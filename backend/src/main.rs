@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! agent-traces [serve]          # the HTTP server and the replayer role
-//! agent-traces setup [--reset]  # create observations_live and its Automations
+//! agent-traces setup [--reset]  # create the tables and their Automations
 //! agent-traces status           # rows, folds, and whether the folded batches are whole
 //! ```
 //!
@@ -64,7 +64,7 @@ struct Cli {
 enum Command {
     /// Serve the app's routes on AGENT_TRACES_BIND and run the replayer role (the default).
     Serve,
-    /// Create observations_live and its fold and maintenance Automations where they are missing.
+    /// Create the tables, their Automations and the Vector Indexes where they are missing.
     ///
     /// Creating them needs a user's access token in AGENT_TRACES_SETUP_TOKEN: Spiral runs
     /// Automations as a user or workload, and the installation cannot publish tables. Without the
