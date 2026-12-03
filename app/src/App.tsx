@@ -1,4 +1,5 @@
 import {
+  AccountMenu,
   AppShell,
   LoadingScreen,
   Lockup,
@@ -6,11 +7,10 @@ import {
   NavList,
   SplashScreen,
   ThemeSwitch,
-  useAppearancePreference,
-  type AppearancePreference,
+  useShellLayout,
   type IconName,
 } from "@spiraldb/appkit";
-import { Button, Callout, Menu, Status } from "@spiraldb/react/controls";
+import { Button, Callout, Status } from "@spiraldb/react/controls";
 import { Link, Navigate, Route, Routes, useMatch } from "react-router-dom";
 
 import { LiveProvider, useLive, useNow } from "./data/live.tsx";
@@ -45,7 +45,13 @@ export function App() {
         product={PRODUCT}
         homeHref="/"
         storageKey={SIDEBAR_STORAGE_KEY}
-        actions={<AccountMenu user={state.user} organization={state.organization} />}
+        actions={
+          <AccountMenu
+            name={state.user}
+            details={<span>{state.organization}</span>}
+            onSignOut={() => void session.signOut()}
+          />
+        }
         navigation={
           <>
             <NavList aria-label="Main">
@@ -81,46 +87,13 @@ function NavRow({ to, icon, children }: { to: string; icon: IconName; children: 
   );
 }
 
-const THEMES: Record<AppearancePreference, string> = { system: "System", light: "Light", dark: "Dark" };
-
-/**
- * Who is signed in and to which Organization, the theme, and signing out: the shape of appkit's
- * coming AccountMenu, so the app can move to it when it ships.
- */
-function AccountMenu({ user, organization }: { user: string; organization: string }) {
-  const appearance = useAppearancePreference();
-  return (
-    <Menu.Root>
-      <Menu.Trigger asChild>
-        <button type="button" className="at-account" aria-label={`Account menu for ${user}`}>
-          <span aria-hidden="true">{user.trim().charAt(0).toUpperCase()}</span>
-        </button>
-      </Menu.Trigger>
-      <Menu.Content side="bottom" align="end">
-        <div className="at-account-header">
-          <span className="at-account-name">{user}</span>
-          <span className="at-account-organization">{organization}</span>
-        </div>
-        {appearance && (
-          <>
-            <Menu.Separator />
-            <Menu.Label>Theme</Menu.Label>
-            <Menu.RadioGroup value={appearance.preference} onValueChange={(value) => appearance.setPreference(value as AppearancePreference)}>
-              {(Object.keys(THEMES) as AppearancePreference[]).map((choice) => (
-                <Menu.RadioItem key={choice} value={choice}>{THEMES[choice]}</Menu.RadioItem>
-              ))}
-            </Menu.RadioGroup>
-          </>
-        )}
-        <Menu.Separator />
-        <Menu.Item onSelect={() => void session.signOut()}>Sign out</Menu.Item>
-      </Menu.Content>
-    </Menu.Root>
-  );
+/** Whether rows are arriving, at the foot of the full sidebar; a rail has no room for it. */
+function IngestStatus({ project }: { project: string }) {
+  if (useShellLayout() === "rail") return null;
+  return <IngestStatusPanel project={project} />;
 }
 
-/** Whether rows are arriving, at the foot of the sidebar. */
-function IngestStatus({ project }: { project: string }) {
+function IngestStatusPanel({ project }: { project: string }) {
   const live = useLive();
   const now = useNow(1_000);
   // Each table folds about once a minute, so rows arrive in steps that far apart.

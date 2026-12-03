@@ -1,5 +1,5 @@
-import { Button, Status } from "@spiraldb/react/controls";
-import { useCallback, useEffect, useId, useState, type CSSProperties } from "react";
+import { Button, Field, Slider, Status } from "@spiraldb/react/controls";
+import { useCallback, useEffect, useState } from "react";
 
 import { useNow } from "../data/live.tsx";
 import { pollLoop } from "../data/poll.ts";
@@ -28,8 +28,6 @@ interface Replayer {
 const TARGETS = [25, 50, 100, 200, 300, 500, 750, 1000, 2000, 3000, 5000, 10_000, 20_000, 30_000, 50_000, 100_000];
 /** A fold measurement older than this says nothing about now. */
 const FOLD_STALE_MS = 60_000;
-/** How long the slider rests on a number before it is saved. */
-const SETTLE_MS = 350;
 
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -58,11 +56,10 @@ const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.
 export function ReplayerControls({ active, activeMs, readMs }: { active?: number; activeMs: number; readMs?: number }) {
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
-  /** A number the slider rests on that is not saved yet. */
+  /** The number the slider is on while it is dragged or saved. */
   const [draft, setDraft] = useState<number>();
   const [saving, setSaving] = useState(false);
   const now = useNow(1_000);
-  const sliderId = useId();
 
   // A status read that started before a change can return after it; keep the newer settings.
   const show = useCallback((next: Replayer) => {
@@ -97,14 +94,14 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
     [show],
   );
 
-  // Save the rate once the slider rests on it; a later move replaces the pending save.
-  useEffect(() => {
-    if (draft === undefined) return;
-    const timer = setTimeout(() => {
-      void change({ activeSessions: draft }).then(() => setDraft((d) => (d === draft ? undefined : d)));
-    }, SETTLE_MS);
-    return () => clearTimeout(timer);
-  }, [draft, change]);
+  // Save once a drag or key press ends. Saves can overlap; `show` keeps the newest revision.
+  const save = useCallback(
+    (activeSessions: number) => {
+      setDraft(activeSessions);
+      void change({ activeSessions }).then(() => setDraft((d) => (d === activeSessions ? undefined : d)));
+    },
+    [change],
+  );
 
   if (!replayer) {
     return (
@@ -130,22 +127,24 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
       </div>
       {replayer.canChange ? (
         <>
-          <div className="at-rate">
-            <label htmlFor={sliderId}>Sessions replaying at once</label>
-            <input
-              id={sliderId}
-              type="range"
-              min={0}
-              max={TARGETS.length - 1}
-              step={1}
-              value={stop}
-              aria-valuetext={`${target} sessions at once`}
-              style={{ "--fill": `${(stop / (TARGETS.length - 1)) * 100}%` } as CSSProperties}
-              onChange={(e) => setDraft(TARGETS[Number(e.target.value)])}
-            />
-            <output htmlFor={sliderId} className={draft !== undefined ? "is-pending" : undefined}>{compact(target)}</output>
-            <p className="at-rate-note">Applies at once: more sessions join part way through, fewer end the newest.</p>
-          </div>
+          <Field
+            className="at-rate"
+            label="Sessions replaying at once"
+            hint="Applies at once: more sessions join part way through, fewer end the newest."
+          >
+            <div className="at-rate-control">
+              <Slider
+                min={0}
+                max={TARGETS.length - 1}
+                value={stop}
+                format={(i) => `${TARGETS[i]} sessions at once`}
+                // A drag that ends where it started commits nothing, so back on the saved stop there is no draft.
+                onValueChange={(i) => setDraft(i === nearestStop(replayer.activeSessions) ? undefined : TARGETS[i])}
+                onValueCommit={(i) => save(TARGETS[i])}
+              />
+              <output aria-hidden="true" className={draft !== undefined ? "is-pending" : undefined}>{compact(target)}</output>
+            </div>
+          </Field>
           <Button
             className="at-replayer-toggle"
             variant={replayer.running ? "secondary" : "primary"}

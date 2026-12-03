@@ -1,6 +1,6 @@
 import { Icon, Page, Section } from "@spiraldb/appkit";
-import { Button, Checkbox, IconButton, NativeSelect, Spinner } from "@spiraldb/react/controls";
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type Ref } from "react";
+import { Button, Checkbox, IconButton, NativeSelect, Slider, Spinner } from "@spiraldb/react/controls";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 
 import { SubagentTag, SubagentTimeline, subagentWork } from "../components/Subagents.tsx";
@@ -406,16 +406,14 @@ function ReplayBar({ replay, span, steps }: { replay: Replay; span: number; step
   return (
     <div className="at-replay" role="group" aria-label="Replay">
       <IconButton size="sm" label={replay.isPlaying ? "Pause" : "Play"} icon={<Icon name={replay.isPlaying ? "pause" : "play"} size={14} />} onClick={replay.toggle} />
-      <input
-        type="range"
+      <Slider
         min={0}
         max={Math.max(1, span)}
         step={1000}
         value={replay.at ?? 0}
         aria-label="Position in the session"
-        aria-valuetext={offset(replay.at ?? 0)}
-        style={{ "--fill": `${((replay.at ?? 0) / Math.max(1, span)) * 100}%` } as CSSProperties}
-        onChange={(e) => replay.seek(Number(e.target.value))}
+        format={offset}
+        onValueChange={replay.seek}
       />
       <span className="at-replay-time">
         {offset(replay.at ?? 0)} of {offset(span)}, {compact(steps)} steps

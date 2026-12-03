@@ -1,5 +1,5 @@
 import { Page, Section } from "@spiraldb/appkit";
-import { Label } from "@spiraldb/react/controls";
+import { Metric, Trend } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
@@ -8,7 +8,6 @@ import { SessionPanel } from "../components/SessionPanel.tsx";
 import { SessionStates } from "../components/SessionStates.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
-import { Sparkline } from "../components/Sparkline.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
 import { useFollowedSessions } from "../data/followed.ts";
@@ -187,16 +186,15 @@ function Rate({ label, last, values, range, nowLabel }: {
   nowLabel: string;
 }) {
   return (
-    <figure className="sp-metric">
-      <figcaption><Label>{label}</Label></figcaption>
-      <p className="sp-metric-value">{compact(last)}</p>
-      <span className="sp-metric-change">in the last full minute</span>
-      <Sparkline values={values} label={`${label} over the past ${range.span}`} />
-      <div className="at-sparkline-foot" aria-hidden="true">
-        <span>{duration(range.ms)}</span>
-        <span>{nowLabel}</span>
-      </div>
-    </figure>
+    <Metric label={label} value={compact(last)} change="in the last full minute">
+      <Trend
+        values={values}
+        baseline="zero"
+        label={`${label} over the past ${range.span}`}
+        startLabel={duration(range.ms)}
+        endLabel={nowLabel}
+      />
+    </Metric>
   );
 }
 
