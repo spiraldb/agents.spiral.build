@@ -27,6 +27,7 @@ mod rollup;
 mod server;
 mod sessions;
 mod setup;
+mod similar;
 mod slices;
 mod snapshot;
 mod status;

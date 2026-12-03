@@ -38,3 +38,39 @@ export async function search(
   const got = await api<{ matches: SearchMatch[]; sessions: Record<string, WireSession> }>(`/api/search?${params}`, { signal });
   return { matches: got.matches, sessions: new Map(Object.entries(got.sessions ?? {}).map(([id, s]) => [id, fromWire(s)])) };
 }
+
+/** A prompt close to a phrase in meaning, and the replay of its session on now, if one is. */
+export interface SimilarMatch {
+  sessionId: string | null;
+  sourceSessionId: string;
+  seq: number | null;
+  snippet: string;
+  /** Cosine similarity, from 0 to 1. */
+  score: number;
+}
+
+/** The prompts nearest `query` in meaning across every recorded session, and the sessions replaying them. */
+export async function searchSimilar(
+  query: string,
+  signal?: AbortSignal,
+): Promise<{ matches: SimilarMatch[]; sessions: Map<string, Session> }> {
+  const params = new URLSearchParams({ q: query });
+  const got = await api<{ matches: SimilarMatch[]; sessions: Record<string, WireSession> }>(`/api/search/similar?${params}`, { signal });
+  return { matches: got.matches, sessions: new Map(Object.entries(got.sessions ?? {}).map(([id, s]) => [id, fromWire(s)])) };
+}
+
+/** A session like another, with its replay on now, if one is. */
+export interface SimilarSession {
+  session: Session | null;
+  sourceSessionId: string;
+  title: string | null;
+  snippet: string;
+  score: number;
+}
+
+/** The sessions most like session `id`, each recorded conversation once. */
+export async function similarSessions(id: string, signal?: AbortSignal): Promise<SimilarSession[]> {
+  type Wire = Omit<SimilarSession, "session"> & { session: WireSession | null };
+  const got = await api<{ sessions: Wire[] }>(`/api/sessions/${encodeURIComponent(id)}/similar`, { signal });
+  return got.sessions.map((s) => ({ ...s, session: s.session ? fromWire(s.session) : null }));
+}

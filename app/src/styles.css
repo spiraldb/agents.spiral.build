@@ -169,8 +169,10 @@
 /* ---------- Search ---------- */
 .at-results { display: grid; gap: 12px; }
 .at-matches li { display: grid; grid-template-columns: 72px 120px minmax(0, 1fr); gap: 12px; align-items: baseline; padding: 10px 16px; font-size: 13px; }
-.at-matches time { font: 400 13px/1.45 var(--sp-font-mono); color: var(--sp-ink-muted); font-variant-numeric: tabular-nums; }
+.at-matches time, .at-similarity { font: 400 13px/1.45 var(--sp-font-mono); color: var(--sp-ink-muted); font-variant-numeric: tabular-nums; }
 .at-match-body { display: grid; gap: 4px; min-width: 0; }
+.at-similar li { grid-template-columns: 48px minmax(0, 1fr); }
+.at-similar .at-note { overflow-wrap: anywhere; }
 .at-match-snippet { color: var(--sp-ink); overflow-wrap: anywhere; }
 .at-feed-session { color: var(--sp-ink-body); text-underline-offset: 0.18em; }
 .at-match-snippet mark { padding: 0 1px; border-radius: 2px; background: color-mix(in srgb, var(--sp-ink) 14%, transparent); color: var(--sp-ink); }

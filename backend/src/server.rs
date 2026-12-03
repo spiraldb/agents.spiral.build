@@ -32,6 +32,7 @@ use crate::log;
 use crate::reads;
 use crate::role::ReplayerRole;
 use crate::sessions;
+use crate::similar::{self, Embedder};
 use crate::snapshot::{self, Snapshot};
 
 /// An HTTP error with the `detail` the app shows.
@@ -108,6 +109,7 @@ pub struct AppState {
     pub snapshot: Arc<Snapshot>,
     pub insight_counts: Arc<InsightCounts>,
     pub followed: Arc<FollowedSessions>,
+    pub embedder: Arc<Embedder>,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -153,9 +155,14 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sessions/{session_id}/summary", get(sessions::summary))
         .route("/api/insights", get(insights::insights))
         .route("/api/search", get(insights::search))
+        .route("/api/search/similar", get(similar::similar_prompts))
         .route(
             "/api/sessions/{session_id}/events",
             get(reads::session_events),
+        )
+        .route(
+            "/api/sessions/{session_id}/similar",
+            get(similar::similar_sessions),
         )
         .route(
             "/api/replayer",
@@ -202,6 +209,7 @@ pub async fn serve(config: Config) -> Result<()> {
         snapshot: Arc::default(),
         insight_counts: Arc::default(),
         followed: Arc::default(),
+        embedder: Arc::new(Embedder::from_env()?),
     };
     // Without the installation's credentials, pages read the tables themselves.
     if config.serve_app && config.platform.installation().is_ok() {

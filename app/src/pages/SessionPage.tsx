@@ -20,6 +20,7 @@ import {
   type TraceEvent,
 } from "../data/sessionEvents.ts";
 import { OutcomeCard } from "../components/Outcome.tsx";
+import { similarSessions, type SimilarSession } from "../data/insights.ts";
 import { ago, compact, duration, harnessKey, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
@@ -165,6 +166,8 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
       {loaded?.outcome && <OutcomeCard outcome={loaded.outcome} />}
 
       {subagents.length > 0 && <SubagentTimeline parent={session} subagents={subagents} />}
+
+      {!isPanel && !session.parentId && <SimilarSessions id={session.id} />}
 
       {error && <p className="at-error">Cannot read this session: {error}</p>}
       {!loaded && !error && (
@@ -456,4 +459,49 @@ function seconds(ms: number): string {
 function preview(body: string): string {
   const line = body.replace(/\s+/g, " ").trim();
   return line.length > 160 ? `${line.slice(0, 159)}…` : line;
+}
+
+/** The sessions closest to this one in what was asked, each recorded conversation once. */
+function SimilarSessions({ id }: { id: string }) {
+  const [similar, setSimilar] = useState<SimilarSession[]>();
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    const controller = new AbortController();
+    setSimilar(undefined);
+    setError(undefined);
+    similarSessions(id, controller.signal).then(setSimilar, (e: unknown) => {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e));
+    });
+    return () => controller.abort();
+  }, [id]);
+  return (
+    <Section title="Similar sessions" description={<p>Sessions closest to this one in what the user asked, ranked by Spiral's vector search.</p>}>
+      {error ? (
+        <p className="at-error">Cannot find similar sessions: {error}</p>
+      ) : !similar ? (
+        <p className="at-note at-loading">
+          <Spinner size="sm" />
+          Finding similar sessions…
+        </p>
+      ) : similar.length === 0 ? (
+        <p className="at-note">No similar session found.</p>
+      ) : (
+        <ol className="at-list at-matches at-similar">
+          {similar.map((s) => (
+            <li key={s.sourceSessionId}>
+              <span className="at-similarity" title="How close in meaning, from 0 to 100">{Math.round(s.score * 100)}</span>
+              <div className="at-match-body">
+                {s.session ? (
+                  <Link to={`/sessions/${encodeURIComponent(s.session.id)}`} className="at-feed-session">{sessionTitle(s.session)}</Link>
+                ) : (
+                  <span>{s.title ?? "Not replaying right now"}</span>
+                )}
+                <p className="at-note">{s.snippet}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      )}
+    </Section>
+  );
 }
