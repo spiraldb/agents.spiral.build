@@ -5,6 +5,7 @@ import { countThrough, type LiveEvent, type Session } from "../data/liveStore.ts
 import { duration, harnessKey, type HarnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { useWidth } from "./useWidth.ts";
+import { Fact, Facts } from "./Facts.tsx";
 
 const MAX_LANES = 14;
 const LANE = 30;
@@ -205,8 +206,12 @@ export function LiveRibbon({ events, byId, now, clock, windowMs, span, nowLabel,
           <line className="at-ribbon-now" x1={label.width + plot} x2={label.width + plot} y1={AXIS - 4} y2={height} />
         </svg>
       )}
-      {lanes.length === 0 && <p className="at-ribbon-note">No session reported an event in the past {span}.</p>}
-      {lanes.length > MAX_LANES && <p className="at-ribbon-note">{lanes.length - MAX_LANES} more sessions reported events in the past {span}</p>}
+      {lanes.length === 0 && <p className="at-ribbon-note">No session reported an event in the range.</p>}
+      {lanes.length > MAX_LANES && (
+        <Facts className="at-ribbon-note">
+          <Fact label="Sessions not shown">{lanes.length - MAX_LANES}</Fact>
+        </Facts>
+      )}
     </div>
   );
 }
