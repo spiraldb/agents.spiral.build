@@ -159,10 +159,13 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
         </p>
       )}
       <dl className="at-scoreboard">
-        <div>
-          <dt>Sessions replaying at once</dt>
-          <dd>{compact(replayer.activeSessions)}</dd>
-        </div>
+        {/* Operators read the number beside the slider. */}
+        {!replayer.canChange && (
+          <div>
+            <dt>Sessions replaying at once</dt>
+            <dd>{compact(replayer.activeSessions)}</dd>
+          </div>
+        )}
         <div>
           <dt>Sent an event, last {duration(activeMs)}</dt>
           <dd>{active === undefined ? "–" : compact(active)}</dd>

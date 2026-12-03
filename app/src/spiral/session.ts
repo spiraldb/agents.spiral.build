@@ -8,21 +8,9 @@ import { useSyncExternalStore } from "react";
 export type SessionState =
   | { status: "restoring" }
   | { status: "signed-out"; error?: string }
-  | ({ status: "signed-in" } & SessionResponse);
+  | { status: "signed-in"; user: string; organization: string; project: string; accessExpiry: number };
 
-/**
- * What `/api/browser/session` describes. `user` and `organization` are IDs; the names are for
- * display only, and are absent when Spiral did not tell the backend them.
- */
-type SessionResponse = {
-  user: string;
-  /** The person's name, else their email. */
-  userName?: string | null;
-  organization: string;
-  organizationName?: string | null;
-  project: string;
-  accessExpiry: number;
-};
+type SessionResponse = { user: string; organization: string; project: string; accessExpiry: number };
 
 const RENEW_BEFORE_MS = 60_000;
 

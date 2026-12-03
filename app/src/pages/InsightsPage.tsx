@@ -8,7 +8,7 @@ import { MeterList, type Meter } from "../components/MeterList.tsx";
 import { RangeSelect, rangeByKey } from "../components/TimeControls.tsx";
 import { loadInsights, type Insights } from "../data/insights.ts";
 import { pollLoop } from "../data/poll.ts";
-import { compact, modelName, repoName } from "../format.ts";
+import { compact, duration, modelName, repoName } from "../format.ts";
 
 /** The range the page reads unless its URL names another. */
 const DEFAULT_RANGE = rangeByKey("30m");
@@ -64,8 +64,13 @@ export function InsightsPage() {
       title="Insights"
       description={
         <>
-          What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the range;
-          outcomes cover the sessions that ended in it. The page counts again every {REFRESH_MS / 1_000} seconds.
+          <p>
+            What agents did and how sessions ended. Tool, command, prompt and file counts cover the rows observed in the range;
+            outcomes cover the sessions that ended in it.
+          </p>
+          <Facts className="at-page-facts">
+            <Fact label="Counts again every">{duration(REFRESH_MS)}</Fact>
+          </Facts>
         </>
       }
       actions={

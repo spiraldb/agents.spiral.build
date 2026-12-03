@@ -293,14 +293,7 @@ export function simulate(size: number): void {
     if (url.origin !== window.location.origin || !url.pathname.startsWith("/api/")) return passThrough(input, init);
     switch (url.pathname) {
       case "/api/browser/session":
-        return json({
-          user: "user_simulated",
-          userName: "Sam Rivera",
-          organization: "org_simulated",
-          organizationName: "Example Robotics",
-          project: `${size} simulated sessions`,
-          accessExpiry: Date.now() / 1000 + 3600,
-        });
+        return json({ user: "simulated", organization: "simulated", project: `${size} simulated sessions`, accessExpiry: Date.now() / 1000 + 3600 });
       case "/api/live":
         return json(simulation.live(url));
       case "/api/live/followed":

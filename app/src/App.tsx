@@ -47,8 +47,8 @@ export function App() {
         storageKey={SIDEBAR_STORAGE_KEY}
         actions={
           <AccountMenu
-            name={state.userName ?? "Signed in with Spiral"}
-            details={state.organizationName ? <span>{state.organizationName}</span> : undefined}
+            name={state.user}
+            details={<span>{state.organization}</span>}
             onSignOut={() => void session.signOut()}
           />
         }
