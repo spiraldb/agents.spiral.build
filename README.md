@@ -230,9 +230,9 @@ project. The backend uses the Rust `spiral-sdk` 0.1.23, whose embedded client ke
 amount of each payload it reads, so the replayer scans with one client for as long as it runs;
 the scripts use the Python `spiral-sdk` 0.16.67 or later.
 
-1. Copy a slice of the source. `export` reads hosted `agent-traces-recovery-545686`, so run it in a shell
-   without the stack's environment, signed in with `spiral login`; it writes Parquet to `data/`,
-   which git ignores. The other steps run with the stack's environment:
+1. Copy a slice of the source. `export` reads hosted `agent-traces-recovery-545686`, so run it in
+   a shell without the stack's environment, signed in with `spiral login`; it writes Parquet to
+   `data/`, which git ignores. The other steps run with the stack's environment:
 
    ```bash
    uv run backend/copy_source.py export --rows 200000
