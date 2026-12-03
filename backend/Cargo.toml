@@ -24,9 +24,12 @@ base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
 deadpool-postgres = "0.14"
+flate2 = "1"
 futures = "0.3"
 gethostname = "1"
 hkdf = "0.12"
+# The OTLP/HTTP messages agents export, in protobuf or the OTLP JSON encoding.
+opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "with-serde"] }
 parking_lot = "0.12"
 prost = "0.14"
 rand = "0.9"

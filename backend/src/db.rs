@@ -14,6 +14,7 @@ use chrono::{DateTime, Utc};
 use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
@@ -30,6 +31,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0002_active_sessions",
         include_str!("../migrations/0002_active_sessions.sql"),
     ),
+    ("0003_ingest", include_str!("../migrations/0003_ingest.sql")),
 ];
 const LEASE_RETRY: Duration = Duration::from_secs(5);
 /// How long opening a connection may take; a database that accepts a socket but never answers
@@ -100,6 +102,25 @@ pub async fn connect(url: &str) -> Result<(Client, JoinHandle<()>)> {
         let _ = connection.await;
     });
     Ok((client, task))
+}
+
+/// An ingest key to keep: its ID, Project, the prefix that names it, the hash of its secret, and
+/// who made it.
+pub struct NewIngestKey<'a> {
+    pub id: &'a str,
+    pub project: &'a str,
+    pub prefix: &'a str,
+    pub hash: &'a [u8],
+    pub created_by: &'a str,
+}
+
+/// An ingest key as its Project's page lists it; never its secret.
+pub struct IngestKey {
+    pub id: String,
+    pub prefix: String,
+    pub created_by: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -368,6 +389,99 @@ impl Store {
             rows_last_15_minutes: recent.get(1),
             holder_active: holder.is_some_and(|row| row.get(0)),
         })
+    }
+    /// Keep a new ingest key of `project`, by the hash of its secret.
+    pub async fn create_ingest_key(&self, key: &NewIngestKey<'_>) -> Result<()> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO ingest_keys (id, project_id, prefix, key_hash, created_by) \
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &key.id,
+                    &key.project,
+                    &key.prefix,
+                    &key.hash as &(dyn ToSql + Sync),
+                    &key.created_by,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The keys of `project` that are not revoked, newest first.
+    pub async fn ingest_keys(&self, project: &str) -> Result<Vec<IngestKey>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, prefix, created_by, created_at, last_used_at FROM ingest_keys \
+                 WHERE project_id = $1 AND revoked_at IS NULL ORDER BY created_at DESC",
+                &[&project],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|row| IngestKey {
+                id: row.get(0),
+                prefix: row.get(1),
+                created_by: row.get(2),
+                created_at: row.get(3),
+                last_used_at: row.get(4),
+            })
+            .collect())
+    }
+
+    /// Revoke key `id` of `project`; whether there was such a key to revoke.
+    pub async fn revoke_ingest_key(&self, project: &str, id: &str) -> Result<bool> {
+        let client = self.client().await?;
+        let revoked = client
+            .execute(
+                "UPDATE ingest_keys SET revoked_at = now() \
+                 WHERE project_id = $1 AND id = $2 AND revoked_at IS NULL",
+                &[&project, &id],
+            )
+            .await?;
+        Ok(revoked == 1)
+    }
+
+    /// The key whose secret hashes to `hash`, unless it is revoked, as `(id, project)`; marks it
+    /// used.
+    pub async fn ingest_key(&self, hash: &[u8]) -> Result<Option<(String, String)>> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "UPDATE ingest_keys SET last_used_at = now() \
+                 WHERE key_hash = $1 AND revoked_at IS NULL RETURNING id, project_id",
+                &[&hash],
+            )
+            .await?;
+        Ok(row.map(|row| (row.get(0), row.get(1))))
+    }
+
+    /// The Projects that have a key that is not revoked.
+    pub async fn ingest_projects(&self) -> Result<Vec<String>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT DISTINCT project_id FROM ingest_keys WHERE revoked_at IS NULL",
+                &[],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// The next `batch_seq` of `project`'s ingest.
+    pub async fn next_ingest_batch(&self, project: &str) -> Result<i64> {
+        let client = self.client().await?;
+        let row = client
+            .query_one(
+                "INSERT INTO ingest_batches (project_id, next_batch) VALUES ($1, 1) \
+                 ON CONFLICT (project_id) DO UPDATE SET next_batch = ingest_batches.next_batch + 1 \
+                 RETURNING next_batch - 1",
+                &[&project],
+            )
+            .await?;
+        Ok(row.get(0))
     }
 
     /// Hold the project's replay lease, waiting while another backend holds it; None when

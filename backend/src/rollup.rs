@@ -683,6 +683,18 @@ fn segments(rows: &RecordBatch) -> Result<Vec<Vec<RecordBatch>>> {
     Ok(segments)
 }
 
+/// The rollups of `events` rows that arrived without the replay, such as an agent's own log
+/// records: as the roller rolls the replay's, with no session outcomes.
+pub fn roll_events(rows: &RecordBatch) -> Result<Rolled> {
+    let schema = rows.schema();
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    fields.push(Field::new("failed", DataType::Boolean, true));
+    let mut columns = rows.columns().to_vec();
+    columns.push(Arc::clone(column(rows, "tool_failed")?));
+    let with_failed = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?;
+    roll(&with_failed, &HashMap::new())
+}
+
 /// The rollup tables' names, schemas, sort orders and lookup columns, for `setup`.
 pub fn tables() -> [(
     &'static str,

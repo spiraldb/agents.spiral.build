@@ -16,6 +16,7 @@ import { KINDS, type Kind } from "../data/kinds.ts";
 import { BUCKET_MS, type Bucket, type FeedItem, type Session } from "../data/liveStore.ts";
 import { clock, compact, duration, harnessKey } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
+import { isDemoProject } from "../data/projects.ts";
 
 /** Points in each throughput line, whatever the range. */
 const SERIES_POINTS = 30;
@@ -57,7 +58,8 @@ export function LivePage() {
   const subagents = active.filter((s) => s.parentId).length;
   const sessions = active.length - subagents;
   const states = countStates(active);
-  const followed = useFollowedSessions(asOf - range.ms);
+  const isDemo = isDemoProject();
+  const followed = useFollowedSessions(asOf - range.ms, isDemo);
   const nowLabel = pausedAt === undefined ? "now" : clock(pausedAt);
 
   return (
@@ -86,7 +88,7 @@ export function LivePage() {
         />
       }
     >
-      <ReplayerControls active={sessions} activeMs={ACTIVE_MS} readMs={live.readMs} />
+      {isDemo && <ReplayerControls active={sessions} activeMs={ACTIVE_MS} readMs={live.readMs} />}
 
       <section className="at-overview" aria-label="What agents are doing">
         <SessionStates sessions={sessions} subagents={subagents} counts={states} />
@@ -109,6 +111,7 @@ export function LivePage() {
       </Section>
 
       <section className="at-activity" aria-label="Sessions event by event">
+        {isDemo && (
         <Section
           title="Newest sessions"
           description={
@@ -141,6 +144,7 @@ export function LivePage() {
             <p className="at-note at-ribbon-pending">Picking the newest sessions…</p>
           )}
         </Section>
+        )}
         <Happenings items={live.feed} byId={live.byId} asOf={asOf} onOpen={setPanel} />
       </section>
 

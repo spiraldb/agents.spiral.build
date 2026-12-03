@@ -1,5 +1,6 @@
 import { api } from "../spiral/session.ts";
 import { fromWire, type Session, type WireSession } from "./liveStore.ts";
+import { projectApi } from "./projects.ts";
 
 /** What `/api/insights` reports for the rows observed since a time. */
 export interface Insights {
@@ -25,7 +26,8 @@ export interface SearchMatch {
 }
 
 export function loadInsights(sinceMs: number, signal?: AbortSignal): Promise<Insights> {
-  return api<Insights>(`/api/insights?since_ms=${Math.floor(sinceMs)}`, { signal });
+  return api<Insights>(
+    projectApi(`/insights?since_ms=${Math.floor(sinceMs)}`), { signal });
 }
 
 /** The newest matches, and the sessions they are in. */
@@ -35,7 +37,8 @@ export async function search(
   signal?: AbortSignal,
 ): Promise<{ matches: SearchMatch[]; sessions: Map<string, Session> }> {
   const params = new URLSearchParams({ q: query, since_ms: String(Math.floor(sinceMs)) });
-  const got = await api<{ matches: SearchMatch[]; sessions: Record<string, WireSession> }>(`/api/search?${params}`, { signal });
+  const got = await api<{ matches: SearchMatch[]; sessions: Record<string, WireSession> }>(
+    projectApi(`/search?${params}`), { signal });
   return { matches: got.matches, sessions: new Map(Object.entries(got.sessions ?? {}).map(([id, s]) => [id, fromWire(s)])) };
 }
 
@@ -55,7 +58,8 @@ export async function searchSimilar(
   signal?: AbortSignal,
 ): Promise<{ matches: SimilarMatch[]; sessions: Map<string, Session> }> {
   const params = new URLSearchParams({ q: query, since_ms: String(Math.floor(sinceMs)) });
-  const got = await api<{ matches: SimilarMatch[]; sessions: Record<string, WireSession> }>(`/api/search/similar?${params}`, { signal });
+  const got = await api<{ matches: SimilarMatch[]; sessions: Record<string, WireSession> }>(
+    projectApi(`/search/similar?${params}`), { signal });
   return { matches: got.matches, sessions: new Map(Object.entries(got.sessions ?? {}).map(([id, s]) => [id, fromWire(s)])) };
 }
 
@@ -72,6 +76,7 @@ export interface SimilarSession {
  * `indexed` until the session's first prompt has a vector. */
 export async function similarSessions(id: string, signal?: AbortSignal): Promise<{ sessions: SimilarSession[]; indexed: boolean }> {
   type Wire = Omit<SimilarSession, "session"> & { session: WireSession | null };
-  const got = await api<{ sessions: Wire[]; indexed: boolean }>(`/api/sessions/${encodeURIComponent(id)}/similar`, { signal });
+  const got = await api<{ sessions: Wire[]; indexed: boolean }>(
+    projectApi(`/sessions/${encodeURIComponent(id)}/similar`), { signal });
   return { indexed: got.indexed, sessions: got.sessions.map((s) => ({ ...s, session: s.session ? fromWire(s.session) : null })) };
 }

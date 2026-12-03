@@ -26,6 +26,7 @@ use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::platform::{
     BRANCH, PROMPT_VECTOR_INDEX, SESSION_VECTOR_INDEX, SESSION_VECTORS, SESSIONS,
 };
+use crate::projects::ProjectScope;
 use crate::reads::{ROW_ID, expression, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::by_id;
@@ -157,6 +158,7 @@ fn unit(values: Vec<f64>) -> Vec<f64> {
 /// `q` in meaning, each prompt text once.
 pub async fn similar_prompts(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
@@ -175,7 +177,7 @@ pub async fn similar_prompts(
     let since_ms = query_int(&query, "since_ms", now_ms() - WINDOW_MS)?;
     // The model call is paid for by the app: only a caller whose own credentials open the index
     // makes one.
-    let index = user_index(&state, &headers, PROMPT_VECTOR_INDEX).await?;
+    let index = user_index(&state, &headers, &scope.id, PROMPT_VECTOR_INDEX).await?;
     let vector = state
         .embedder
         .embed_query(&q)
@@ -218,7 +220,7 @@ pub async fn similar_prompts(
         .iter()
         .filter_map(|m| m["sessionId"].as_str().map(str::to_owned))
         .collect();
-    let shown = sessions_by_id(&state, &headers, &ids, since_ms).await?;
+    let shown = sessions_by_id(&state, &scope, &headers, &ids, since_ms).await?;
     Ok(Json(json!({ "matches": matches, "sessions": shown })))
 }
 
@@ -226,13 +228,14 @@ pub async fn similar_prompts(
 /// recorded conversation once. A session has a vector from its first prompt on.
 pub async fn similar_sessions(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
-    Path(session_id): Path<String>,
+    Path((_, session_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
     let since_ms = now_ms() - WINDOW_MS;
     let (vectors, index) = tokio::try_join!(
-        user_table(&state, &headers, SESSION_VECTORS),
-        user_index(&state, &headers, SESSION_VECTOR_INDEX),
+        user_table(&state, &headers, &scope.id, SESSION_VECTORS),
+        user_index(&state, &headers, &scope.id, SESSION_VECTOR_INDEX),
     )?;
     let read = async {
         // `session_embeddings` keeps a bloom filter on `session_id`, so this reads few files.
@@ -303,7 +306,7 @@ pub async fn similar_sessions(
         return Ok(Json(json!({ "sessions": [], "indexed": false })));
     };
     let ids: HashSet<String> = found.iter().map(|(id, ..)| id.clone()).collect();
-    let shown = sessions_by_id(&state, &headers, &ids, since_ms).await?;
+    let shown = sessions_by_id(&state, &scope, &headers, &ids, since_ms).await?;
     let similar: Vec<Value> = found
         .into_iter()
         .map(|(id, title, text, distance)| {
@@ -319,17 +322,18 @@ pub async fn similar_sessions(
     Ok(Json(json!({ "sessions": similar, "indexed": true })))
 }
 
-/// The Vector Index `name`, opened with the caller's own credentials.
+/// The Vector Index `name` of Project `project`, opened with the caller's own credentials.
 async fn user_index(
     state: &AppState,
     headers: &HeaderMap,
+    project: &str,
     name: &str,
 ) -> Result<VectorIndex, ApiError> {
     let caller = state.auth.caller(headers)?;
     let client = state.auth.client(&caller)?;
     let unreadable = |_| ApiError::new(404, format!("{name} is not readable"));
     client
-        .project(&state.config.platform.project)
+        .project(project)
         .map_err(unreadable)?
         .vector_index(BRANCH, name)
         .await
@@ -375,10 +379,11 @@ fn vector(rows: &RecordBatch) -> Result<Vec<f64>> {
         .collect())
 }
 
-/// What the summaries hold of the sessions `ids`, active since `since_ms`, by ID: from the
-/// backend's snapshot when it holds that window, or read with the caller's credentials.
+/// What the summaries hold of the sessions `ids`, active since `since_ms`, by ID: from the demo's
+/// snapshot when it holds that window, or read with the caller's credentials.
 async fn sessions_by_id(
     state: &AppState,
+    scope: &ProjectScope,
     headers: &HeaderMap,
     ids: &HashSet<String>,
     since_ms: i64,
@@ -386,7 +391,9 @@ async fn sessions_by_id(
     if ids.is_empty() {
         return Ok(serde_json::Map::new());
     }
-    if let Some(all) = state.snapshot.sessions_since(since_ms) {
+    if scope.is_demo
+        && let Some(all) = state.snapshot.sessions_since(since_ms)
+    {
         admit(state, headers, &[SESSIONS]).await?;
         return Ok(all
             .into_iter()
@@ -394,7 +401,7 @@ async fn sessions_by_id(
             .map(|s| (s.id.clone(), s.json()))
             .collect());
     }
-    let table = user_table(state, headers, SESSIONS).await?;
+    let table = user_table(state, headers, &scope.id, SESSIONS).await?;
     by_id(&table, ids).await.map_err(ApiError::internal)
 }
 

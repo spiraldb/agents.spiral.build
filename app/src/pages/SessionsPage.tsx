@@ -13,6 +13,7 @@ import { pollLoop } from "../data/poll.ts";
 import { agentName, ago, compact, duration, harnessKey, modelName, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
+import { projectApi } from "../data/projects.ts";
 
 const COLUMNS = 11;
 /** How often the list reads again while it is open. */
@@ -103,7 +104,8 @@ export function SessionsPage() {
           const search = new URLSearchParams(requestKey.split("|")[0]);
           search.set("since_ms", String(Date.now() - reach.ms));
           try {
-            const body = await api<SessionList>(`/api/sessions?${search}`);
+            const body = await api<SessionList>(
+    projectApi(`/sessions?${search}`));
             if (cancelled) return;
             setError(undefined);
             setList({

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { api } from "../spiral/session.ts";
 import type { LiveEvent } from "./liveStore.ts";
 import { pollLoop } from "./poll.ts";
+import { projectApi } from "./projects.ts";
 
 /** What `/api/live/followed` returns: the sessions the lanes follow and their events, as columns. */
 interface FollowedReply {
@@ -31,15 +32,16 @@ const num = (value: unknown): number => (typeof value === "number" ? value : 0);
  * every viewer, the newest still working, each kept while it works, and holds their events, so
  * a read returns them whole: a lane keeps its events while its session is followed.
  */
-export function useFollowedSessions(sinceMs: number): Followed {
+export function useFollowedSessions(sinceMs: number, isFollowed = true): Followed {
   const since = useRef(sinceMs);
   since.current = sinceMs;
   const [followed, setFollowed] = useState<Followed>({ ids: [], events: [], isReady: false });
   useEffect(
     () =>
-      pollLoop(
+      !isFollowed ? undefined : pollLoop(
         async () => {
-          const got = await api<FollowedReply>(`/api/live/followed?since_ms=${Math.floor(since.current)}`);
+          const got = await api<FollowedReply>(
+    projectApi(`/live/followed?since_ms=${Math.floor(since.current)}`));
           if (!got.events) return;
           const c = got.events;
           const events: LiveEvent[] = (c.session_id ?? [])
@@ -54,7 +56,7 @@ export function useFollowedSessions(sinceMs: number): Followed {
         },
         { minIntervalMs: READ_EVERY_MS },
       ),
-    [],
+    [isFollowed],
   );
   return followed;
 }

@@ -22,6 +22,7 @@ use spiral::{ScanOptions, Table};
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::events::{PROMPT, TOOL_CALL};
 use crate::platform::{LIVE, SESSIONS};
+use crate::projects::ProjectScope;
 use crate::reads::{expression, named, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::{Session, active_since, by_id, rollup_table, sessions};
@@ -166,22 +167,25 @@ pub(crate) fn counted(batch: &arrow_array::RecordBatch, names: &[&str]) -> Resul
 /// What agents did in a window: tool calls and failures per tool, Bash commands by category,
 /// prompts by intent and pushback, and the files tools read and changed most.
 ///
-/// The backend's counts and snapshot answer the windows they hold; others read the tables.
+/// For the demo, the backend's counts and snapshot answer the windows they hold; others read the
+/// tables.
 pub async fn insights(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let since_ms = query_int(&query, "since_ms", 0)?;
-    if let Some(counted) = state.insight_counts.counted(since_ms)
+    if scope.is_demo
+        && let Some(counted) = state.insight_counts.counted(since_ms)
         && let Some(window_sessions) = state.snapshot.sessions_since(since_ms)
     {
         admit(&state, &headers, &[LIVE, SESSIONS]).await?;
         return Ok(Json(respond(counted, &window_sessions)));
     }
     let (table, rollup) = tokio::try_join!(
-        user_table(&state, &headers, LIVE),
-        rollup_table(&state, &headers)
+        user_table(&state, &headers, &scope.id, LIVE),
+        rollup_table(&state, &headers, &scope.id)
     )?;
     let read = async {
         let window = since(since_ms)?;
@@ -341,6 +345,7 @@ fn snippet(text: &str, needle: &str) -> String {
 /// newest first: what a prompt said, or a tool's input such as a command or a file path.
 pub async fn search(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
@@ -353,8 +358,8 @@ pub async fn search(
         return Err(ApiError::new(422, "Search for at least two characters."));
     }
     let (table, rollup) = tokio::try_join!(
-        user_table(&state, &headers, LIVE),
-        rollup_table(&state, &headers)
+        user_table(&state, &headers, &scope.id, LIVE),
+        rollup_table(&state, &headers, &scope.id)
     )?;
     let read = async {
         let pattern = format!("(?i){}", literal_pattern(&q));

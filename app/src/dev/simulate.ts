@@ -288,9 +288,12 @@ export function simulate(size: number): void {
   window.fetch = async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, window.location.href);
     if (url.origin !== window.location.origin || !url.pathname.startsWith("/api/")) return passThrough(input, init);
-    switch (url.pathname) {
+    // The simulation is the demo Project: its pages' routes answer under any Project's path.
+    switch (url.pathname.replace(/^\/api\/projects\/[^/]+\//, "/api/")) {
       case "/api/browser/session":
         return json({ user: "simulated", organization: "simulated", project: `${size} simulated sessions`, accessExpiry: Date.now() / 1000 + 3600 });
+      case "/api/projects":
+        return json({ projects: [{ id: "simulated", isDemo: true }], demo: "simulated" });
       case "/api/live":
         return json(simulation.live(url));
       case "/api/live/followed":

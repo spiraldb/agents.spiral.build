@@ -2,6 +2,7 @@ import { api } from "../spiral/session.ts";
 import { isKind, type Kind } from "./kinds.ts";
 import { Playhead } from "./playhead.ts";
 import { pollLoop } from "./poll.ts";
+import { projectApi } from "./projects.ts";
 
 /** How far before the shown time the store keeps activity, unless a view asks for more (`retain`). */
 const DEFAULT_RETAIN_MS = 30 * 60_000;
@@ -238,7 +239,8 @@ export class LiveStore {
       after_activity: String(this.afterActivity),
       after_sessions: String(this.afterSessions),
     });
-    const got = await api<LivePoll>(`/api/live?${params}`);
+    const got = await api<LivePoll>(
+    projectApi(`/live?${params}`));
     const readMs = Date.now() - started;
     if (generation !== this.generation) return;
     for (const [second, kind, events, tokens] of got.activity) {

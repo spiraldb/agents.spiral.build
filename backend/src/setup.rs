@@ -159,7 +159,7 @@ async fn create_rollups(client: &Client, platform: &Platform) -> Result<()> {
     Ok(())
 }
 
-async fn create_empty(
+pub(crate) async fn create_empty(
     client: &Client,
     project: &spiral::Project,
     project_id: &str,
@@ -178,7 +178,7 @@ async fn create_empty(
 
 /// Sort `name` by `ordering` and give `lookup` a bloom filter: before any rows, as files written
 /// earlier never get them.
-async fn order(
+pub(crate) async fn order(
     client: &Client,
     project_id: &str,
     name: &str,
@@ -282,6 +282,30 @@ async fn create_vector_indexes(client: &Client, project_id: &str) -> Result<()> 
                 .await
                 .with_context(|| format!("create the Automation '{name}'"))?;
         log!("created the Automation '{name}' ({trigger_id}), every {REFRESH_EVERY} s");
+    }
+    Ok(())
+}
+
+/// Create a tenant Project's `events` and rollup tables where they are missing, as the
+/// installation: the OTLP receiver appends to them. An installation can create tables but not
+/// Automations, so the receiver's writers ask for folds as they ingest and the backend asks for
+/// maintenance itself (see `ingest`).
+pub async fn ensure_tenant(client: &Client, project_id: &str) -> Result<()> {
+    let project = client.project(project_id)?;
+    let tables = [(
+        LIVE,
+        events::schema(),
+        &LIVE_ORDERING[..],
+        Some(LIVE_LOOKUP),
+    )]
+    .into_iter()
+    .chain(rollup::tables());
+    for (name, schema, ordering, lookup) in tables {
+        if has_table(&main_head(client, project_id).await?, name).await? {
+            continue;
+        }
+        create_empty(client, &project, project_id, name, schema).await?;
+        order(client, project_id, name, ordering, lookup).await?;
     }
     Ok(())
 }

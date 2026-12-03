@@ -435,7 +435,7 @@ pub async fn admit(
     try_join_all(
         unchecked
             .iter()
-            .map(|table| user_table(state, headers, table)),
+            .map(|table| user_table(state, headers, &state.config.platform.project, table)),
     )
     .await?;
     let until = (now + ADMIT_SECONDS).min(caller.expires);

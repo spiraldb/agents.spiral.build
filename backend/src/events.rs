@@ -16,8 +16,9 @@
 //!   input in theirs, so a mapping from them subtracts it.
 //!
 //! Text the agent redacts by default (prompts, responses, tool input and output) is null when it
-//! does. The replay fills the table from SWE-chat's observations (`from_observations`); the
-//! columns after `resource` are the replay's own bookkeeping.
+//! does. The replay fills the table from SWE-chat's observations (`from_observations`), and the
+//! OTLP receiver from the agents' own log records (`otlp`). The columns after `resource` are
+//! bookkeeping: the replay's, or the receiver's request number in `batch_seq`.
 
 use std::sync::Arc;
 
@@ -48,6 +49,10 @@ pub const TOOL_CALL: &str = "tool_call";
 pub const TOOL_RESULT: &str = "tool_result";
 /// A summary that replaced a compacted stretch of the conversation.
 pub const COMPACTION: &str = "compaction";
+/// A request to the model, with its usage.
+pub const API_REQUEST: &str = "api_request";
+/// A request to the model that failed.
+pub const API_ERROR: &str = "api_error";
 /// The session as a whole, which carries its outcome once it ended.
 pub const SESSION: &str = "session";
 /// Harness bookkeeping: attachments, progress, streamed output.

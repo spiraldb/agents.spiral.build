@@ -26,6 +26,7 @@ use spiral::{Expression, NamedExpression, ScanOptions, Table};
 use crate::arrow_util::{column, read_all, row_ids, without};
 use crate::outcomes::session_outcome;
 use crate::platform::{BRANCH, LIVE};
+use crate::projects::ProjectScope;
 use crate::server::{ApiError, AppState, query_int};
 
 pub(crate) const ROW_ID: &str = "_row_id";
@@ -235,17 +236,18 @@ pub(crate) fn observed_since(since_ms: i64) -> Result<Expr> {
     ))
 }
 
-/// Table `name` of the live project, opened with the signed-in user's own credential: a 404 when
+/// Table `name` of Project `project`, opened with the signed-in user's own credential: a 404 when
 /// the user cannot read it.
 pub(crate) async fn user_table(
     state: &AppState,
     headers: &HeaderMap,
+    project: &str,
     name: &str,
 ) -> Result<Table, ApiError> {
     let caller = state.auth.caller(headers)?;
     let client = state.auth.client(&caller)?;
     let project = client
-        .project(&state.config.platform.project)
+        .project(project)
         .map_err(|_| ApiError::new(404, format!("{name} is not readable")))?;
     project
         .table(BRANCH, name)
@@ -273,19 +275,21 @@ pub(crate) fn in_session(session_id: &str, since_ns: Option<i64>) -> Result<Expr
     })
 }
 
-/// One session's rows after row ID `after`, bounded by the session's first event when the
+/// One session's rows after row ID `after`, bounded by the session's first event when the demo's
 /// snapshot holds it.
 pub async fn session_events(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
-    Path(session_id): Path<String>,
+    Path((_, session_id)): Path<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let after = query_int(&query, "after", -1)?;
-    let table = user_table(&state, &headers, LIVE).await?;
-    let since_ns = state
-        .snapshot
-        .first_event_at(&session_id)
+    let table = user_table(&state, &headers, &scope.id, LIVE).await?;
+    let since_ns = scope
+        .is_demo
+        .then(|| state.snapshot.first_event_at(&session_id))
+        .flatten()
         .map(|ns| ns - ROLLUP_GAP_NS);
     let read = async {
         let scan = table

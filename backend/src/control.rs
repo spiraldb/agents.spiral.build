@@ -18,6 +18,7 @@ use spiral::api::authorization::PermissionBatchRequest;
 
 use crate::auth::Caller;
 use crate::platform::{BRANCH, LIVE};
+use crate::projects::ProjectScope;
 use crate::server::{ApiError, AppState};
 
 const PERMISSION: &str = "table:write";
@@ -139,6 +140,15 @@ async fn can_change(state: &AppState, caller: &Caller, fresh: bool) -> bool {
     allowed
 }
 
+/// Only the demo has a replayer; another Project's answers like a missing route.
+fn demo_only(scope: &ProjectScope) -> Result<(), ApiError> {
+    if scope.is_demo {
+        Ok(())
+    } else {
+        Err(ApiError::new(404, "Not Found"))
+    }
+}
+
 async fn check(state: &AppState, caller: &Caller) -> bool {
     let Ok(client) = state.auth.client(caller) else {
         return false;
@@ -214,17 +224,21 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
 
 pub async fn get_replayer(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    demo_only(&scope)?;
     let caller = state.auth.caller(&headers)?;
     Ok(Json(describe(&state, &caller).await?))
 }
 
 pub async fn put_replayer(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
+    demo_only(&scope)?;
     let change = Change::parse(&body)?;
     if !state.auth.same_origin(&headers) {
         return Err(ApiError::new(403, "change the replayer from the app"));

@@ -228,6 +228,32 @@ Within one run, an ingest that fails is retried with the same rows on the same h
 writer stores them once. So no batch is skipped or there twice. Fold Tasks run on the project's
 Worker pool; without one, ingested rows wait, and a start waits in step 2.
 
+## Your own agents
+
+Besides the demo, a viewer can send their own agents' telemetry to a Spiral Project of theirs
+and pick it from the Project menu, which lists the demo and the viewer's Projects that the app's
+installation in their Organization reaches. Every page's route names its Project
+(`/api/projects/{project}/...`) and reads it with the viewer's own credential; only the demo has
+the backend's in-memory copies, the replay's controls and the Vector Indexes.
+
+- **Connect.** On the Connect page, someone who may write to the Project has the backend create
+  its `events`, `activity_by_second` and `session_updates` tables, as its installation, and
+  issue an ingest key: `agt_` and 43 random characters, shown once and kept in PostgreSQL as a
+  SHA-256 hash (`ingest_keys`). Spiral's credentials last at most a quarter of an hour and some
+  agents can only send a fixed header, so the key is the app's own; it can be revoked there.
+- **Export.** Claude Code, Codex and Gemini CLI export OTLP/HTTP log records to `/v1/logs`
+  (protobuf or JSON, gzip or not) with the key in `x-agents-key` or as a bearer token. The key
+  alone names the Project. `backend/src/otlp.rs` maps each agent's records to `events` rows
+  and leaves out Codex's streamed progress; `/v1/metrics` and `/v1/traces` are accepted and
+  dropped. The Connect page shows each agent's settings with the Project's endpoint.
+- **Write.** Each accepted export is one batch (`ingest_batches` numbers them per Project): the
+  backend ingests the rows into `events` and their rollups into the summary tables in the same
+  request, so a tenant needs no roller. The writers ask for folds as they ingest; the installation
+  cannot create Automations, so the backend asks for each tenant table's maintenance every 15
+  minutes. A Project needs a Worker pool to run them.
+- **Grant.** The installation must reach the Project: an Organization owner selects it, or every
+  Project, for Agents' installation in Spiral Studio.
+
 ## Run it on a local stack
 
 You need Rust (`rust-toolchain.toml` pins the version), [uv](https://docs.astral.sh/uv/), Node 20

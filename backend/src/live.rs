@@ -20,6 +20,7 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::platform::{ACTIVITY, SESSIONS};
+use crate::projects::ProjectScope;
 use crate::reads::{expression, timestamp_literal, user_table};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::{active_since, sessions};
@@ -112,9 +113,10 @@ pub async fn activity_rows(table: &Table, after: i64, since_ms: i64) -> Result<R
 /// cursor below zero asks for a first read: the window's activity and the sessions active in the
 /// last few minutes. The page adds what it gets to what it has.
 ///
-/// The snapshot answers whatever it holds; the rest reads the rollups.
+/// For the demo, the snapshot answers whatever it holds; the rest reads the rollups.
 pub async fn poll(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
@@ -122,16 +124,17 @@ pub async fn poll(
     let after_activity = query_int(&query, "after_activity", -1)?;
     let after_sessions = query_int(&query, "after_sessions", -1)?;
     let now_ms = chrono::Utc::now().timestamp_millis();
-    if let Some(found) = state
-        .snapshot
-        .live(since_ms, after_activity, after_sessions, now_ms)
+    if scope.is_demo
+        && let Some(found) = state
+            .snapshot
+            .live(since_ms, after_activity, after_sessions, now_ms)
     {
         admit(&state, &headers, &[ACTIVITY, SESSIONS]).await?;
         return Ok(Json(found));
     }
     let (activity_table, session_table) = tokio::try_join!(
-        user_table(&state, &headers, ACTIVITY),
-        user_table(&state, &headers, SESSIONS),
+        user_table(&state, &headers, &scope.id, ACTIVITY),
+        user_table(&state, &headers, &scope.id, SESSIONS),
     )?;
     let recent = if after_sessions < 0 {
         active_since(now_ms - RECENT_MS)

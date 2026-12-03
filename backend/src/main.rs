@@ -17,11 +17,14 @@ mod db;
 mod engine;
 mod events;
 mod followed;
+mod ingest;
 mod insight_counts;
 mod insights;
 mod live;
+mod otlp;
 mod outcomes;
 mod platform;
+mod projects;
 mod reads;
 mod role;
 mod rollup;
@@ -67,8 +70,8 @@ enum Command {
     Serve,
     /// Create the tables, their Automations and the Vector Indexes where they are missing.
     ///
-    /// Creating them needs a user's access token in AGENT_TRACES_SETUP_TOKEN: Spiral runs
-    /// Automations as a user or workload, and the installation cannot publish tables. Without the
+    /// Creating them needs a user's access token in AGENT_TRACES_SETUP_TOKEN: only a user's or a
+    /// workload's own credential may create Automations, not the installation's. Without the
     /// token it checks, as the installation, that both are there.
     Setup {
         /// Drop the table and its Automations first; the replayer then starts the replay afresh.

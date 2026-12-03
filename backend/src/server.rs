@@ -9,12 +9,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use axum::extract::{Request, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::{CACHE_CONTROL, REFERRER_POLICY};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -25,10 +25,12 @@ use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::db::Store;
 use crate::followed::{self, FollowedSessions};
+use crate::ingest::{self, Tenants};
 use crate::insight_counts::{self, InsightCounts};
 use crate::insights;
 use crate::live;
 use crate::log;
+use crate::projects;
 use crate::reads;
 use crate::role::ReplayerRole;
 use crate::sessions;
@@ -110,6 +112,7 @@ pub struct AppState {
     pub insight_counts: Arc<InsightCounts>,
     pub followed: Arc<FollowedSessions>,
     pub embedder: Arc<Embedder>,
+    pub tenants: Arc<Tenants>,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -149,30 +152,51 @@ pub fn router(state: AppState) -> Router {
             "/api/browser/session",
             get(auth::session).delete(auth::logout),
         )
-        .route("/api/live", get(live::poll))
-        .route("/api/live/followed", get(followed::followed))
-        .route("/api/sessions", get(sessions::list))
-        .route("/api/sessions/{session_id}/summary", get(sessions::summary))
-        .route("/api/insights", get(insights::insights))
-        .route("/api/search", get(insights::search))
-        .route("/api/search/similar", get(similar::similar_prompts))
-        .route(
-            "/api/sessions/{session_id}/events",
-            get(reads::session_events),
-        )
-        .route(
-            "/api/sessions/{session_id}/similar",
-            get(similar::similar_sessions),
-        )
-        .route(
-            "/api/replayer",
-            get(control::get_replayer).put(control::put_replayer),
-        )
+        .route("/api/projects", get(projects::list))
+        .nest("/api/projects/{project}", project_routes())
+        .merge(otlp_routes())
         .route("/api/readiness", get(readiness))
         .fallback(|| async { ApiError::new(404, "Not Found") })
         .method_not_allowed_fallback(|| async { ApiError::new(405, "Method Not Allowed") })
         .layer(middleware::from_fn(no_store))
         .with_state(state)
+}
+
+/// The most an OTLP export's body may hold as sent.
+const OTLP_BODY_BYTES: usize = 32 << 20;
+
+/// The routes of one Project's pages, under `/api/projects/{project}`.
+fn project_routes() -> Router<AppState> {
+    Router::new()
+        .route("/live", get(live::poll))
+        .route("/live/followed", get(followed::followed))
+        .route("/sessions", get(sessions::list))
+        .route("/sessions/{session_id}/summary", get(sessions::summary))
+        .route("/sessions/{session_id}/events", get(reads::session_events))
+        .route(
+            "/sessions/{session_id}/similar",
+            get(similar::similar_sessions),
+        )
+        .route("/insights", get(insights::insights))
+        .route("/search", get(insights::search))
+        .route("/search/similar", get(similar::similar_prompts))
+        .route(
+            "/replayer",
+            get(control::get_replayer).put(control::put_replayer),
+        )
+        .route("/connect", get(ingest::status))
+        .route("/connect/setup", post(ingest::connect))
+        .route("/connect/keys", post(ingest::create_key))
+        .route("/connect/keys/{key}", delete(ingest::revoke_key))
+}
+
+/// The OTLP/HTTP endpoints agents export to, which take exports larger than the pages' requests.
+fn otlp_routes() -> Router<AppState> {
+    Router::new()
+        .route("/v1/logs", post(ingest::logs))
+        .route("/v1/metrics", post(ingest::dropped))
+        .route("/v1/traces", post(ingest::dropped))
+        .layer(DefaultBodyLimit::max(OTLP_BODY_BYTES))
 }
 
 /// Resolves on SIGTERM or Ctrl-C.
@@ -210,6 +234,7 @@ pub async fn serve(config: Config) -> Result<()> {
         insight_counts: Arc::default(),
         followed: Arc::default(),
         embedder: Arc::new(Embedder::from_env()?),
+        tenants: Arc::default(),
     };
     // Without the installation's credentials, pages read the tables themselves.
     if config.serve_app && config.platform.installation().is_ok() {
@@ -224,6 +249,11 @@ pub async fn serve(config: Config) -> Result<()> {
         tokio::spawn(followed::keep(
             Arc::clone(&state.followed),
             Arc::clone(&state.snapshot),
+            Arc::clone(&config),
+        ));
+        tokio::spawn(ingest::maintain(
+            Arc::clone(&state.tenants),
+            state.store.clone(),
             Arc::clone(&config),
         ));
     }

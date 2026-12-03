@@ -1,0 +1,96 @@
+//! Projects: the demo, which the replay fills, and the viewer's own Spiral Projects that this
+//! app's installation reaches, which agents fill through the OTLP receiver.
+//!
+//! Every page's route names its Project (`/api/projects/{project}/...`), and every read opens
+//! that Project's tables with the viewer's own credential, so Spiral decides who sees what: a
+//! Project the viewer cannot read answers like a missing one. Only the demo has the backend's
+//! in-memory copies of the last hour and the replay's controls; a tenant's pages read its tables.
+
+use std::collections::HashMap;
+use std::iter::once;
+
+use axum::Json;
+use axum::extract::{FromRequestParts, Path, State};
+use axum::http::HeaderMap;
+use axum::http::request::Parts;
+use futures::TryStreamExt as _;
+use serde_json::{Value, json};
+
+use crate::server::{ApiError, AppState};
+
+/// The Project a request names in its path, and whether it is the demo.
+pub struct ProjectScope {
+    pub id: String,
+    pub is_demo: bool,
+}
+
+impl FromRequestParts<AppState> for ProjectScope {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        let not_found = || ApiError::new(404, "Not Found");
+        let Path(params) = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| not_found())?;
+        let id = params
+            .get("project")
+            .filter(|id| is_project_id(id))
+            .cloned()
+            .ok_or_else(not_found)?;
+        let is_demo = id == state.config.platform.project;
+        Ok(Self { id, is_demo })
+    }
+}
+
+/// Whether `id` can name a Spiral Project: lowercase letters, digits and dashes.
+fn is_project_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// `GET /api/projects`: the demo, then the viewer's Projects that this app's installation in
+/// their Organization reaches, as `{projects: [{id, isDemo}], demo}`.
+pub async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let caller = state.auth.caller(&headers)?;
+    let client = state.auth.client(&caller)?;
+    let demo = state.config.platform.project.clone();
+    let installation = client
+        .installations()
+        .for_user()
+        .await
+        .map_err(ApiError::internal)?;
+    let mut ids: Vec<String> = match &installation {
+        Some(installation) => installation
+            .projects()
+            .stream()
+            .map_ok(|project| project.id().to_string())
+            .try_collect()
+            .await
+            .map_err(ApiError::internal)?,
+        None => Vec::new(),
+    };
+    ids.retain(|id| *id != demo);
+    ids.sort();
+    let projects: Vec<Value> = once(json!({ "id": demo, "isDemo": true }))
+        .chain(ids.iter().map(|id| json!({ "id": id, "isDemo": false })))
+        .collect();
+    Ok(Json(json!({ "projects": projects, "demo": demo })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_ids_are_slugs() {
+        assert!(is_project_id("agent-traces-recovery-545686"));
+        assert!(!is_project_id(""));
+        assert!(!is_project_id("../etc"));
+        assert!(!is_project_id("Agent Traces"));
+    }
+}

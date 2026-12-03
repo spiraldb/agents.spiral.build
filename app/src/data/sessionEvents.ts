@@ -1,4 +1,5 @@
 import { api } from "../spiral/session.ts";
+import { projectApi } from "./projects.ts";
 
 export interface TraceEvent {
   seq: number;
@@ -59,7 +60,7 @@ export async function loadSessionEvents(
 ): Promise<{ events: TraceEvent[]; through: number | undefined; outcome?: SessionOutcome }> {
   const query = after === undefined ? "" : `?after=${after}`;
   const result = await api<{ events: Columns; through: number | null; outcome: SessionOutcome | null }>(
-    `/api/sessions/${encodeURIComponent(sessionId)}/events${query}`,
+    projectApi(`/sessions/${encodeURIComponent(sessionId)}/events${query}`),
     { signal },
   );
   const c = result.events;

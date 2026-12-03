@@ -26,6 +26,7 @@ use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
 use crate::config::Config;
 use crate::log;
 use crate::platform::{LIVE, SESSIONS, installation_client, main_head};
+use crate::projects::ProjectScope;
 use crate::reads::{ROW_ID, expression, newest_row, observed_since};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::session_and_subagents;
@@ -152,12 +153,17 @@ fn choose(working: &[(String, i64, i64)], followed: &[String], started_by_ms: i6
 
 /// `GET /api/live/followed?since_ms=`: the sessions the lanes follow, and their events and their
 /// subagents' observed from `since_ms` on; no sessions while the backend has not read them yet.
+/// Only the demo's lanes are followed.
 pub async fn followed(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let since_ms = query_int(&query, "since_ms", 0)?;
+    if !scope.is_demo {
+        return Err(ApiError::new(404, "Not Found"));
+    }
     admit(&state, &headers, &[LIVE, SESSIONS]).await?;
     Ok(Json(
         state

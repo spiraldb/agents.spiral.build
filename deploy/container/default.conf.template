@@ -30,6 +30,16 @@ server {
         # Cloud Run keeps files in the container's memory.
         proxy_buffering off;
     }
+    # Agents' OpenTelemetry exporters, which send OTLP/HTTP logs with an ingest key.
+    location /v1/ {
+        proxy_pass ${AGENT_TRACES_BACKEND_ORIGIN};
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 32m;
+        proxy_read_timeout 60s;
+        # Exports go to the backend as they arrive instead of through a temporary file first.
+        proxy_request_buffering off;
+    }
     location /assets/ {
         try_files $uri =404;
         add_header Cache-Control "public, max-age=31536000, immutable";

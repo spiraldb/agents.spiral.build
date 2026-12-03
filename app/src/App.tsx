@@ -5,15 +5,19 @@ import {
   Lockup,
   NavItem,
   NavList,
+  ScopeSwitcher,
   SplashScreen,
   ThemeSwitch,
   useShellLayout,
   type IconName,
 } from "@spiraldb/appkit";
 import { Button, Callout, Status } from "@spiraldb/react/controls";
-import { Link, Navigate, Route, Routes, useMatch } from "react-router-dom";
+import { useEffect } from "react";
+import { Link, Navigate, Route, Routes, useMatch, useNavigate } from "react-router-dom";
 
 import { LiveProvider, useLive, useNow } from "./data/live.tsx";
+import { isDemoProject, loadProjects, projectName, selectProject, useProjects } from "./data/projects.ts";
+import { ConnectPage } from "./pages/ConnectPage.tsx";
 import { ago } from "./format.ts";
 import { BuiltOnSpiralPage } from "./pages/BuiltOnSpiralPage.tsx";
 import { InsightsPage } from "./pages/InsightsPage.tsx";
@@ -40,16 +44,39 @@ export function App() {
       />
     );
   }
+  return <SignedIn user={state.user} organization={state.organization} />;
+}
+
+/** The app for a signed-in viewer, once it knows which Projects they can pick. */
+function SignedIn({ user, organization }: { user: string; organization: string }) {
+  const projects = useProjects();
+  useEffect(() => {
+    void loadProjects();
+  }, []);
+  if (projects.status === "error") {
+    return (
+      <SplashScreen
+        title={<Lockup product={PRODUCT} size={24} />}
+        lede="Watch coding agents work as their traces stream into Spiral, and play back any session."
+        notices={<Callout tone="error" title="Could not read your projects">{projects.error}</Callout>}
+        action={<Button variant="primary" onClick={() => void loadProjects()}>Try again</Button>}
+        footer={<ThemeSwitch includeSystem />}
+      />
+    );
+  }
+  const current = projects.current;
+  if (!current) return <LoadingScreen label="Reading your projects…" />;
   return (
-    <LiveProvider>
+    <LiveProvider key={current.id}>
       <AppShell
         product={PRODUCT}
         homeHref="/"
         storageKey={SIDEBAR_STORAGE_KEY}
+        topbar={<ProjectSwitcher />}
         actions={
           <AccountMenu
-            name={state.user}
-            details={<span>{state.organization}</span>}
+            name={user}
+            details={<span>{organization}</span>}
             onSignOut={() => void session.signOut()}
           />
         }
@@ -60,6 +87,7 @@ export function App() {
               <NavRow to="/sessions" icon="list-ordered">Sessions</NavRow>
               <NavRow to="/insights" icon="chart-column">Insights</NavRow>
               <NavRow to="/search" icon="search">Search</NavRow>
+              <NavRow to="/connect" icon="link">Connect an agent</NavRow>
               <NavRow to="/built-on-spiral" icon="spiral-logo">Built on Spiral</NavRow>
             </NavList>
             <StreamStatus />
@@ -73,10 +101,33 @@ export function App() {
           <Route path="/sessions/:id" element={<SessionPage />} />
           <Route path="/insights" element={<InsightsPage />} />
           <Route path="/search" element={<SearchPage />} />
+          <Route path="/connect" element={<ConnectPage />} />
           <Route path="/built-on-spiral" element={<BuiltOnSpiralPage />} />
         </Routes>
       </AppShell>
     </LiveProvider>
+  );
+}
+
+/** The Project the pages show: the replayed demo or one of the viewer's own. */
+function ProjectSwitcher() {
+  const { projects, current } = useProjects();
+  const navigate = useNavigate();
+  if (!current) return null;
+  return (
+    <ScopeSwitcher
+      label="Project"
+      icon="project"
+      name={projectName(current)}
+      choicesLabel="Projects"
+      choices={projects.map((p) => ({ id: p.id, name: projectName(p), detail: p.isDemo ? "Read-only" : undefined }))}
+      currentId={current.id}
+      onSelect={(id) => {
+        selectProject(id);
+        navigate("/live");
+      }}
+      actions={[{ label: "Connect an agent…", icon: "link", onSelect: () => navigate("/connect") }]}
+    />
   );
 }
 
@@ -112,7 +163,7 @@ function StreamStatusPanel() {
       {live.rowsSeenAt !== undefined && live.status !== "error" && (
         <p className="at-ingest-project"><span>Last update</span>{ago(live.rowsSeenAt, now)}</p>
       )}
-      {live.status === "live" && (
+      {live.status === "live" && isDemoProject() && (
         <p className="at-ingest-note">Real coding-agent sessions from the public SWE-chat dataset, streamed live.</p>
       )}
     </div>

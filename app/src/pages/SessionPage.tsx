@@ -24,6 +24,8 @@ import { similarSessions, type SimilarSession } from "../data/insights.ts";
 import { agentName, ago, compact, duration, harnessKey, repoName } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
+import { projectApi } from "../data/projects.ts";
+import { isDemoProject } from "../data/projects.ts";
 
 /** How often an open session reads the rows it gained. */
 const TAIL_MS = 3_000;
@@ -41,7 +43,7 @@ function useSummary(id: string): Summary | undefined {
     const stop = pollLoop(
       async () => {
         const got = await api<{ session: WireSession | null; parent: WireSession | null; subagents: WireSession[] }>(
-          `/api/sessions/${encodeURIComponent(id)}/summary`,
+    projectApi(`/sessions/${encodeURIComponent(id)}/summary`),
         );
         if (cancelled) return;
         setSummary({
@@ -167,7 +169,7 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
 
       {subagents.length > 0 && <SubagentTimeline parent={session} subagents={subagents} />}
 
-      {!isPanel && !session.parentId && <SimilarSessions id={session.id} />}
+      {!isPanel && !session.parentId && isDemoProject() && <SimilarSessions id={session.id} />}
 
       {error && <p className="at-error">Cannot read this session: {error}</p>}
       {!loaded && !error && (

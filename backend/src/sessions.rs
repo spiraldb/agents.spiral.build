@@ -21,6 +21,7 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::platform::SESSIONS;
+use crate::projects::ProjectScope;
 use crate::reads::{expression, timestamp_literal, user_table};
 use crate::rollup::untimed;
 use crate::server::{ApiError, AppState, query_int};
@@ -383,8 +384,12 @@ pub fn tallies(rows: &RecordBatch) -> Result<Vec<Tally>> {
 }
 
 /// `session_updates`, read with the signed-in user's own credential.
-pub async fn rollup_table(state: &AppState, headers: &HeaderMap) -> Result<Table, ApiError> {
-    user_table(state, headers, SESSIONS).await
+pub async fn rollup_table(
+    state: &AppState,
+    headers: &HeaderMap,
+    project: &str,
+) -> Result<Table, ApiError> {
+    user_table(state, headers, project, SESSIONS).await
 }
 
 /// What a session came to, as the list's outcome filter offers it.
@@ -432,19 +437,24 @@ const FACETS: [(&str, SessionField); 5] = [
 /// with its subagents; and each filter's values.
 pub async fn list(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let since_ms = query_int(&query, "since_ms", 0)?;
     let offset = query_int(&query, "offset", 0)?.max(0) as usize;
     let param = |name: &str| query.get(name).map(String::as_str).unwrap_or_default();
-    let all = match state.snapshot.sessions_since(since_ms) {
+    let held = scope
+        .is_demo
+        .then(|| state.snapshot.sessions_since(since_ms))
+        .flatten();
+    let all = match held {
         Some(all) => {
             admit(&state, &headers, &[SESSIONS]).await?;
             all
         }
         None => {
-            let table = rollup_table(&state, &headers).await?;
+            let table = rollup_table(&state, &headers, &scope.id).await?;
             sessions(&table, active_since(since_ms).map_err(ApiError::internal)?)
                 .await
                 .map_err(ApiError::internal)?
@@ -524,10 +534,13 @@ pub async fn list(
 /// subagents it started; `session` is null when no rollup holds it yet.
 pub async fn summary(
     State(state): State<AppState>,
+    scope: ProjectScope,
     headers: HeaderMap,
-    Path(session_id): Path<String>,
+    Path((_, session_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    if let Some(family) = state.snapshot.family(&session_id) {
+    if scope.is_demo
+        && let Some(family) = state.snapshot.family(&session_id)
+    {
         admit(&state, &headers, &[SESSIONS]).await?;
         return Ok(Json(json!({
             "session": family.session.json(),
@@ -535,7 +548,7 @@ pub async fn summary(
             "subagents": family.subagents.iter().map(Session::json).collect::<Vec<_>>(),
         })));
     }
-    let table = rollup_table(&state, &headers).await?;
+    let table = rollup_table(&state, &headers, &scope.id).await?;
     let found = sessions(&table, session_and_subagents(&session_id))
         .await
         .map_err(ApiError::internal)?;

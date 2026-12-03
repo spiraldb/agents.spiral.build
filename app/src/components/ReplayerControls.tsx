@@ -5,6 +5,7 @@ import { useNow } from "../data/live.tsx";
 import { pollLoop } from "../data/poll.ts";
 import { compact, duration } from "../format.ts";
 import { ApiError, api } from "../spiral/session.ts";
+import { projectApi } from "../data/projects.ts";
 
 /** What `/api/replayer` reports. */
 interface Replayer {
@@ -72,7 +73,7 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
     () =>
       pollLoop(async () => {
         try {
-          show(await api<Replayer>("/api/replayer"));
+          show(await api<Replayer>(projectApi("/replayer")));
         } catch (e) {
           setError(message(e));
           throw e;
@@ -85,7 +86,7 @@ export function ReplayerControls({ active, activeMs, readMs }: { active?: number
     async (body: Partial<Pick<Replayer, "running" | "activeSessions">>) => {
       setSaving(true);
       try {
-        show(await api<Replayer>("/api/replayer", { method: "PUT", body: JSON.stringify(body) }));
+        show(await api<Replayer>(projectApi("/replayer"), { method: "PUT", body: JSON.stringify(body) }));
       } catch (e) {
         setError(e instanceof ApiError && e.status === 404 ? "You cannot change the load generator." : message(e));
       } finally {

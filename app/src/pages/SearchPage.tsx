@@ -9,6 +9,7 @@ import { search, searchSimilar, type SearchMatch, type SimilarMatch } from "../d
 import type { Session } from "../data/liveStore.ts";
 import { clock } from "../format.ts";
 import { sessionTitle } from "../sessionTitle.ts";
+import { isDemoProject } from "../data/projects.ts";
 
 /** How far back a search reaches: words scan every prompt and tool input in the window, and
  * meaning searches the prompts in it. */
@@ -43,7 +44,9 @@ type Found =
 export function SearchPage() {
   const [params, setParams] = useSearchParams();
   const query = params.get("q") ?? "";
-  const mode: Mode = params.get("mode") === "meaning" ? "meaning" : "words";
+  // Only the demo has the Vector Indexes that searching by meaning reads.
+  const canMean = isDemoProject();
+  const mode: Mode = canMean && params.get("mode") === "meaning" ? "meaning" : "words";
   const reach = WINDOWS.find((w) => w.key === params.get("window")) ?? DEFAULT_WINDOW;
   const [draft, setDraft] = useState(query);
   const [found, setFound] = useState<Found>();
@@ -83,7 +86,7 @@ export function SearchPage() {
   return (
     <Page layout="workspace" title="Search" description={DESCRIPTION[mode]}>
       <form className="at-toolbar" role="search" onSubmit={submit}>
-        <SegmentedControl label="Match by" value={mode} options={MODES} onValueChange={(next) => update({ mode: next })} />
+        {canMean && <SegmentedControl label="Match by" value={mode} options={MODES} onValueChange={(next) => update({ mode: next })} />}
         <SearchField
           className="at-search"
           label={mode === "meaning" ? "Describe what users asked" : "Search prompts and tool calls"}

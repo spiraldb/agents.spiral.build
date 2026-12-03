@@ -65,6 +65,10 @@
 /* A list of records: one edge box with hairlines between rows. */
 .at-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--sp-edge); border-radius: var(--sp-radius); background: var(--sp-surface-raised); }
 .at-list > li + li { border-top: 1px solid var(--sp-line-raised); }
+.at-keys { margin-top: 12px; }
+.at-keys > li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; }
+.at-keys > li > span { color: var(--sp-ink-muted); }
+.at-keys > li > button { margin-left: auto; }
 .at-event-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--sp-ink); }
 .at-event-name .at-swatch { margin-right: 8px; vertical-align: 1px; }
 .is-tool .at-event-name { font-family: var(--sp-font-mono); font-weight: 400; }
