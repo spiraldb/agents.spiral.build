@@ -327,7 +327,7 @@ impl Auth {
         }) else {
             return Err(ApiError::new(
                 403,
-                "Agent Traces is not installed for your Organization",
+                "Agents is not installed for your Organization",
             ));
         };
         let organization = info.organization_id.clone();
@@ -571,7 +571,7 @@ fn failed(status: u16, headers: HeaderMap) -> Response {
     let mut response = (
         status,
         headers,
-        "<p>Spiral sign-in could not be completed.</p><a href='/'>Back to Agent Traces</a>",
+        "<p>Spiral sign-in could not be completed.</p><a href='/'>Back to Agents</a>",
     )
         .into_response();
     response.headers_mut().insert(

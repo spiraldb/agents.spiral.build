@@ -1,4 +1,4 @@
-# Deploy Agent Traces to Cloud Run
+# Deploy Agents to Cloud Run
 
 One Cloud Run service runs two containers: `web` (nginx, port 8080, the ingress) serves the built
 app and forwards `/api/` and `/oauth/` to `backend` (port 8081), a sidecar that signs users in,

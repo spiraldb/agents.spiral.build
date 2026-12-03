@@ -1,4 +1,4 @@
-# Agent Traces
+# Agents
 
 A live replay of real coding-agent sessions into Spiral, and a web app that watches them arrive
 and lets its operators start, stop and pace the replay.

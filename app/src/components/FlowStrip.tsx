@@ -1,3 +1,4 @@
+import { useAppearance } from "@spiraldb/react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { KIND_LABELS, KINDS, kindColor, resolvedKindColors, type Kind } from "../data/kinds.ts";
@@ -21,6 +22,8 @@ export function FlowStrip({ seconds, from, to, label }: { seconds: readonly Seco
   const canvas = useRef<HTMLCanvasElement>(null);
   const width = useWidth(box);
   const [hover, setHover] = useState<{ x: number; column: Column } | undefined>();
+  // The canvas takes its colors from the theme when it draws, so a theme change redraws it.
+  const appearance = useAppearance();
 
   const columns = useMemo(() => {
     const count = Math.max(1, width);
@@ -64,7 +67,7 @@ export function FlowStrip({ seconds, from, to, label }: { seconds: readonly Seco
         y -= h;
       }
     });
-  }, [columns, width]);
+  }, [columns, width, appearance]);
 
   const peakPerSecond = useMemo(() => {
     const span = (to - from) / Math.max(1, width) / 1000;

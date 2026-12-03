@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties, type Ref } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Icon, Page, Section } from "@spiraldb/appkit";
+import { Button, Checkbox, IconButton, NativeSelect, Slider, Spinner } from "@spiraldb/react/controls";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type Ref } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
 
-import { Icon } from "../components/Icon.tsx";
 import { SubagentTag, SubagentTimeline, subagentWork } from "../components/Subagents.tsx";
 import { useLive, useNow } from "../data/live.tsx";
 import { fromWire, type Session, type WireSession } from "../data/liveStore.ts";
@@ -131,42 +132,35 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
 
   if (!session) {
     return (
-      <div className="at-page">
-        <header className="at-page-head">
-          {!isPanel && <Link to="/sessions" className="at-back">← All sessions</Link>}
-          <p className="at-note">{summary ? "This session has not been replayed yet." : "Loading the session…"}</p>
-        </header>
-      </div>
+      <SessionFrame isPanel={isPanel}>
+        <p className="at-note">{summary ? "This session has not been replayed yet." : "Loading the session…"}</p>
+      </SessionFrame>
     );
   }
 
   return (
-    <div className="at-page">
-      <header className="at-page-head">
-        {!isPanel && <Link to="/sessions" className="at-back">← All sessions</Link>}
-        <h1 className="a-title at-session-title">{sessionTitle(session)}</h1>
-        <dl className="at-facts">
-          {session.parentId && (
-            <div>
-              <dt>Subagent of</dt>
-              <dd>
-                <Link to={`/sessions/${encodeURIComponent(session.parentId)}`} className="at-parent-link">
-                  {parent ? sessionTitle(parent) : "its parent session"}
-                </Link>
-              </dd>
-            </div>
-          )}
-          {session.parentId && <div><dt>Type</dt><dd><SubagentTag session={session} /></dd></div>}
-          <div><dt>Replay</dt><dd title={session.sourceSessionId}>SWE-chat session <span className="at-mono">{shortId(session.sourceSessionId)}</span></dd></div>
-          <div><dt>Agent</dt><dd><span className={`at-agent at-harness-${harnessKey(session.harness)}`}><span className="at-swatch" aria-hidden="true" />{session.harness ?? "Unknown"}</span></dd></div>
-          {session.repo && <div><dt>Repository</dt><dd className="at-mono">{repoName(session.repo)}</dd></div>}
-          {session.model && <div><dt>Model</dt><dd className="at-mono">{session.model}</dd></div>}
-          <div><dt>Last activity</dt><dd>{ago(session.lastSeen, now)}</dd></div>
-          <div><dt>Duration</dt><dd>{duration(session.lastSeen - session.firstSeen)}</dd></div>
-          <div><dt>Events</dt><dd>{compact(session.events)}</dd></div>
-          <div><dt>Tool calls</dt><dd>{compact(session.toolCalls)}</dd></div>
-        </dl>
-      </header>
+    <SessionFrame isPanel={isPanel} title={sessionTitle(session)}>
+      <dl className="at-facts">
+        {session.parentId && (
+          <div>
+            <dt>Subagent of</dt>
+            <dd>
+              <Link to={`/sessions/${encodeURIComponent(session.parentId)}`} className="at-parent-link">
+                {parent ? sessionTitle(parent) : "its parent session"}
+              </Link>
+            </dd>
+          </div>
+        )}
+        {session.parentId && <div><dt>Type</dt><dd><SubagentTag session={session} /></dd></div>}
+        <div><dt>Replay</dt><dd title={session.sourceSessionId}>SWE-chat session <span className="at-mono">{shortId(session.sourceSessionId)}</span></dd></div>
+        <div><dt>Agent</dt><dd><span className={`at-agent at-harness-${harnessKey(session.harness)}`}><span className="at-swatch" aria-hidden="true" />{session.harness ?? "Unknown"}</span></dd></div>
+        {session.repo && <div><dt>Repository</dt><dd className="at-mono">{repoName(session.repo)}</dd></div>}
+        {session.model && <div><dt>Model</dt><dd className="at-mono">{session.model}</dd></div>}
+        <div><dt>Last activity</dt><dd>{ago(session.lastSeen, now)}</dd></div>
+        <div><dt>Duration</dt><dd>{duration(session.lastSeen - session.firstSeen)}</dd></div>
+        <div><dt>Events</dt><dd>{compact(session.events)}</dd></div>
+        <div><dt>Tool calls</dt><dd>{compact(session.toolCalls)}</dd></div>
+      </dl>
 
       {loaded?.outcome && <OutcomeCard outcome={loaded.outcome} />}
 
@@ -175,31 +169,31 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
       {error && <p className="at-error">Cannot read this session: {error}</p>}
       {!loaded && !error && (
         <p className="at-note at-loading">
-          <span className="app-spinner" aria-hidden="true" />
+          <Spinner size="sm" />
           Reading {compact(session.events)} events…
         </p>
       )}
       {loaded && (
-        <section className="at-section">
-          <div className="at-transcript-bar">
-            <p className="at-note">
-              First read: {compact(loaded.events.length)} events in {(loaded.firstReadMs / 1000).toFixed(1)} s, found by
-              session ID in <span className="at-mono">observations_live_v2</span>.
-            </p>
-            <div className="at-transcript-tools">
+        <Section
+          title="Transcript"
+          description={
+            <>
+              First read: {compact(loaded.events.length)} events in {(loaded.firstReadMs / 1000).toFixed(1)} s, found by session ID
+              in <span className="at-mono">observations_live_v2</span>.
+            </>
+          }
+          actions={
+            <>
               {replay.at === undefined && origin !== undefined && end > origin && (
-                <button type="button" className="btn btn-ghost btn-app btn-sm" onClick={replay.start}>
-                  <Icon name="play_arrow" className="app-icon-sm" />
-                  <span className="text-box-cap">Replay</span>
-                </button>
+                <Button variant="ghost" size="sm" onClick={replay.start}>
+                  <Icon name="play" size={14} />
+                  Replay
+                </Button>
               )}
-              <label className="app-check at-check">
-                <input type="checkbox" className="sr-only" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
-                <span className="app-box" aria-hidden="true"><Icon name="done" className="app-icon-sm" /></span>
-                Show harness events
-              </label>
-            </div>
-          </div>
+              <Checkbox label="Show harness events" checked={showAll} onCheckedChange={(checked) => setShowAll(checked === true)} />
+            </>
+          }
+        >
           {replay.at !== undefined && <ReplayBar replay={replay} span={end - (origin ?? end)} steps={visible.length} />}
           <ol className="at-list">
             {visible.map((step, i) => {
@@ -215,9 +209,27 @@ export function SessionView({ id, isPanel = false }: { id: string; isPanel?: boo
               );
             })}
           </ol>
-        </section>
+        </Section>
       )}
-    </div>
+    </SessionFrame>
+  );
+}
+
+/** A session's own page, with the way back to the list, or its body in the Live page's drawer. */
+function SessionFrame({ isPanel, title, children }: { isPanel: boolean; title?: string; children: ReactNode }) {
+  const navigate = useNavigate();
+  if (isPanel) {
+    return (
+      <div className="at-panel-session">
+        {title && <h2 className="at-panel-title">{title}</h2>}
+        {children}
+      </div>
+    );
+  }
+  return (
+    <Page layout="workspace" title={title} back={{ label: "All sessions", onClick: () => navigate("/sessions") }}>
+      {children}
+    </Page>
   );
 }
 
@@ -257,7 +269,7 @@ function TranscriptRow({ step: { event, result }, origin, subagent, isNested = f
         {(body || output) && (
           <details open={!isNested && (kind === "prompt" || kind === "turn")}>
             <summary>
-              <Icon name="expand_more" className="app-icon-sm at-disclosure" />
+              <Icon name="chevron-down" size={14} className="at-disclosure" />
               <span className="at-preview">{preview(body ?? output ?? "")}</span>
               {kind === "tool" && (
                 <span className="at-tool-meta">
@@ -297,9 +309,9 @@ function SubagentRun({ session, origin }: { session: Session; origin: number | u
         <SubagentTag session={session} />
         <Link to={`/sessions/${encodeURIComponent(session.id)}`}>{sessionTitle(session)}</Link>
         <span className="at-note">{subagentWork(session)}</span>
-        <button type="button" className="btn btn-ghost btn-app btn-sm" aria-expanded={open} onClick={() => setOpen(!open)}>
-          <span className="text-box-cap">{open ? "Hide its steps" : "Show its steps"}</span>
-        </button>
+        <Button variant="ghost" size="sm" aria-expanded={open} onClick={() => setOpen(!open)}>
+          {open ? "Hide its steps" : "Show its steps"}
+        </Button>
       </p>
       {open && <SubagentSteps session={session} origin={origin} />}
     </div>
@@ -322,7 +334,7 @@ function SubagentSteps({ session, origin }: { session: Session; origin: number |
   if (!rows) {
     return (
       <p className="at-note at-loading">
-        <span className="app-spinner" aria-hidden="true" />
+        <Spinner size="sm" />
         Reading {compact(session.events)} events…
       </p>
     );
@@ -393,35 +405,25 @@ function useReplay(span: number): Replay {
 function ReplayBar({ replay, span, steps }: { replay: Replay; span: number; steps: number }) {
   return (
     <div className="at-replay" role="group" aria-label="Replay">
-      <button type="button" className="btn btn-ghost btn-app btn-sm" onClick={replay.toggle} aria-label={replay.isPlaying ? "Pause" : "Play"}>
-        <Icon name={replay.isPlaying ? "pause" : "play_arrow"} className="app-icon-sm" />
-      </button>
-      <input
-        type="range"
+      <IconButton size="sm" label={replay.isPlaying ? "Pause" : "Play"} icon={<Icon name={replay.isPlaying ? "pause" : "play"} size={14} />} onClick={replay.toggle} />
+      <Slider
         min={0}
         max={Math.max(1, span)}
         step={1000}
         value={replay.at ?? 0}
         aria-label="Position in the session"
-        aria-valuetext={offset(replay.at ?? 0)}
-        style={{ "--fill": `${((replay.at ?? 0) / Math.max(1, span)) * 100}%` } as CSSProperties}
-        onChange={(e) => replay.seek(Number(e.target.value))}
+        format={offset}
+        onValueChange={replay.seek}
       />
       <span className="at-replay-time">
         {offset(replay.at ?? 0)} of {offset(span)}, {compact(steps)} steps
       </span>
-      <label className="app-select at-filter">
-        <span className="sr-only">Speed</span>
-        <select className="app-input" value={replay.speed} onChange={(e) => replay.setSpeed(Number(e.target.value))}>
-          {SPEEDS.map((speed) => (
-            <option key={speed} value={speed}>{speed}× speed</option>
-          ))}
-        </select>
-        <Icon name="expand_more" className="app-icon-sm" />
-      </label>
-      <button type="button" className="btn btn-ghost btn-app btn-sm" onClick={replay.stop}>
-        <span className="text-box-cap">Show the whole session</span>
-      </button>
+      <NativeSelect aria-label="Speed" className="at-select" value={replay.speed} onChange={(e) => replay.setSpeed(Number(e.target.value))}>
+        {SPEEDS.map((speed) => (
+          <option key={speed} value={speed}>{speed}× speed</option>
+        ))}
+      </NativeSelect>
+      <Button variant="ghost" size="sm" onClick={replay.stop}>Show the whole session</Button>
     </div>
   );
 }

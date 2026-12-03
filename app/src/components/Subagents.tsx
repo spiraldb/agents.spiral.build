@@ -1,3 +1,4 @@
+import { Section } from "@spiraldb/appkit";
 import { Link } from "react-router-dom";
 
 import type { Session } from "../data/liveStore.ts";
@@ -33,15 +34,16 @@ export function SubagentTimeline({ parent, subagents }: { parent: Session; subag
   const span = Math.max(1, end - start);
   const percent = (ms: number) => `${((ms / span) * 100).toFixed(2)}%`;
   return (
-    <section className="at-section">
-      <div>
-        <h2 className="a-section">Subagents</h2>
-        <p className="at-section-copy">
+    <Section
+      title="Subagents"
+      description={
+        <>
           {subagents.length === 1 ? "The subagent" : `The ${subagents.length} subagents`} this session's Task calls started.
           {subagents.length > 1 && <> The bars span the {duration(span)} from the first one's start, {duration(start - parent.firstSeen)} into
           the session, to the last one's end; bars that overlap ran at the same time.</>}
-        </p>
-      </div>
+        </>
+      }
+    >
       <ol className="at-list at-subagents">
         {subagents.map((s) => (
           <li key={s.id} className={`at-harness-${harnessKey(s.harness)}`}>
@@ -59,6 +61,6 @@ export function SubagentTimeline({ parent, subagents }: { parent: Session; subag
           </li>
         ))}
       </ol>
-    </section>
+    </Section>
   );
 }

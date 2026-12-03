@@ -1,3 +1,5 @@
+import { Metric } from "@spiraldb/react/controls";
+
 import { KINDS, KIND_LABELS, kindColor, type Kind } from "../data/kinds.ts";
 import { compact } from "../format.ts";
 
@@ -13,12 +15,12 @@ export function SessionStates({ sessions, subagents, counts }: {
   const working = KINDS.filter((kind) => counts[kind] > 0);
   const described = working.map((kind) => `${KIND_LABELS[kind].state} ${counts[kind]}`).join(", ");
   return (
-    <figure className="app-metric at-states">
-      <figcaption className="app-metric-label">Sessions working</figcaption>
-      <p className="app-metric-figure">
-        {compact(sessions)}
-        {subagents > 0 && <small>and {compact(subagents)} {subagents === 1 ? "subagent" : "subagents"}</small>}
-      </p>
+    <Metric
+      className="at-states"
+      label="Sessions working"
+      value={compact(sessions)}
+      unit={subagents > 0 ? `and ${compact(subagents)} ${subagents === 1 ? "subagent" : "subagents"}` : undefined}
+    >
       <div className="at-states-bar" role="img" aria-label={described ? `By state: ${described}` : "No session is working"}>
         {working.map((kind) => (
           <span key={kind} style={{ flexGrow: counts[kind], background: kindColor(kind) }} title={`${KIND_LABELS[kind].state}: ${counts[kind]}`} />
@@ -33,6 +35,6 @@ export function SessionStates({ sessions, subagents, counts }: {
           </li>
         ))}
       </ul>
-    </figure>
+    </Metric>
   );
 }

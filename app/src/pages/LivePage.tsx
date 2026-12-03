@@ -1,3 +1,5 @@
+import { Page, Section } from "@spiraldb/appkit";
+import { Metric, Trend } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
@@ -6,7 +8,6 @@ import { SessionPanel } from "../components/SessionPanel.tsx";
 import { SessionStates } from "../components/SessionStates.tsx";
 import { LiveRibbon, RibbonLegend } from "../components/LiveRibbon.tsx";
 import { ReplayerControls } from "../components/ReplayerControls.tsx";
-import { Sparkline } from "../components/Sparkline.tsx";
 import { DEFAULT_RANGE, TimeControls, rangeByKey, type TimeRange } from "../components/TimeControls.tsx";
 import { useLive, useLiveStore, useNow } from "../data/live.tsx";
 import { useFollowedSessions } from "../data/followed.ts";
@@ -59,18 +60,17 @@ export function LivePage() {
   const nowLabel = pausedAt === undefined ? "now" : clock(pausedAt);
 
   return (
-    <div className="at-page">
-      <header className="at-page-head at-live-head">
-        <div>
-          <h1 className="a-title">Live</h1>
-          <p className="app-title-meta">
-            {pausedAt !== undefined
-              ? `Paused at ${clock(pausedAt)}.`
-              : trail > 0
-                ? `Showing ${clock(asOf)}, ${duration(trail)} behind the clock, so each fold plays in as it happened.`
-                : `Showing ${clock(asOf)}.`}
-          </p>
-        </div>
+    <Page
+      layout="workspace"
+      title="Live"
+      description={
+        pausedAt !== undefined
+          ? `Paused at ${clock(pausedAt)}.`
+          : trail > 0
+            ? `Showing ${clock(asOf)}, ${duration(trail)} behind the clock, so each fold plays in as it happened.`
+            : `Showing ${clock(asOf)}.`
+      }
+      actions={
         <TimeControls
           range={range}
           onRange={chooseRange}
@@ -78,8 +78,8 @@ export function LivePage() {
           onPause={() => setPausedAt(playheadNow())}
           onResume={() => setPausedAt(undefined)}
         />
-      </header>
-
+      }
+    >
       <ReplayerControls active={sessions} activeMs={ACTIVE_MS} readMs={live.readMs} />
 
       <section className="at-overview" aria-label="What agents are doing">
@@ -88,31 +88,29 @@ export function LivePage() {
         <Rate label="Tokens per minute" last={minute.tokens} values={series.tokens} range={range} nowLabel={nowLabel} />
       </section>
 
-      <section className="at-section">
-        <div className="at-section-head">
-          <div>
-            <h2 className="a-section">Every event</h2>
-            <p className="at-section-copy">
-              All {compact(minute.events)} events of the last full minute and the rest of the past {range.span}, stacked by kind,
-              each column a slice of time. Counted after every fold, so nothing is sampled.
-            </p>
-          </div>
-        </div>
+      <Section
+        title="Every event"
+        description={
+          <>
+            All {compact(minute.events)} events of the last full minute and the rest of the past {range.span}, stacked by kind,
+            each column a slice of time. Counted after every fold, so nothing is sampled.
+          </>
+        }
+      >
         <FlowStrip seconds={live.seconds} from={asOf - range.ms} to={asOf} label={`Events per second over the past ${range.span}`} />
-      </section>
+      </Section>
 
       <section className="at-activity" aria-label="Sessions event by event">
-        <div className="at-section">
-          <div className="at-section-head">
-            <div>
-              <h2 className="a-section">Newest sessions</h2>
-              <p className="at-section-copy">
-                The {followed.ids.length > 0 && `${followed.ids.length} `}newest sessions still working, every event a tick; each keeps
-                its lane while it works. A subagent runs as a bar under the session that started it.
-              </p>
-            </div>
-            <RibbonLegend kinds={new Set(followed.ids.map((id) => harnessKey(live.byId.get(id)?.harness)))} />
-          </div>
+        <Section
+          title="Newest sessions"
+          description={
+            <>
+              The {followed.ids.length > 0 && `${followed.ids.length} `}newest sessions still working, every event a tick; each keeps
+              its lane while it works. A subagent runs as a bar under the session that started it.
+            </>
+          }
+          actions={<RibbonLegend kinds={new Set(followed.ids.map((id) => harnessKey(live.byId.get(id)?.harness)))} />}
+        >
           {followed.isReady ? (
             <LiveRibbon
               events={followed.events}
@@ -127,12 +125,12 @@ export function LivePage() {
           ) : (
             <p className="at-note at-ribbon-pending">Picking the newest sessions…</p>
           )}
-        </div>
+        </Section>
         <Happenings items={live.feed} byId={live.byId} asOf={asOf} onOpen={setPanel} />
       </section>
 
-      {panel && <SessionPanel id={panel} onClose={closePanel} />}
-    </div>
+      <SessionPanel id={panel} onClose={closePanel} />
+    </Page>
   );
 }
 
@@ -179,7 +177,7 @@ function Happenings({ items, byId, asOf, onOpen }: {
   );
 }
 
-/** One rate as the design system's MetricCard: the last full minute, and its history over the range. */
+/** One rate: the last full minute, and its history over the range. */
 function Rate({ label, last, values, range, nowLabel }: {
   label: string;
   last: number;
@@ -188,18 +186,15 @@ function Rate({ label, last, values, range, nowLabel }: {
   nowLabel: string;
 }) {
   return (
-    <figure className="app-metric">
-      <figcaption className="app-metric-label">{label}</figcaption>
-      <p className="app-metric-figure">{compact(last)}</p>
-      <span className="app-metric-delta">
-        <span>in the last full minute</span>
-      </span>
-      <Sparkline values={values} label={`${label} over the past ${range.span}`} />
-      <div className="app-metric-trend-foot" aria-hidden="true">
-        <span>{duration(range.ms)}</span>
-        <span>{nowLabel}</span>
-      </div>
-    </figure>
+    <Metric label={label} value={compact(last)} change="in the last full minute">
+      <Trend
+        values={values}
+        baseline="zero"
+        label={`${label} over the past ${range.span}`}
+        startLabel={duration(range.ms)}
+        endLabel={nowLabel}
+      />
+    </Metric>
   );
 }
 
