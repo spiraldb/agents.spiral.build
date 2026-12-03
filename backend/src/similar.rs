@@ -41,6 +41,8 @@ const DIMENSIONS: usize = 1024;
 const REPLAY_WINDOW_MS: i64 = 60 * 60_000;
 /// A match's text as the page shows it.
 const SNIPPET_CHARS: usize = 280;
+/// The longest phrase a search embeds.
+const MAX_QUERY_CHARS: usize = 1_000;
 const DEFAULT_PROMPTS: i64 = 30;
 const MAX_PROMPTS: i64 = 60;
 const SIMILAR_SESSIONS: usize = 6;
@@ -164,20 +166,22 @@ pub async fn similar_prompts(
         .get("q")
         .map(|q| q.trim().to_owned())
         .unwrap_or_default();
-    if q.chars().count() < 2 {
-        return Err(ApiError::new(422, "Search for at least two characters."));
+    match q.chars().count() {
+        0..2 => return Err(ApiError::new(422, "Search for at least two characters.")),
+        count if count > MAX_QUERY_CHARS => {
+            return Err(ApiError::new(422, "Search for at most 1,000 characters."));
+        }
+        _ => {}
     }
     let limit = query_int(&query, "limit", DEFAULT_PROMPTS)?.clamp(1, MAX_PROMPTS) as usize;
-    let (vector, index) = tokio::try_join!(
-        async {
-            state
-                .embedder
-                .embed_query(&q)
-                .await
-                .map_err(ApiError::internal)
-        },
-        user_index(&state, &headers, PROMPT_INDEX),
-    )?;
+    // The model call is paid for by the app: only a caller whose own credentials open the index
+    // makes one.
+    let index = user_index(&state, &headers, PROMPT_INDEX).await?;
+    let vector = state
+        .embedder
+        .embed_query(&q)
+        .await
+        .map_err(ApiError::internal)?;
     let read = async {
         let rows = neighbors(
             &index,
