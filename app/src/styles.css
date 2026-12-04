@@ -65,8 +65,15 @@
 /* A list of records: one edge box with hairlines between rows. */
 .at-list { margin: 0; padding: 0; list-style: none; border: 1px solid var(--sp-edge); border-radius: var(--sp-radius); background: var(--sp-surface-raised); }
 .at-list > li + li { border-top: 1px solid var(--sp-line-raised); }
-.at-projects > li { display: flex; align-items: center; gap: 16px; padding: 8px 12px; }
-.at-projects > li > button { margin-left: auto; }
+/* Connect: the viewer's Projects, searchable, in a list that scrolls by itself. */
+.at-project-picker { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.at-projects { max-height: min(22rem, 50vh); overflow-y: auto; overscroll-behavior: contain; }
+.at-projects > li > button { display: flex; width: 100%; align-items: center; gap: 16px; padding: 8px 12px; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.at-projects > li > button > code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.at-projects > li > button > span { margin-left: auto; color: var(--sp-ink-muted); }
+.at-projects > li > button:hover, .at-projects > li > button:focus-visible { background: var(--sp-row-hover); }
+.at-projects > li > button:hover > span, .at-projects > li > button:focus-visible > span { color: var(--sp-accent-ink); }
+.at-projects > li > button:focus-visible { outline: 2px solid var(--sp-accent-edge); outline-offset: -2px; }
 .at-keys { margin-top: 12px; }
 .at-keys > li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; }
 .at-keys > li > span { color: var(--sp-ink-muted); }

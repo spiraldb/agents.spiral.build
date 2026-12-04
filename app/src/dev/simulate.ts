@@ -281,6 +281,10 @@ class Simulation {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+/** Enough of the viewer's other Projects that the pickers search and scroll, as in a large Organization. */
+const SIMULATED_PROJECTS = ["autumn", "billing", "caselaw", "demo", "evals", "fleet", "gallery", "robotics", "search", "vectors"]
+  .flatMap((name) => [1, 2, 3, 4].map((n) => `${name}-${String(100000 + n * 7919).slice(0, 6)}`));
+
 /** A connected tenant Project's keys; an agent starts exporting with a new key a few seconds on. */
 class SimulatedConnect {
   private keys: { id: string; prefix: string; createdBy: string; createdAt: number; lastUsedAt: number | null }[] = [];
@@ -315,6 +319,7 @@ export function simulate(size: number): void {
           projects: [
             { id: "simulated", isDemo: true },
             { id: "simulated-tenant", isDemo: false },
+            ...SIMULATED_PROJECTS.map((id) => ({ id, isDemo: false })),
           ],
           demo: "simulated",
           access: { allProjects: false, configurationUrl: "https://studio.spiraldb.com/" },

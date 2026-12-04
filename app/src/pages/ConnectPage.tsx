@@ -1,11 +1,11 @@
 import { Page, Section } from "@spiraldb/appkit";
-import { Button, Callout, CopyButton, Spinner, Status } from "@spiraldb/react/controls";
+import { Button, Callout, CopyButton, SearchField, Spinner, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { AgentSetup } from "./AgentSetup.tsx";
 
-import { loadProjects, projectApi, selectProject, useProjects } from "../data/projects.ts";
+import { loadProjects, projectApi, selectProject, useProjects, type ProjectChoice } from "../data/projects.ts";
 import { ago } from "../format.ts";
 import { api, ApiError } from "../spiral/session.ts";
 
@@ -120,14 +120,7 @@ function ChooseProject() {
     >
       <Section title="Pick a Project" description="Agents writes your agents' events to the Project's own tables. Whoever can read the Project sees them.">
         {own.length > 0 ? (
-          <ul className="at-list at-projects">
-            {own.map((project) => (
-              <li key={project.id}>
-                <code>{project.id}</code>
-                <Button onClick={() => selectProject(project.id)}>Connect</Button>
-              </li>
-            ))}
-          </ul>
+          <ProjectPicker projects={own} />
         ) : (
           <p className="at-note">Agents can't reach any of your Projects yet.</p>
         )}
@@ -159,6 +152,44 @@ function ChooseProject() {
         )}
       </Section>
     </Page>
+  );
+}
+
+/** From this many Projects on, the picker offers a search field. */
+const SEARCH_FROM = 8;
+
+/** The viewer's Projects to connect: a search field over a list that scrolls on its own. */
+function ProjectPicker({ projects }: { projects: ProjectChoice[] }) {
+  const [query, setQuery] = useState("");
+  const needle = query.trim().toLowerCase();
+  const matches = needle ? projects.filter((project) => project.id.includes(needle)) : projects;
+  return (
+    <div className="at-project-picker">
+      {projects.length >= SEARCH_FROM && (
+        <SearchField
+          label={`Search ${projects.length} Projects`}
+          value={query}
+          onValueChange={setQuery}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && matches.length === 1) selectProject(matches[0].id);
+          }}
+        />
+      )}
+      {matches.length > 0 ? (
+        <ul className="at-list at-projects">
+          {matches.map((project) => (
+            <li key={project.id}>
+              <button type="button" onClick={() => selectProject(project.id)}>
+                <code>{project.id}</code>
+                <span>Connect</span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="at-note">No Project matches “{query.trim()}”.</p>
+      )}
+    </div>
   );
 }
 
