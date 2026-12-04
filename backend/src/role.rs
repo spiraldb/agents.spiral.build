@@ -5,7 +5,7 @@
 //! it, because each replayer ingests through a writer of its own and two would store every batch
 //! twice.
 //!
-//! Every interval it reads its settings. Stopped, it ingests nothing; started again, it resumes
+//! Before each batch it reads its settings. Stopped, it ingests nothing; started again, it resumes
 //! with the schedule shifted by the stop. A new rate or pace applies from the next batch on.
 //!
 //! Resuming: the state after batch N is stored before N is ingested. On start the role folds
@@ -255,7 +255,7 @@ impl ReplayerRole {
         served
     }
 
-    /// Takes and ingests due batches until the role stops, following the settings each interval.
+    /// Takes and ingests due batches until the role stops, checking the lease and settings before each batch.
     #[expect(clippy::too_many_arguments)]
     async fn replay(
         &self,
@@ -273,7 +273,6 @@ impl ReplayerRole {
         // The sessions the replay plays at once; None until it (re)starts.
         let mut applied: Option<u32> = None;
         while !*stopping.borrow() {
-            let tick = Instant::now();
             lease.check().await?;
             let settings = self.store.settings(project).await?;
             if !settings.running {
@@ -290,38 +289,35 @@ impl ReplayerRole {
                 );
                 applied = Some(settings.active_sessions);
             }
-            while !*stopping.borrow() {
-                let Some((rows, mut next)) =
-                    replay.take(now_ns(), config.max_batch_rows, MAX_BYTES)?
-                else {
-                    break;
-                };
-                next.fold = *fold.lock();
-                self.store.save(project, &next, rows.num_rows()).await?;
-                let started = Instant::now();
-                let batches = record_batches(&cast_to(&rows, schema)?, RECORD_BATCH_BYTES)?;
-                let segment = ingest(table, &batches).await?;
-                self.store.ingested(project, next.batch_seq).await?;
-                let writer: String = segment.writer.to_string().chars().take(13).collect();
-                let took = replay.timings();
-                log!(
-                    "replayer: batch {}: {} rows ({:.1} MB) from {} sessions, ingested in {:.2}s \
-                     (segment {} of writer {writer}); gather {:.2}s, shape {:.2}s; {:.1}s behind; \
-                     {} MB resident",
-                    next.batch_seq,
-                    rows.num_rows(),
-                    took.bytes as f64 / 1e6,
-                    took.players,
-                    started.elapsed().as_secs_f64(),
-                    segment.sequence.0,
-                    took.gather.as_secs_f64(),
-                    took.shape.as_secs_f64(),
-                    took.behind.as_secs_f64(),
-                    resident_mb(),
-                );
-                *state = Some(next);
-            }
-            wait(stopping, interval.saturating_sub(tick.elapsed())).await;
+            let Some((rows, mut next)) = replay.take(now_ns(), config.max_batch_rows, MAX_BYTES)?
+            else {
+                wait(stopping, interval).await;
+                continue;
+            };
+            next.fold = *fold.lock();
+            self.store.save(project, &next, rows.num_rows()).await?;
+            let started = Instant::now();
+            let batches = record_batches(&cast_to(&rows, schema)?, RECORD_BATCH_BYTES)?;
+            let segment = ingest(table, &batches).await?;
+            self.store.ingested(project, next.batch_seq).await?;
+            let writer: String = segment.writer.to_string().chars().take(13).collect();
+            let took = replay.timings();
+            log!(
+                "replayer: batch {}: {} rows ({:.1} MB) from {} sessions, ingested in {:.2}s \
+                 (segment {} of writer {writer}); gather {:.2}s, shape {:.2}s; {:.1}s behind; \
+                 {} MB resident",
+                next.batch_seq,
+                rows.num_rows(),
+                took.bytes as f64 / 1e6,
+                took.players,
+                started.elapsed().as_secs_f64(),
+                segment.sequence.0,
+                took.gather.as_secs_f64(),
+                took.shape.as_secs_f64(),
+                took.behind.as_secs_f64(),
+                resident_mb(),
+            );
+            *state = Some(next);
         }
         Ok(())
     }
