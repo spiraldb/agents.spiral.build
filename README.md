@@ -99,7 +99,7 @@ and sets how many sessions replay at once with a slider.
 it signs in with the Application's private key and never uses a user's token. It needs
 `tables:write` to ingest and `compute:read` and `compute:run` to find and run fold Tasks; the
 installation also needs `catalog:write` to publish the tables it creates in tenant Projects. Every
-interval it reads its settings: stopped, it ingests nothing; started again, it resumes with its
+batch it reads its settings: stopped, it ingests nothing; started again, it resumes with its
 sessions shifted by the stop; a new number of sessions applies at once.
 
 Only one replayer may run per project, across instances and across the old and new revisions
