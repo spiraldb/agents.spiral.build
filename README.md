@@ -97,7 +97,8 @@ and sets how many sessions replay at once with a slider.
 
 **The replayer** runs as a background task of the backend, as the Application's installation:
 it signs in with the Application's private key and never uses a user's token. It needs
-`tables:write` to ingest and `compute:read` and `compute:run` to find and run fold Tasks. Every
+`tables:write` to ingest and `compute:read` and `compute:run` to find and run fold Tasks; the
+installation also needs `catalog:write` to publish the tables it creates in tenant Projects. Every
 interval it reads its settings: stopped, it ingests nothing; started again, it resumes with its
 sessions shifted by the stop; a new number of sessions applies at once.
 

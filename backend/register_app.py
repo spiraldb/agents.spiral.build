@@ -39,7 +39,16 @@ from spiral.services.apps.wire import (
 from settings import add_project_arguments, client, log
 
 # Users read; the installation, which the replayer acts as, also ingests, and finds and runs fold Tasks.
-SCOPES = ["projects:read", "catalog:read", "tables:read", "tables:write", "compute:read", "compute:run"]
+# It publishes the tables it creates in tenant Projects (Catalog publish needs `catalog:write`).
+SCOPES = [
+    "projects:read",
+    "catalog:read",
+    "catalog:write",
+    "tables:read",
+    "tables:write",
+    "compute:read",
+    "compute:run",
+]
 DATA = Path(__file__).resolve().parent.parent / "data"
 KEY = DATA / "app-key.json"
 ENV = DATA / "backend.env"
