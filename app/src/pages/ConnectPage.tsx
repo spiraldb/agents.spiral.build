@@ -256,23 +256,28 @@ function ProjectConnect({ project }: { project: string }) {
         <>
           <Section title="1. Create a key" description="Your agent sends it with each export. A key can only add events to this Project.">
             {newKey ? (
-              <Callout tone="info" title="Your new key">
+              <Callout tone="info" title="Your key is in the settings below">
                 <div className="at-snippet">
-                  <pre className="at-code"><code>{newKey}</code></pre>
+                  <pre className="at-code"><code><mark className="at-key-mark">{newKey}</mark></code></pre>
                   <CopyButton value={newKey} label="Copy the key" />
                 </div>
-                <p>It's filled into the settings below. Agents shows it only now.</p>
+                <p>Agents shows it only now. Save it if you'll set up more agents with it.</p>
               </Callout>
             ) : (
-              <Button
-                variant="primary"
-                disabled={busy}
-                onClick={() =>
-                  void act(async () => setNewKey((await api<{ key: string }>(projectApi("/connect/keys"), { method: "POST" })).key))
-                }
-              >
-                Create a key
-              </Button>
+              <>
+                <Button
+                  variant="primary"
+                  disabled={busy}
+                  onClick={() =>
+                    void act(async () => setNewKey((await api<{ key: string }>(projectApi("/connect/keys"), { method: "POST" })).key))
+                  }
+                >
+                  Create a key
+                </Button>
+                {status.keys.length > 0 && (
+                  <p className="at-note">Keys are shown only once, so create a new one to set up an agent here.</p>
+                )}
+              </>
             )}
             {status.keys.length > 0 && (
               <ul className="at-list at-keys">
@@ -293,7 +298,11 @@ function ProjectConnect({ project }: { project: string }) {
             )}
           </Section>
           <Section title="2. Add it to your agent">
-            <AgentSetup endpoint={status.endpoint} agentKey={newKey} />
+            {newKey ? (
+              <AgentSetup endpoint={status.endpoint} agentKey={newKey} />
+            ) : (
+              <p className="at-note">Create a key first. Your agent's settings appear here with the key filled in.</p>
+            )}
           </Section>
           <Section title="3. Start a session">
             <FirstExport keys={status.keys} />

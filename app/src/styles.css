@@ -81,6 +81,7 @@
 .at-snippet > button { position: absolute; top: 6px; right: 6px; }
 .at-copy-prompt { display: flex; align-items: center; gap: 8px; }
 .at-first-export { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0; }
+.at-key-mark { padding: 1px 3px; border-radius: 3px; background: var(--sp-accent-soft); box-shadow: inset 0 0 0 1px var(--sp-accent-edge); color: var(--sp-accent-ink); }
 .at-event-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--sp-ink); }
 .at-event-name .at-swatch { margin-right: 8px; vertical-align: 1px; }
 .is-tool .at-event-name { font-family: var(--sp-font-mono); font-weight: 400; }

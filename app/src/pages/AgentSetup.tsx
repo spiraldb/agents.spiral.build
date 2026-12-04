@@ -1,5 +1,5 @@
 import { CopyButton, Switch, Tabs } from "@spiraldb/react/controls";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 
 /** The settings one agent reads, and where. */
 interface AgentConfig {
@@ -14,8 +14,6 @@ interface AgentConfig {
   /** What `includeContent` changes for this agent. */
   contentNote: string;
 }
-
-const KEY_PLACEHOLDER = "agt_YOUR_KEY";
 
 function agentConfigs(endpoint: string, key: string, includeContent: boolean): AgentConfig[] {
   const base = endpoint.replace(/\/v1\/logs$/, "");
@@ -73,9 +71,9 @@ function agentConfigs(endpoint: string, key: string, includeContent: boolean): A
 }
 
 /** Each agent's export settings for this Project's endpoint and key, ready to copy. */
-export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey?: string }) {
+export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey: string }) {
   const [includeContent, setIncludeContent] = useState(true);
-  const configs = agentConfigs(endpoint, agentKey ?? KEY_PLACEHOLDER, includeContent);
+  const configs = agentConfigs(endpoint, agentKey, includeContent);
   return (
     <div className="at-agent-setup">
       <Switch
@@ -101,7 +99,7 @@ export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey?
             </p>
             {includeContent && <p className="at-note">Sends: {config.contentNote}</p>}
             <div className="at-snippet">
-              <pre className="at-code"><code>{config.text}</code></pre>
+              <pre className="at-code"><code><WithKeyMarked text={config.text} agentKey={agentKey} /></code></pre>
               <CopyButton value={config.text} label={`Copy the ${config.name} settings`} />
             </div>
             <p className="at-note at-copy-prompt">
@@ -112,11 +110,18 @@ export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey?
           </Tabs.Content>
         ))}
       </Tabs.Root>
-      {!agentKey && (
-        <p className="at-note">Create a key first: it replaces <code>{KEY_PLACEHOLDER}</code> above.</p>
-      )}
     </div>
   );
+}
+
+/** `text` with each occurrence of the key marked, so the reader sees their key is in place. */
+function WithKeyMarked({ text, agentKey }: { text: string; agentKey: string }) {
+  return text.split(agentKey).map((part, index) => (
+    <Fragment key={index}>
+      {index > 0 && <mark className="at-key-mark">{agentKey}</mark>}
+      {part}
+    </Fragment>
+  ));
 }
 
 /** A prompt that has the agent merge its own settings, keeping the rest of the file. */
