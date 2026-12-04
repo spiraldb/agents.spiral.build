@@ -32,6 +32,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         include_str!("../migrations/0002_active_sessions.sql"),
     ),
     ("0003_ingest", include_str!("../migrations/0003_ingest.sql")),
+    (
+        "0004_tenants",
+        include_str!("../migrations/0004_tenants.sql"),
+    ),
 ];
 const LEASE_RETRY: Duration = Duration::from_secs(5);
 /// How long opening a connection may take; a database that accepts a socket but never answers
@@ -112,6 +116,13 @@ pub struct NewIngestKey<'a> {
     pub prefix: &'a str,
     pub hash: &'a [u8],
     pub created_by: &'a str,
+}
+
+/// A Project connected to Agents, and the Organization whose installation writes to it.
+#[derive(Clone, Debug)]
+pub struct Tenant {
+    pub project: String,
+    pub organization: String,
 }
 
 /// An ingest key as its Project's page lists it; never its secret.
@@ -444,30 +455,67 @@ impl Store {
         Ok(revoked == 1)
     }
 
-    /// The key whose secret hashes to `hash`, unless it is revoked, as `(id, project)`; marks it
-    /// used.
-    pub async fn ingest_key(&self, hash: &[u8]) -> Result<Option<(String, String)>> {
+    /// The connected Project whose key's secret hashes to `hash`, unless the key is revoked;
+    /// marks the key used.
+    pub async fn ingest_key(&self, hash: &[u8]) -> Result<Option<Tenant>> {
         let client = self.client().await?;
         let row = client
             .query_opt(
-                "UPDATE ingest_keys SET last_used_at = now() \
-                 WHERE key_hash = $1 AND revoked_at IS NULL RETURNING id, project_id",
+                "UPDATE ingest_keys SET last_used_at = now() FROM tenants \
+                 WHERE key_hash = $1 AND revoked_at IS NULL \
+                   AND tenants.project_id = ingest_keys.project_id \
+                 RETURNING tenants.project_id, tenants.organization_id",
                 &[&hash],
             )
             .await?;
-        Ok(row.map(|row| (row.get(0), row.get(1))))
+        Ok(row.map(|row| Tenant {
+            project: row.get(0),
+            organization: row.get(1),
+        }))
     }
 
-    /// The Projects that have a key that is not revoked.
-    pub async fn ingest_projects(&self) -> Result<Vec<String>> {
+    /// The connected Projects that have a key that is not revoked.
+    pub async fn ingest_projects(&self) -> Result<Vec<Tenant>> {
         let client = self.client().await?;
         let rows = client
             .query(
-                "SELECT DISTINCT project_id FROM ingest_keys WHERE revoked_at IS NULL",
+                "SELECT project_id, organization_id FROM tenants t WHERE EXISTS \
+                 (SELECT 1 FROM ingest_keys k WHERE k.project_id = t.project_id AND k.revoked_at IS NULL)",
                 &[],
             )
             .await?;
-        Ok(rows.iter().map(|row| row.get(0)).collect())
+        Ok(rows
+            .iter()
+            .map(|row| Tenant {
+                project: row.get(0),
+                organization: row.get(1),
+            })
+            .collect())
+    }
+
+    /// Record that `tenant` is connected, by `user`, once its Organization's installation has
+    /// reached the Project: that check, not this record, establishes the Organization, so the
+    /// latest connection replaces an earlier one.
+    pub async fn connect_tenant(&self, tenant: &Tenant, user: &str) -> Result<()> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO tenants (project_id, organization_id, connected_by) VALUES ($1, $2, $3) \
+                 ON CONFLICT (project_id) DO UPDATE SET organization_id = excluded.organization_id, \
+                 connected_by = excluded.connected_by, connected_at = now()",
+                &[&tenant.project, &tenant.organization, &user],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Whether `project` is connected.
+    pub async fn is_tenant(&self, project: &str) -> Result<bool> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt("SELECT 1 FROM tenants WHERE project_id = $1", &[&project])
+            .await?;
+        Ok(row.is_some())
     }
 
     /// The next `batch_seq` of `project`'s ingest.

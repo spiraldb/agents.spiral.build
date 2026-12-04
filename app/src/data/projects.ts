@@ -8,10 +8,19 @@ export interface ProjectChoice {
   isDemo: boolean;
 }
 
+/** Which of the Organization's Projects Agents reaches, and where the Organization changes that. */
+export interface ProjectAccess {
+  /** Every Project, including ones created later; otherwise only the ones the Organization picked. */
+  allProjects: boolean;
+  /** The Spiral page for this app and Organization, when Spiral names one. */
+  configurationUrl?: string;
+}
+
 export interface ProjectsState {
   status: "loading" | "ready" | "error";
   projects: ProjectChoice[];
   current?: ProjectChoice;
+  access?: ProjectAccess;
   error?: string;
 }
 
@@ -33,12 +42,16 @@ function saved(): string | undefined {
   }
 }
 
-/** Reads the Projects the viewer can pick and keeps the one picked last, else the demo. */
+/**
+ * Reads the Projects the viewer can pick. Keeps the current choice while it is still listed,
+ * else the one picked last, else the demo.
+ */
 export async function loadProjects(): Promise<void> {
   try {
-    const got = await api<{ projects: ProjectChoice[] }>("/api/projects");
-    const current = got.projects.find((p) => p.id === saved()) ?? got.projects.find((p) => p.isDemo) ?? got.projects[0];
-    publish({ status: "ready", projects: got.projects, current });
+    const got = await api<{ projects: ProjectChoice[]; access: ProjectAccess }>("/api/projects");
+    const find = (id: string | undefined) => got.projects.find((p) => p.id === id);
+    const current = find(state.current?.id) ?? find(saved()) ?? got.projects.find((p) => p.isDemo) ?? got.projects[0];
+    publish({ status: "ready", projects: got.projects, current, access: got.access });
   } catch (e) {
     publish({ ...state, status: "error", error: e instanceof Error ? e.message : String(e) });
   }

@@ -133,6 +133,8 @@ impl Sealer {
 /// A signed-in user and their delegated access token, for one request.
 pub struct Caller {
     pub user: String,
+    /// The Organization the user signed in to.
+    pub organization: String,
     pub token: String,
     /// When the access token expires, in seconds since the epoch.
     pub expires: i64,
@@ -429,6 +431,7 @@ impl Auth {
         }
         Ok(Caller {
             user: text_of(&session, "user").unwrap_or_default(),
+            organization: text_of(&session, "organization").unwrap_or_default(),
             token: text_of(&access, "token").unwrap_or_default(),
             expires,
         })

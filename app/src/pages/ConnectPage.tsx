@@ -2,7 +2,7 @@ import { Page, Section } from "@spiraldb/appkit";
 import { Button, Callout, Spinner } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useState } from "react";
 
-import { projectApi, useProjects } from "../data/projects.ts";
+import { loadProjects, projectApi, selectProject, useProjects } from "../data/projects.ts";
 import { ago } from "../format.ts";
 import { api, ApiError } from "../spiral/session.ts";
 
@@ -16,25 +16,62 @@ interface ConnectStatus {
 /** Connects an agent to the current Project: its tables, an ingest key, and each agent's settings. */
 export function ConnectPage() {
   const { current } = useProjects();
-  if (!current || current.isDemo) return <DemoConnect />;
+  if (!current || current.isDemo) return <ChooseProject />;
   return <ProjectConnect key={current.id} project={current.id} />;
 }
 
-/** The demo takes no events: how to get a Project of your own. */
-function DemoConnect() {
+/** The demo takes no events: pick one of your Projects, or let Agents reach the one you want. */
+function ChooseProject() {
+  const { projects, access } = useProjects();
+  const own = projects.filter((p) => !p.isDemo);
+  // Changing access or creating a Project happens in Spiral, in another tab: list again on return.
+  useEffect(() => {
+    const reload = () => void loadProjects();
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, []);
+
   return (
     <Page
       layout="workspace"
       title="Connect an agent"
       description={<p>The demo replays recorded sessions and takes no events. Send your own agents' telemetry to a Project of yours.</p>}
     >
-      <Section title="Get a Project">
-        <ol className="at-built-prose">
-          <li>Create a Spiral Project in your Organization, in Spiral Studio or with the CLI.</li>
-          <li>Make sure Agents is installed for it: your Organization's owner approves that in Spiral Studio.</li>
-          <li>Pick it from the Project menu at the top, then come back here.</li>
-        </ol>
-        <pre className="at-code"><code>spiral projects create my-agents</code></pre>
+      <Section title="Pick a Project" description="Agents writes your agents' events to the Project's own tables. Whoever can read the Project sees them.">
+        {own.length > 0 ? (
+          <ul className="at-list at-projects">
+            {own.map((project) => (
+              <li key={project.id}>
+                <code>{project.id}</code>
+                <Button onClick={() => selectProject(project.id)}>Connect</Button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="at-note">Agents can't reach any of your Projects yet.</p>
+        )}
+      </Section>
+      {access && !access.allProjects && (
+        <Section
+          title="Let Agents reach every Project"
+          description="Agents reaches only the Projects your Organization picked for it. Choose All projects in Spiral, and every Project, including the ones you create later, appears here."
+        >
+          {access.configurationUrl ? (
+            <Button variant="primary" asChild>
+              <a href={access.configurationUrl} target="_blank" rel="noreferrer">Choose Projects in Spiral</a>
+            </Button>
+          ) : (
+            <p className="at-note">Change it in Spiral Studio, under your Organization's applications.</p>
+          )}
+          <p className="at-note">An Organization owner approves the change. For anyone else, Spiral asks an owner.</p>
+        </Section>
+      )}
+      <Section title="Start a new Project">
+        <p>
+          Create one in Spiral Studio or with the CLI.{" "}
+          {access?.allProjects ? "It appears above as soon as it exists." : "Once Agents reaches every Project, it appears above as soon as it exists."}
+        </p>
+        <pre className="at-code"><code>spiral projects create --id-prefix my-agents</code></pre>
       </Section>
     </Page>
   );

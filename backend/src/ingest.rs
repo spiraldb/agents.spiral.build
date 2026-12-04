@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use axum::Json;
@@ -35,15 +35,15 @@ use rand::RngCore as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spiral::api::authorization::PermissionBatchRequest;
-use spiral::{Client, Run, Table};
-use tokio::sync::OnceCell;
+use spiral::{Application, Installation, Run, Table};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use uuid::Uuid;
 
 use crate::config::Config;
-use crate::db::{NewIngestKey, Store};
+use crate::db::{NewIngestKey, Store, Tenant};
 use crate::log;
 use crate::otlp;
-use crate::platform::{ACTIVITY, BRANCH, LIVE, SESSIONS, installation_client};
+use crate::platform::{ACTIVITY, BRANCH, LIVE, SESSIONS, application, installation_in};
 use crate::projects::ProjectScope;
 use crate::reads::user_table;
 use crate::role::ingest;
@@ -61,11 +61,17 @@ const MAX_EXPORT_BYTES: u64 = 32 << 20;
 const MANAGE: &str = "table:write";
 /// How often the backend asks for each tenant table's maintenance.
 const MAINTAIN_EVERY: Duration = Duration::from_secs(15 * 60);
+/// How long a lookup of an Organization's installation holds once a write through it failed, or
+/// when it found none. A lookup lists every installation, so failing writes repeat it at most
+/// this often.
+const LOOK_UP_AGAIN_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// The installation's client and each tenant Project's open tables, whose writers last.
+/// The Application, its installation in each tenant's Organization, and each tenant Project's
+/// open tables, whose writers last. Each Organization's installation writes its own Projects.
 #[derive(Default)]
 pub struct Tenants {
-    installation: OnceCell<Client>,
+    application: OnceCell<Application>,
+    installations: Mutex<HashMap<String, Arc<AsyncMutex<Option<Lookup>>>>>,
     tables: Mutex<HashMap<String, Arc<TenantTables>>>,
 }
 
@@ -75,18 +81,61 @@ struct TenantTables {
     sessions: Table,
 }
 
+/// The last lookup of an Organization's installation: what it found, and when.
+struct Lookup {
+    at: Instant,
+    found: Result<Installation, String>,
+    /// Whether a write through the installation failed since.
+    suspect: bool,
+}
+
+impl Lookup {
+    /// Whether to use this lookup instead of looking again.
+    fn holds(&self) -> bool {
+        let trusted = self.found.is_ok() && !self.suspect;
+        trusted || self.at.elapsed() < LOOK_UP_AGAIN_AFTER
+    }
+}
+
 impl Tenants {
-    async fn installation(&self, config: &Config) -> Result<&Client> {
-        self.installation
-            .get_or_try_init(|| installation_client(&config.platform))
-            .await
+    /// The Application's installation in `organization`, authenticated as it. One lookup runs at
+    /// a time per Organization, and its result is kept (see `Lookup::holds`).
+    pub async fn installation(&self, config: &Config, organization: &str) -> Result<Installation> {
+        let slot = Arc::clone(
+            self.installations
+                .lock()
+                .entry(organization.to_owned())
+                .or_default(),
+        );
+        let mut lookup = slot.lock().await;
+        if let Some(kept) = lookup.as_ref().filter(|kept| kept.holds()) {
+            return kept.found.clone().map_err(|error| anyhow!(error));
+        }
+        let found = async {
+            let application = self
+                .application
+                .get_or_try_init(|| async { application(&config.platform) })
+                .await?;
+            installation_in(application, organization).await
+        }
+        .await
+        .map_err(|error| format!("{error:#}"));
+        *lookup = Some(Lookup {
+            at: Instant::now(),
+            found: found.clone(),
+            suspect: false,
+        });
+        found.map_err(|error| anyhow!(error))
     }
 
-    async fn tables(&self, config: &Config, project: &str) -> Result<Arc<TenantTables>> {
-        if let Some(tables) = self.tables.lock().get(project) {
+    async fn tables(&self, config: &Config, tenant: &Tenant) -> Result<Arc<TenantTables>> {
+        if let Some(tables) = self.tables.lock().get(&tenant.project) {
             return Ok(Arc::clone(tables));
         }
-        let handle = self.installation(config).await?.project(project)?;
+        let handle = self
+            .installation(config, &tenant.organization)
+            .await?
+            .project(&tenant.project)?;
         let (events, activity, sessions) = tokio::try_join!(
             handle.table(BRANCH, LIVE),
             handle.table(BRANCH, ACTIVITY),
@@ -99,12 +148,23 @@ impl Tenants {
         });
         self.tables
             .lock()
-            .insert(project.to_owned(), Arc::clone(&tables));
+            .insert(tenant.project.clone(), Arc::clone(&tables));
         Ok(tables)
     }
 
-    fn forget(&self, project: &str) {
-        self.tables.lock().remove(project);
+    /// After a failed write: open `tenant`'s tables again on its next write, and look up its
+    /// Organization's installation again once the lookup is old enough, after the Organization
+    /// reinstalled Agents, say.
+    fn forget(&self, tenant: &Tenant) {
+        self.tables.lock().remove(&tenant.project);
+        let slot = self.installations.lock().get(&tenant.organization).cloned();
+        // A lookup in progress is fresh anyway.
+        if let Some(slot) = slot
+            && let Ok(mut lookup) = slot.try_lock()
+            && let Some(kept) = lookup.as_mut()
+        {
+            kept.suspect = true;
+        }
     }
 }
 
@@ -153,8 +213,9 @@ impl Encoding {
     }
 }
 
-/// The Project of the key the request carries: as `x-agents-key`, or as a bearer token.
-async fn keyed_project(store: &Store, headers: &HeaderMap) -> Result<String, ApiError> {
+/// The connected Project of the key the request carries: as `x-agents-key`, or as a bearer
+/// token.
+async fn keyed_tenant(store: &Store, headers: &HeaderMap) -> Result<Tenant, ApiError> {
     let unauthorized = || {
         ApiError::new(
             401,
@@ -175,10 +236,11 @@ async fn keyed_project(store: &Store, headers: &HeaderMap) -> Result<String, Api
         .filter(|key| key.starts_with(KEY_PREFIX))
         .ok_or_else(unauthorized)?;
     let hash = Sha256::digest(key.as_bytes());
-    match store.ingest_key(&hash).await.map_err(ApiError::internal)? {
-        Some((_, project)) => Ok(project),
-        None => Err(unauthorized()),
-    }
+    store
+        .ingest_key(&hash)
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(unauthorized)
 }
 
 /// `body`, decompressed when `headers` say it is gzip, up to `MAX_EXPORT_BYTES`.
@@ -208,7 +270,7 @@ pub async fn logs(
     body: Bytes,
 ) -> Result<Response, ApiError> {
     let encoding = Encoding::of(&headers)?;
-    let project = keyed_project(&state.store, &headers).await?;
+    let tenant = keyed_tenant(&state.store, &headers).await?;
     let bytes = decoded(&headers, &body)?;
     let request = match encoding {
         Encoding::Protobuf => ExportLogsServiceRequest::decode(&bytes[..])
@@ -219,17 +281,17 @@ pub async fn logs(
     let received_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let batch_seq = state
         .store
-        .next_ingest_batch(&project)
+        .next_ingest_batch(&tenant.project)
         .await
         .map_err(ApiError::internal)?;
     let rows = otlp::rows(&request, batch_seq, received_ns).map_err(ApiError::internal)?;
     if rows.num_rows() == 0 {
         return Ok(encoding.accepted());
     }
-    if let Err(error) = append(&state, &project, &rows).await {
-        state.tenants.forget(&project);
+    if let Err(error) = append(&state, &tenant, &rows).await {
+        state.tenants.forget(&tenant);
         let message: String = format!("{error:#}").chars().take(300).collect();
-        log!("ingest into {project} failed: {message}");
+        log!("ingest into {} failed: {message}", tenant.project);
         return Err(ApiError::new(
             503,
             "The events could not be stored; send them again.",
@@ -245,13 +307,13 @@ pub async fn dropped(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let encoding = Encoding::of(&headers)?;
-    keyed_project(&state.store, &headers).await?;
+    keyed_tenant(&state.store, &headers).await?;
     Ok(encoding.accepted())
 }
 
-/// Append `rows` to `project`'s `events`, and their rollups to its summary tables.
-async fn append(state: &AppState, project: &str, rows: &arrow_array::RecordBatch) -> Result<()> {
-    let tables = state.tenants.tables(&state.config, project).await?;
+/// Append `rows` to `tenant`'s `events`, and their rollups to its summary tables.
+async fn append(state: &AppState, tenant: &Tenant, rows: &arrow_array::RecordBatch) -> Result<()> {
+    let tables = state.tenants.tables(&state.config, tenant).await?;
     let rolled = roll_events(rows)?;
     ingest(&tables.events, std::slice::from_ref(rows))
         .await
@@ -302,13 +364,15 @@ pub async fn status(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let project = tenant(&scope)?;
-    let (manage, ready) = tokio::join!(
+    let (manage, readable, connected) = tokio::join!(
         may_manage(&state, &headers, project),
-        user_table(&state, &headers, project, LIVE)
+        user_table(&state, &headers, project, LIVE),
+        state.store.is_tenant(project)
     );
     let manage = manage?;
-    let ready = ready.is_ok();
-    if !manage && !ready {
+    let readable = readable.is_ok();
+    let ready = readable && connected.map_err(ApiError::internal)?;
+    if !manage && !readable {
         return Err(ApiError::new(404, "Not Found"));
     }
     let keys = if manage {
@@ -350,8 +414,8 @@ async fn admit_change(
     Ok(())
 }
 
-/// `POST /api/projects/{project}/connect/setup`: create the Project's tables, as the
-/// installation.
+/// `POST /api/projects/{project}/connect/setup`: create the Project's tables as the installation
+/// in the viewer's Organization, which writes the Project's events from then on.
 pub async fn connect(
     State(state): State<AppState>,
     scope: ProjectScope,
@@ -359,19 +423,31 @@ pub async fn connect(
 ) -> Result<Json<Value>, ApiError> {
     let project = tenant(&scope)?;
     admit_change(&state, &headers, project).await?;
-    let client = state
-        .tenants
-        .installation(&state.config)
-        .await
-        .map_err(ApiError::internal)?;
-    ensure_tenant(client, project).await.map_err(|error| {
+    let caller = state.auth.caller(&headers)?;
+    let tenant = Tenant {
+        project: project.to_owned(),
+        organization: caller.organization,
+    };
+    let created = async {
+        let installation = state
+            .tenants
+            .installation(&state.config, &tenant.organization)
+            .await?;
+        ensure_tenant(installation.project(project)?.client(), project).await
+    };
+    created.await.map_err(|error| {
         log!("connecting {project} failed: {error:#}");
         ApiError::new(
             502,
-            "Agents could not create the Project's tables. Is it installed for this Project?",
+            "Agents could not create the Project's tables. Can it reach this Project?",
         )
     })?;
-    state.tenants.forget(project);
+    state
+        .store
+        .connect_tenant(&tenant, &caller.user)
+        .await
+        .map_err(ApiError::internal)?;
+    state.tenants.forget(&tenant);
     Ok(Json(json!({ "ready": true })))
 }
 
@@ -431,25 +507,26 @@ pub async fn revoke_key(
 pub async fn maintain(tenants: Arc<Tenants>, store: Store, config: Arc<Config>) {
     loop {
         tokio::time::sleep(MAINTAIN_EVERY).await;
-        let projects = match store.ingest_projects().await {
-            Ok(projects) => projects,
+        let connected = match store.ingest_projects().await {
+            Ok(connected) => connected,
             Err(error) => {
                 log!("tenant maintenance: listing projects failed: {error:#}");
                 continue;
             }
         };
-        for project in projects {
+        for tenant in connected {
             let asked = async {
-                let tables = tenants.tables(&config, &project).await?;
+                let tables = tenants.tables(&config, &tenant).await?;
                 for table in [&tables.events, &tables.activity, &tables.sessions] {
                     table.maintain(Run::Remote).await?;
                 }
                 Ok::<_, anyhow::Error>(())
             };
             if let Err(error) = asked.await {
-                tenants.forget(&project);
+                tenants.forget(&tenant);
                 log!(
-                    "tenant maintenance of {project} failed: {:#}",
+                    "tenant maintenance of {} failed: {:#}",
+                    tenant.project,
                     anyhow!(error)
                 );
             }

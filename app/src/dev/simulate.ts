@@ -293,7 +293,11 @@ export function simulate(size: number): void {
       case "/api/browser/session":
         return json({ user: "simulated", organization: "simulated", project: `${size} simulated sessions`, accessExpiry: Date.now() / 1000 + 3600 });
       case "/api/projects":
-        return json({ projects: [{ id: "simulated", isDemo: true }], demo: "simulated" });
+        return json({
+          projects: [{ id: "simulated", isDemo: true }],
+          demo: "simulated",
+          access: { allProjects: false, configurationUrl: "https://studio.spiraldb.com/" },
+        });
       case "/api/live":
         return json(simulation.live(url));
       case "/api/live/followed":

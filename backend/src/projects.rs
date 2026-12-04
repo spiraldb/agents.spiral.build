@@ -16,6 +16,7 @@ use axum::http::request::Parts;
 use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 
+use crate::log;
 use crate::server::{ApiError, AppState};
 
 /// The Project a request names in its path, and whether it is the demo.
@@ -51,7 +52,9 @@ fn is_project_id(id: &str) -> bool {
 }
 
 /// `GET /api/projects`: the demo, then the viewer's Projects that this app's installation in
-/// their Organization reaches, as `{projects: [{id, isDemo}], demo}`.
+/// their Organization reaches, as `{projects: [{id, isDemo}], demo, access}`. `access` says
+/// whether the installation reaches every Project, including ones created later, and links to
+/// the Spiral page where the Organization changes which Projects it reaches.
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -59,11 +62,16 @@ pub async fn list(
     let caller = state.auth.caller(&headers)?;
     let client = state.auth.client(&caller)?;
     let demo = state.config.platform.project.clone();
-    let installation = client
-        .installations()
-        .for_user()
-        .await
-        .map_err(ApiError::internal)?;
+    let installations = client.installations();
+    let (installation, configuration_url) = tokio::join!(
+        installations.for_user(),
+        configuration_url(&state, &caller.organization)
+    );
+    let installation = installation.map_err(ApiError::internal)?;
+    let all_projects = installation
+        .as_ref()
+        .and_then(|installation| installation.info().approved_all_projects)
+        .unwrap_or(false);
     let mut ids: Vec<String> = match &installation {
         Some(installation) => installation
             .projects()
@@ -79,7 +87,27 @@ pub async fn list(
     let projects: Vec<Value> = once(json!({ "id": demo, "isDemo": true }))
         .chain(ids.iter().map(|id| json!({ "id": id, "isDemo": false })))
         .collect();
-    Ok(Json(json!({ "projects": projects, "demo": demo })))
+    Ok(Json(json!({
+        "projects": projects,
+        "demo": demo,
+        "access": { "allProjects": all_projects, "configurationUrl": configuration_url },
+    })))
+}
+
+/// The Spiral page where `organization` chooses which Projects the app reaches, if Spiral names
+/// one. The pages work without it, so a failed read only goes to the log.
+async fn configuration_url(state: &AppState, organization: &str) -> Option<String> {
+    let read = async {
+        let installation = state
+            .tenants
+            .installation(&state.config, organization)
+            .await?;
+        anyhow::Ok(installation.get().await?.configuration_url)
+    };
+    read.await.unwrap_or_else(|error| {
+        log!("reading the installation of {organization} failed: {error:#}");
+        None
+    })
 }
 
 #[cfg(test)]

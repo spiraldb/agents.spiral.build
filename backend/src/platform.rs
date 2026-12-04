@@ -4,19 +4,23 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::Array as _;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int64Type;
 use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 use spiral::emit::{Emit, SortKey, TopK};
+use spiral::resources::applications::InstallationStatus;
 use spiral::resources::task::{
     RunTriggerRequest, TaskSpecId, TaskTrigger, TriggerAction, TriggerDefinition,
     TriggerPageRequest, TriggerSource, TriggerSourceInterval,
 };
 use spiral::scandal::ScandalConfig;
-use spiral::{BranchHead, Client, ClientBuilder, ScanOptions, Table, VectorIndex};
+use spiral::{
+    Application, ApplicationInstallation, BranchHead, Client, ClientBuilder, Installation,
+    ScanOptions, Table, VectorIndex,
+};
 use uuid::Uuid;
 
 use crate::arrow_util::{column, read_all, row_ids};
@@ -100,6 +104,45 @@ async fn as_installation(platform: &Platform, builder: ClientBuilder) -> Result<
         .await
         .context("authenticate as the installation")?;
     Ok(installation.project(&platform.project)?.client().clone())
+}
+
+/// The Application itself, signed in with its private key, running Table operations on the
+/// ScanDAL server once it authenticates as an installation.
+pub fn application(platform: &Platform) -> Result<Application> {
+    let key = platform.app_key.as_deref().ok_or_else(|| {
+        anyhow!(
+            "acting as the Application needs its key \
+             (AGENT_TRACES_APP_JWK_JSON or AGENT_TRACES_APP_JWK_FILE)"
+        )
+    })?;
+    let client = Client::builder()
+        .scandal_url(&platform.scandal_url)
+        .api_url(&platform.api_url)
+        .auth_url(&platform.auth_url)
+        .private_key(&platform.client_id, key)?
+        .build()?;
+    Ok(client.applications().current())
+}
+
+/// The Application's active installation in `organization`, authenticated as it.
+pub async fn installation_in(
+    application: &Application,
+    organization: &str,
+) -> Result<Installation> {
+    let installations: Vec<ApplicationInstallation> =
+        application.installations().stream().try_collect().await?;
+    for found in installations {
+        let details = found.get().await?;
+        if details.installation.organization_id == organization
+            && details.installation.status == InstallationStatus::Active
+        {
+            return found
+                .authenticate()
+                .await
+                .with_context(|| format!("authenticate as the installation in {organization}"));
+        }
+    }
+    bail!("Agents has no active installation in Organization {organization}")
 }
 
 /// A client with a fixed bearer token, and nothing else.
