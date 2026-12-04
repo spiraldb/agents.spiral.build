@@ -152,11 +152,16 @@ impl Tenants {
         Ok(tables)
     }
 
+    /// Open `project`'s tables again on its next write.
+    fn reopen(&self, project: &str) {
+        self.tables.lock().remove(project);
+    }
+
     /// After a failed write: open `tenant`'s tables again on its next write, and look up its
     /// Organization's installation again once the lookup is old enough, after the Organization
     /// reinstalled Agents, say.
     fn forget(&self, tenant: &Tenant) {
-        self.tables.lock().remove(&tenant.project);
+        self.reopen(&tenant.project);
         let slot = self.installations.lock().get(&tenant.organization).cloned();
         // A lookup in progress is fresh anyway.
         if let Some(slot) = slot
@@ -400,7 +405,7 @@ pub async fn status(
 
 /// Check that a change comes from the app's own pages and from a viewer who may manage the
 /// Project.
-async fn admit_change(
+pub(crate) async fn admit_change(
     state: &AppState,
     headers: &HeaderMap,
     project: &str,
@@ -428,6 +433,18 @@ pub async fn connect(
         project: project.to_owned(),
         organization: caller.organization,
     };
+    connect_project(&state, &tenant, &caller.user).await?;
+    Ok(Json(json!({ "ready": true })))
+}
+
+/// Create `tenant`'s tables as its Organization's installation and record it as connected by
+/// `user`. The caller has admitted the change (`admit_change`).
+pub(crate) async fn connect_project(
+    state: &AppState,
+    tenant: &Tenant,
+    user: &str,
+) -> Result<(), ApiError> {
+    let project = &tenant.project;
     let created = async {
         let installation = state
             .tenants
@@ -444,11 +461,11 @@ pub async fn connect(
     })?;
     state
         .store
-        .connect_tenant(&tenant, &caller.user)
+        .connect_tenant(tenant, user)
         .await
         .map_err(ApiError::internal)?;
-    state.tenants.forget(&tenant);
-    Ok(Json(json!({ "ready": true })))
+    state.tenants.reopen(project);
+    Ok(())
 }
 
 /// `POST /api/projects/{project}/connect/keys`: a new ingest key, whose secret this response

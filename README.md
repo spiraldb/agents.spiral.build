@@ -257,6 +257,12 @@ the backend's in-memory copies, the replay's controls and the Vector Indexes.
 - **Grant.** The installation must reach the Project. When it reaches only the Projects an
   Organization picked, the Connect page links to Spiral's page for the installation
   (`configurationUrl`), where an owner chooses every Project, including ones created later.
+- **New Project.** An Application cannot create a Project, so once the installation reaches
+  every Project, the Connect page's "Create a Project" has the backend propose a Spiral Action
+  (`createProject`, `backend/src/new_projects.rs`) as the installation. The viewer approves the
+  new Project and its managed Workers in Studio, with their own permissions, and Studio sends them
+  back to `/connect?request_id=...`, where the backend reads the Action's outcome and connects
+  the Project.
 
 ## Run it on a local stack
 

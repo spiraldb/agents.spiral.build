@@ -1,6 +1,7 @@
 import { Page, Section } from "@spiraldb/appkit";
 import { Button, Callout, Spinner } from "@spiraldb/react/controls";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 
 import { loadProjects, projectApi, selectProject, useProjects } from "../data/projects.ts";
 import { ago } from "../format.ts";
@@ -16,8 +17,86 @@ interface ConnectStatus {
 /** Connects an agent to the current Project: its tables, an ingest key, and each agent's settings. */
 export function ConnectPage() {
   const { current } = useProjects();
+  const [search, setSearch] = useSearchParams();
+  // Studio sends the viewer back here with the request that created their new Project.
+  const requestId = search.get("request_id");
+  if (requestId) return <FinishNewProject requestId={requestId} onDone={() => setSearch({}, { replace: true })} />;
   if (!current || current.isDemo) return <ChooseProject />;
   return <ProjectConnect key={current.id} project={current.id} />;
+}
+
+type Finishing = { kind: "waiting" } | { kind: "rejected" } | { kind: "slow" } | { kind: "failed"; message: string };
+interface NewProjectStatus {
+  status: "pending" | "rejected" | "ready";
+  projectId?: string;
+}
+
+/** How long to wait for Spiral to finish creating an approved Project. */
+const FINISH_TRIES = 30;
+const FINISH_EVERY_MS = 2000;
+
+/** Back from Studio: connect the Project the viewer approved, once Spiral has created it. */
+function FinishNewProject({ requestId, onDone }: { requestId: string; onDone: () => void }) {
+  const [finishing, setFinishing] = useState<Finishing>({ kind: "waiting" });
+  const done = useRef(onDone);
+  done.current = onDone;
+  useEffect(() => {
+    let stopped = false;
+    void (async () => {
+      for (let attempt = 0; attempt < FINISH_TRIES; attempt++) {
+        let got: NewProjectStatus;
+        try {
+          got = await api<NewProjectStatus>(`/api/new-projects/${encodeURIComponent(requestId)}`, { method: "POST" });
+        } catch (e) {
+          if (!stopped) setFinishing({ kind: "failed", message: e instanceof Error ? e.message : String(e) });
+          return;
+        }
+        if (stopped) return;
+        if (got.status === "ready" && got.projectId) {
+          await loadProjects();
+          selectProject(got.projectId);
+          done.current();
+          return;
+        }
+        if (got.status === "rejected") {
+          setFinishing({ kind: "rejected" });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, FINISH_EVERY_MS));
+      }
+      if (!stopped) setFinishing({ kind: "slow" });
+    })();
+    return () => {
+      stopped = true;
+    };
+  }, [requestId]);
+
+  const back = <Button onClick={onDone}>Back to Connect</Button>;
+  return (
+    <Page layout="workspace" title="Connect an agent">
+      {finishing.kind === "waiting" && (
+        <p className="at-note at-loading"><Spinner size="sm" />Setting up your new Project…</p>
+      )}
+      {finishing.kind === "rejected" && (
+        <Callout tone="info" title="No Project was created">
+          <p>The request was declined, expired or could not finish.</p>
+          {back}
+        </Callout>
+      )}
+      {finishing.kind === "slow" && (
+        <Callout tone="info" title="Spiral is still creating the Project">
+          <p>Once it exists, it appears among your Projects.</p>
+          {back}
+        </Callout>
+      )}
+      {finishing.kind === "failed" && (
+        <Callout tone="error" title="Connecting the new Project failed">
+          <p>{finishing.message}</p>
+          {back}
+        </Callout>
+      )}
+    </Page>
+  );
 }
 
 /** The demo takes no events: pick one of your Projects, or let Agents reach the one you want. */
@@ -67,13 +146,44 @@ function ChooseProject() {
         </Section>
       )}
       <Section title="Start a new Project">
-        <p>
-          Create one in Spiral Studio or with the CLI.{" "}
-          {access?.allProjects ? "It appears above as soon as it exists." : "Once Agents reaches every Project, it appears above as soon as it exists."}
-        </p>
-        <pre className="at-code"><code>spiral projects create --id-prefix my-agents</code></pre>
+        {access?.allProjects ? <CreateProject /> : (
+          <>
+            <p>
+              Once Agents reaches every Project, create one here. Until then, create it in Spiral Studio or with the CLI,
+              and pick it for Agents in Spiral.
+            </p>
+            <pre className="at-code"><code>spiral projects create --id-prefix my-agents</code></pre>
+          </>
+        )}
       </Section>
     </Page>
+  );
+}
+
+/** Asks Spiral for a new Project and opens its review, which brings the viewer back here. */
+function CreateProject() {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const create = async () => {
+    setBusy(true);
+    setError(undefined);
+    try {
+      const { studioUrl } = await api<{ studioUrl: string }>("/api/new-projects", { method: "POST" });
+      window.location.assign(studioUrl);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <>
+      {error && <Callout tone="error" title="Could not start a new Project">{error}</Callout>}
+      <Button variant="primary" loading={busy} onClick={() => void create()}>Create a Project</Button>
+      <p className="at-note">
+        Spiral shows you the new Project and the managed Workers that keep its tables compact. Approve it, and Spiral
+        brings you back here to connect your agents.
+      </p>
+    </>
   );
 }
 

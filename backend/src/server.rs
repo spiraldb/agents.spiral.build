@@ -30,6 +30,7 @@ use crate::insight_counts::{self, InsightCounts};
 use crate::insights;
 use crate::live;
 use crate::log;
+use crate::new_projects;
 use crate::projects;
 use crate::reads;
 use crate::role::ReplayerRole;
@@ -153,6 +154,8 @@ pub fn router(state: AppState) -> Router {
             get(auth::session).delete(auth::logout),
         )
         .route("/api/projects", get(projects::list))
+        .route("/api/new-projects", post(new_projects::propose))
+        .route("/api/new-projects/{request_id}", post(new_projects::finish))
         .nest("/api/projects/{project}", project_routes())
         .merge(otlp_routes())
         .route("/api/readiness", get(readiness))

@@ -21,6 +21,7 @@ mod ingest;
 mod insight_counts;
 mod insights;
 mod live;
+mod new_projects;
 mod otlp;
 mod outcomes;
 mod platform;
