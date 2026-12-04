@@ -71,6 +71,16 @@
 .at-keys > li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 8px 12px; }
 .at-keys > li > span { color: var(--sp-ink-muted); }
 .at-keys > li > button { margin-left: auto; }
+
+/* Connect: an agent's settings, ready to copy, and whether its exports arrive. */
+.at-agent-setup { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; }
+.at-agent-config { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 12px; }
+.at-agent-config > p { margin: 0; }
+.at-snippet { position: relative; min-width: 0; }
+.at-snippet > pre { margin: 0; padding-right: 44px; overflow-x: auto; }
+.at-snippet > button { position: absolute; top: 6px; right: 6px; }
+.at-copy-prompt { display: flex; align-items: center; gap: 8px; }
+.at-first-export { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0; }
 .at-event-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--sp-ink); }
 .at-event-name .at-swatch { margin-right: 8px; vertical-align: 1px; }
 .is-tool .at-event-name { font-family: var(--sp-font-mono); font-weight: 400; }

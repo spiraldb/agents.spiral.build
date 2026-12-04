@@ -1,0 +1,125 @@
+import { CopyButton, Switch, Tabs } from "@spiraldb/react/controls";
+import { useState } from "react";
+
+/** The settings one agent reads, and where. */
+interface AgentConfig {
+  id: string;
+  name: string;
+  /** Which of the agent's apps read the file, as a sentence. */
+  readers: string;
+  file: string;
+  text: string;
+  /** What makes the agent pick the settings up. */
+  apply: string;
+  /** What `includeContent` changes for this agent. */
+  contentNote: string;
+}
+
+const KEY_PLACEHOLDER = "agt_YOUR_KEY";
+
+function agentConfigs(endpoint: string, key: string, includeContent: boolean): AgentConfig[] {
+  const base = endpoint.replace(/\/v1\/logs$/, "");
+  const claudeEnv: Record<string, string> = {
+    CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+    OTEL_LOGS_EXPORTER: "otlp",
+    OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/protobuf",
+    OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint,
+    OTEL_EXPORTER_OTLP_HEADERS: `x-agents-key=${key}`,
+  };
+  if (includeContent) {
+    claudeEnv.OTEL_LOG_USER_PROMPTS = "1";
+    claudeEnv.OTEL_LOG_TOOL_DETAILS = "1";
+  }
+  const gemini: Record<string, unknown> = {
+    enabled: true,
+    otlpEndpoint: base,
+    otlpProtocol: "http",
+    otlpHeaders: { "x-agents-key": key },
+  };
+  if (!includeContent) gemini.logPrompts = false;
+  return [
+    {
+      id: "claude-code",
+      name: "Claude Code",
+      readers: "Claude Code reads it in the Claude desktop app, the CLI and the IDE extensions.",
+      file: "~/.claude/settings.json",
+      text: JSON.stringify({ env: claudeEnv }, null, 2),
+      apply: "Start a new session. Sessions already open keep their old settings.",
+      contentNote: "Prompts and tool inputs, such as commands and file paths.",
+    },
+    {
+      id: "codex",
+      name: "Codex",
+      readers: "The Codex app, the CLI and the IDE extension read it.",
+      file: "~/.codex/config.toml",
+      text: [
+        "[otel]",
+        ...(includeContent ? ["log_user_prompt = true"] : []),
+        `exporter = { otlp-http = { endpoint = "${endpoint}", protocol = "binary", headers = { "x-agents-key" = "${key}" } } }`,
+      ].join("\n"),
+      apply: "Quit and reopen Codex.",
+      contentNote: "Prompts. Codex always sends tool calls and their output.",
+    },
+    {
+      id: "gemini-cli",
+      name: "Gemini CLI",
+      readers: "Gemini CLI reads it.",
+      file: "~/.gemini/settings.json",
+      text: JSON.stringify({ telemetry: gemini }, null, 2),
+      apply: "Start Gemini CLI again.",
+      contentNote: "Prompts.",
+    },
+  ];
+}
+
+/** Each agent's export settings for this Project's endpoint and key, ready to copy. */
+export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey?: string }) {
+  const [includeContent, setIncludeContent] = useState(true);
+  const configs = agentConfigs(endpoint, agentKey ?? KEY_PLACEHOLDER, includeContent);
+  return (
+    <div className="at-agent-setup">
+      <Switch
+        checked={includeContent}
+        onCheckedChange={setIncludeContent}
+        label="Include prompts and tool details"
+      />
+      <p className="at-note">
+        Agents reads what each session was about from its prompts. Without them it still shows events, timings,
+        tokens and cost.
+      </p>
+      <Tabs.Root defaultValue={configs[0].id}>
+        <Tabs.List aria-label="Agents">
+          {configs.map((config) => (
+            <Tabs.Trigger key={config.id} value={config.id}>{config.name}</Tabs.Trigger>
+          ))}
+        </Tabs.List>
+        {configs.map((config) => (
+          <Tabs.Content key={config.id} value={config.id} className="at-agent-config">
+            <p>
+              Add this to <code>{config.file}</code>. {config.readers} Merge it into what the file already has, or
+              create the file if there is none.
+            </p>
+            {includeContent && <p className="at-note">Sends: {config.contentNote}</p>}
+            <div className="at-snippet">
+              <pre className="at-code"><code>{config.text}</code></pre>
+              <CopyButton value={config.text} label={`Copy the ${config.name} settings`} />
+            </div>
+            <p className="at-note at-copy-prompt">
+              <CopyButton value={setupPrompt(config)} label={`Copy a prompt that asks ${config.name} to add them`} />
+              Or copy a prompt and ask {config.name} to add the settings itself.
+            </p>
+            <p>{config.apply}</p>
+          </Tabs.Content>
+        ))}
+      </Tabs.Root>
+      {!agentKey && (
+        <p className="at-note">Create a key first: it replaces <code>{KEY_PLACEHOLDER}</code> above.</p>
+      )}
+    </div>
+  );
+}
+
+/** A prompt that has the agent merge its own settings, keeping the rest of the file. */
+function setupPrompt(config: AgentConfig): string {
+  return `Add these settings to ${config.file}, merging them into what the file already has and keeping every other setting. Create the file if it does not exist.\n\n${config.text}\n`;
+}

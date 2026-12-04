@@ -1,7 +1,9 @@
 import { Page, Section } from "@spiraldb/appkit";
-import { Button, Callout, Spinner } from "@spiraldb/react/controls";
+import { Button, Callout, CopyButton, Spinner, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
+
+import { AgentSetup } from "./AgentSetup.tsx";
 
 import { loadProjects, projectApi, selectProject, useProjects } from "../data/projects.ts";
 import { ago } from "../format.ts";
@@ -204,6 +206,15 @@ function ProjectConnect({ project }: { project: string }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+  // Read again while waiting for the agent, so step 3 turns to "Receiving events" by itself.
+  const lastExport = Math.max(0, ...(status?.keys ?? []).map((key) => key.lastUsedAt ?? 0));
+  const watching = !!status?.ready && status.canManage && status.keys.length > 0;
+  useEffect(() => {
+    if (!watching) return;
+    const every = Date.now() - lastExport <= RECENT_EXPORT_MS ? 30_000 : 5_000;
+    const timer = setInterval(() => void refresh(), every);
+    return () => clearInterval(timer);
+  }, [watching, lastExport, refresh]);
 
   const act = async (action: () => Promise<unknown>) => {
     setBusy(true);
@@ -238,84 +249,85 @@ function ProjectConnect({ project }: { project: string }) {
           )}
         </Section>
       )}
-      {status?.ready && status.canManage && (
-        <Section title="Ingest keys" description="An exporter sends a key with each export. A key can only add events to this Project.">
-          {newKey && (
-            <Callout tone="info" title="Copy this key now">
-              <p>It is shown only once.</p>
-              <pre className="at-code"><code>{newKey}</code></pre>
-              <Button onClick={() => void navigator.clipboard.writeText(newKey)}>Copy key</Button>
-            </Callout>
-          )}
-          <Button
-            variant="primary"
-            disabled={busy}
-            onClick={() =>
-              void act(async () => setNewKey((await api<{ key: string }>(projectApi("/connect/keys"), { method: "POST" })).key))
-            }
-          >
-            Create a key
-          </Button>
-          {status.keys.length > 0 && (
-            <ul className="at-list at-keys">
-              {status.keys.map((key) => (
-                <li key={key.id}>
-                  <code>{key.prefix}…</code>
-                  <span>created by {key.createdBy} {ago(key.createdAt, Date.now())}</span>
-                  <span>{key.lastUsedAt ? `last used ${ago(key.lastUsedAt, Date.now())}` : "not used yet"}</span>
-                  <Button
-                    disabled={busy}
-                    onClick={() => void act(() => api(projectApi(`/connect/keys/${encodeURIComponent(key.id)}`), { method: "DELETE" }))}
-                  >
-                    Revoke
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </Section>
+      {status?.ready && !status.canManage && (
+        <p className="at-note">Someone who can write to {project} creates its keys and connects agents.</p>
       )}
-      {status?.ready && (
-        <AgentSettings endpoint={status.endpoint} agentKey={newKey ?? "agt_YOUR_KEY"} />
+      {status?.ready && status.canManage && (
+        <>
+          <Section title="1. Create a key" description="Your agent sends it with each export. A key can only add events to this Project.">
+            {newKey ? (
+              <Callout tone="info" title="Your new key">
+                <div className="at-snippet">
+                  <pre className="at-code"><code>{newKey}</code></pre>
+                  <CopyButton value={newKey} label="Copy the key" />
+                </div>
+                <p>It's filled into the settings below. Agents shows it only now.</p>
+              </Callout>
+            ) : (
+              <Button
+                variant="primary"
+                disabled={busy}
+                onClick={() =>
+                  void act(async () => setNewKey((await api<{ key: string }>(projectApi("/connect/keys"), { method: "POST" })).key))
+                }
+              >
+                Create a key
+              </Button>
+            )}
+            {status.keys.length > 0 && (
+              <ul className="at-list at-keys">
+                {status.keys.map((key) => (
+                  <li key={key.id}>
+                    <code>{key.prefix}…</code>
+                    <span>created by {key.createdBy} {ago(key.createdAt, Date.now())}</span>
+                    <span>{key.lastUsedAt ? `last used ${ago(key.lastUsedAt, Date.now())}` : "not used yet"}</span>
+                    <Button
+                      disabled={busy}
+                      onClick={() => void act(() => api(projectApi(`/connect/keys/${encodeURIComponent(key.id)}`), { method: "DELETE" }))}
+                    >
+                      Revoke
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </Section>
+          <Section title="2. Add it to your agent">
+            <AgentSetup endpoint={status.endpoint} agentKey={newKey} />
+          </Section>
+          <Section title="3. Start a session">
+            <FirstExport keys={status.keys} />
+          </Section>
+        </>
       )}
     </Page>
   );
 }
 
-/** Each agent's export settings, with this Project's endpoint and key. */
-function AgentSettings({ endpoint, agentKey }: { endpoint: string; agentKey: string }) {
-  const base = endpoint.replace(/\/v1\/logs$/, "");
-  return (
-    <Section
-      title="Configure your agent"
-      description="Prompts and tool details are left out unless you opt in, as each agent does by default; the opt-ins are marked."
-    >
-      <h3>Claude Code</h3>
-      <p className="at-note">In your shell, or under <code>env</code> in <code>~/.claude/settings.json</code>.</p>
-      <pre className="at-code"><code>{`export CLAUDE_CODE_ENABLE_TELEMETRY=1
-export OTEL_LOGS_EXPORTER=otlp
-export OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/protobuf
-export OTEL_EXPORTER_OTLP_LOGS_ENDPOINT=${endpoint}
-export OTEL_EXPORTER_OTLP_HEADERS=x-agents-key=${agentKey}
-# Opt in to prompts and tool inputs:
-export OTEL_LOG_USER_PROMPTS=1
-export OTEL_LOG_TOOL_DETAILS=1`}</code></pre>
-      <h3>Codex</h3>
-      <p className="at-note">In <code>~/.codex/config.toml</code>.</p>
-      <pre className="at-code"><code>{`[otel]
-exporter = { otlp-http = { endpoint = "${endpoint}", protocol = "binary", headers = { "x-agents-key" = "${agentKey}" } } }
-# Opt in to prompts:
-log_user_prompt = true`}</code></pre>
-      <h3>Gemini CLI</h3>
-      <p className="at-note">In <code>~/.gemini/settings.json</code>. Gemini CLI includes prompts unless <code>logPrompts</code> is false.</p>
-      <pre className="at-code"><code>{`{
-  "telemetry": {
-    "enabled": true,
-    "otlpEndpoint": "${base}",
-    "otlpProtocol": "http",
-    "otlpHeaders": { "x-agents-key": "${agentKey}" }
+/** Within this long of an export, the agent counts as sending now. */
+const RECENT_EXPORT_MS = 2 * 60_000;
+
+/** Whether the Project's agents are sending: the newest export by any of its keys. */
+function FirstExport({ keys }: { keys: ConnectStatus["keys"] }) {
+  const lastExport = Math.max(0, ...keys.map((key) => key.lastUsedAt ?? 0));
+  if (keys.length === 0) return <p className="at-note">Create a key first.</p>;
+  if (Date.now() - lastExport <= RECENT_EXPORT_MS) {
+    return (
+      <p className="at-first-export">
+        <Status tone="ok">Receiving events</Status>
+        <span className="at-note">Last export {ago(lastExport, Date.now())}.</span>
+        <Link to="/live">See them on Live</Link>
+      </p>
+    );
   }
-}`}</code></pre>
-    </Section>
+  return (
+    <p className="at-first-export">
+      <Spinner size="sm" />
+      <span>
+        {lastExport
+          ? `Waiting for your agent. The last export was ${ago(lastExport, Date.now())}.`
+          : "Waiting for your agent's first export. Send it a prompt in a new session."}
+      </span>
+    </p>
   );
 }

@@ -281,9 +281,27 @@ class Simulation {
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
+/** A connected tenant Project's keys; an agent starts exporting with a new key a few seconds on. */
+class SimulatedConnect {
+  private keys: { id: string; prefix: string; createdBy: string; createdAt: number; lastUsedAt: number | null }[] = [];
+
+  status() {
+    return { ready: true, canManage: true, endpoint: `${window.location.origin}/v1/logs`, keys: this.keys };
+  }
+
+  createKey() {
+    const key = `agt_simulated${Math.random().toString(36).slice(2, 12)}`;
+    const record = { id: crypto.randomUUID(), prefix: key.slice(0, 12), createdBy: "simulated", createdAt: Date.now(), lastUsedAt: null as number | null };
+    this.keys = [record, ...this.keys];
+    setTimeout(() => (record.lastUsedAt = Date.now()), 8000);
+    return { id: record.id, prefix: record.prefix, key };
+  }
+}
+
 /** Answers the page's requests from a simulation of `size` sessions. */
 export function simulate(size: number): void {
   const simulation = new Simulation(size);
+  const connect = new SimulatedConnect();
   const passThrough = window.fetch.bind(window);
   window.fetch = async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, window.location.href);
@@ -294,10 +312,17 @@ export function simulate(size: number): void {
         return json({ user: "simulated", organization: "simulated", project: `${size} simulated sessions`, accessExpiry: Date.now() / 1000 + 3600 });
       case "/api/projects":
         return json({
-          projects: [{ id: "simulated", isDemo: true }],
+          projects: [
+            { id: "simulated", isDemo: true },
+            { id: "simulated-tenant", isDemo: false },
+          ],
           demo: "simulated",
           access: { allProjects: false, configurationUrl: "https://studio.spiraldb.com/" },
         });
+      case "/api/connect":
+        return json(connect.status());
+      case "/api/connect/keys":
+        return json(connect.createKey());
       case "/api/live":
         return json(simulation.live(url));
       case "/api/live/followed":
