@@ -41,6 +41,9 @@ const FIRST_MS: i64 = 10 * 60_000;
 /// The newest batches whose rows the snapshot keeps apart, for reads that pass a cursor: five
 /// minutes at the replay's 10 s interval, longer than a page waits between reads.
 const RECENT_BATCHES: usize = 30;
+/// The most rows those batches hold together. With 100,000 sessions a batch holds about 15,000
+/// session rows and comes every two seconds, so fewer batches still cover a page's wait.
+const RECENT_ROWS: usize = 60_000;
 /// The pause between reads of what the roller added.
 pub const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 /// Failed reads in a row after which the snapshot reads the rollups again from the start.
@@ -55,6 +58,7 @@ const NS_PER_MS: i64 = 1_000_000;
 struct Recent<T> {
     base: i64,
     batches: BTreeMap<i64, Vec<T>>,
+    rows: usize,
 }
 
 impl<T> Recent<T> {
@@ -62,6 +66,7 @@ impl<T> Recent<T> {
         Self {
             base,
             batches: BTreeMap::new(),
+            rows: 0,
         }
     }
 
@@ -76,12 +81,18 @@ impl<T> Recent<T> {
 
     fn add(&mut self, batch: i64, row: T) {
         self.batches.entry(batch).or_default().push(row);
+        self.rows += 1;
     }
 
+    /// Keeps the newest `RECENT_BATCHES`, and fewer while they hold over `RECENT_ROWS` rows, but
+    /// always the newest one.
     fn trim(&mut self) {
-        while self.batches.len() > RECENT_BATCHES {
-            if let Some((batch, _)) = self.batches.pop_first() {
+        while self.batches.len() > RECENT_BATCHES
+            || (self.batches.len() > 1 && self.rows > RECENT_ROWS)
+        {
+            if let Some((batch, rows)) = self.batches.pop_first() {
                 self.base = batch;
+                self.rows -= rows.len();
             }
         }
     }
@@ -359,7 +370,14 @@ impl Snapshot {
                 cell.1 += tokens;
             }
         }
-        let session_batch = sessions.iter().map(|t| t.batch).max().unwrap_or(-1);
+        // When no session was active in the first read's window, as while the replay runs more
+        // than FIRST_MS behind, follow from the hour's newest batch: the backfill adds the hour's
+        // rows through it, where following from the start would read them all at once.
+        let session_batch = sessions
+            .iter()
+            .map(|t| t.batch)
+            .max()
+            .unwrap_or(activity_batch);
         *self.activity.write() = Some(loaded);
         *self.sessions.write() = Some(Sessions {
             tallies: sessions.into_iter().map(|t| (t.id.clone(), t)).collect(),
@@ -631,6 +649,20 @@ mod tests {
         let caught_up = followed().live(NOW - 30 * 60_000, 12, 12, NOW).unwrap();
         assert_eq!(ids(&caught_up), []);
         assert_eq!(caught_up["afterSessions"].as_i64(), Some(12));
+    }
+
+    #[test]
+    fn a_first_read_without_recent_sessions_follows_from_the_hours_newest_batch() {
+        let snapshot = Snapshot::default();
+        // The replay runs behind: the hour holds activity through batch 7000, no recent session.
+        let first_batch = snapshot.load(
+            vec![(7000, cell(NOW - 30 * 60_000, 5))],
+            NOW - KEEP_MS,
+            Vec::new(),
+            NOW - FIRST_MS,
+        );
+        assert_eq!(first_batch, 7000);
+        assert_eq!(snapshot.cursors(), Some((7000, 7000)));
     }
 
     #[test]
