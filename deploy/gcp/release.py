@@ -154,8 +154,9 @@ def release() -> None:
         probe(f"{url}/")
     gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={name}=100")
     try:
-        # Moving the traffic can replace the revision's only instance, which then starts over.
-        probe(f"{origin if serves_app else tagged['status']['url']}/api/readiness")
+        # Moving the traffic can shut down the revision's only instance; Cloud Run started the
+        # replayer's next one about three minutes later.
+        probe(f"{origin if serves_app else tagged['status']['url']}/api/readiness", attempts=72)
     except ReleaseError:
         gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={previous}=100")
         raise
