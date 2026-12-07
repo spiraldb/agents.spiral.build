@@ -19,16 +19,19 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
 use chrono::Utc;
 use parking_lot::Mutex;
 use rand::Rng as _;
+use spiral::scandal::api::Segment;
 use spiral::{Client, Table};
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use crate::arrow_util::cast_to;
 use crate::config::Config;
 use crate::db::{Lease, Store};
-use crate::engine::{FoldStatus, Replay, ReplayState, now_ns};
+use crate::engine::{BatchTimings, FoldStatus, Replay, ReplayState, now_ns};
 use crate::log;
 use crate::platform::{
     BRANCH, LIVE, POOL, drain, embedded_installation_client, folded_since, main_head, newest_batch,
@@ -122,10 +125,7 @@ async fn watch_folds(
 
 /// Ingest `batches` as one segment, retrying with the same rows after an error: the handle's
 /// writer then stores them once.
-pub(crate) async fn ingest(
-    table: &Table,
-    batches: &[RecordBatch],
-) -> Result<spiral::scandal::api::Segment> {
+pub(crate) async fn ingest(table: &Table, batches: &[RecordBatch]) -> Result<Segment> {
     let schema = batches
         .first()
         .ok_or_else(|| anyhow!("an empty batch"))?
@@ -262,7 +262,7 @@ impl ReplayerRole {
         lease: &Lease,
         replay: &mut Replay,
         table: &Table,
-        schema: &arrow_schema::SchemaRef,
+        schema: &SchemaRef,
         state: &mut Option<ReplayState>,
         fold: &Mutex<Option<FoldStatus>>,
         stopping: &mut watch::Receiver<bool>,
@@ -290,39 +290,92 @@ impl ReplayerRole {
                 );
                 applied = Some(settings.active_sessions);
             }
-            while !*stopping.borrow() {
-                let Some((rows, mut next)) =
-                    replay.take(now_ns(), config.max_batch_rows, MAX_BYTES)?
-                else {
+            // Each batch is shaped while the one before it uploads. The writer stores one segment
+            // at a time, so batches reach the table, and their states the database, in order.
+            let mut uploading: Option<Upload> = None;
+            loop {
+                let taken = if *stopping.borrow() {
+                    None
+                } else {
+                    replay
+                        .take(now_ns(), config.max_batch_rows, MAX_BYTES)?
+                        .map(|(rows, next)| (rows, next, replay.timings()))
+                };
+                if let Some(upload) = uploading.take() {
+                    *state = Some(self.finish(project, upload).await?);
+                }
+                let Some((rows, mut next, took)) = taken else {
                     break;
                 };
                 next.fold = *fold.lock();
                 self.store.save(project, &next, rows.num_rows()).await?;
-                let started = Instant::now();
-                let batches = record_batches(&cast_to(&rows, schema)?, RECORD_BATCH_BYTES)?;
-                let segment = ingest(table, &batches).await?;
-                self.store.ingested(project, next.batch_seq).await?;
-                let writer: String = segment.writer.to_string().chars().take(13).collect();
-                let took = replay.timings();
-                log!(
-                    "replayer: batch {}: {} rows ({:.1} MB) from {} sessions, ingested in {:.2}s \
-                     (segment {} of writer {writer}); gather {:.2}s, shape {:.2}s; {:.1}s behind; \
-                     {} MB resident",
-                    next.batch_seq,
-                    rows.num_rows(),
-                    took.bytes as f64 / 1e6,
-                    took.players,
-                    started.elapsed().as_secs_f64(),
-                    segment.sequence.0,
-                    took.gather.as_secs_f64(),
-                    took.shape.as_secs_f64(),
-                    took.behind.as_secs_f64(),
-                    resident_mb(),
-                );
-                *state = Some(next);
+                uploading = Some(Upload::start(table, schema, rows, next, took));
             }
             wait(stopping, interval.saturating_sub(tick.elapsed())).await;
         }
         Ok(())
+    }
+
+    /// Waits for `upload` to store its batch, records it as ingested, and returns its state.
+    async fn finish(&self, project: &str, upload: Upload) -> Result<ReplayState> {
+        let Upload {
+            next,
+            rows,
+            took,
+            started,
+            task,
+        } = upload;
+        let segment = task.await??;
+        self.store.ingested(project, next.batch_seq).await?;
+        let writer: String = segment.writer.to_string().chars().take(13).collect();
+        log!(
+            "replayer: batch {}: {rows} rows ({:.1} MB) from {} sessions, ingested in {:.2}s \
+             (segment {} of writer {writer}); gather {:.2}s, shape {:.2}s; {:.1}s behind; \
+             {} MB resident",
+            next.batch_seq,
+            took.bytes as f64 / 1e6,
+            took.players,
+            started.elapsed().as_secs_f64(),
+            segment.sequence.0,
+            took.gather.as_secs_f64(),
+            took.shape.as_secs_f64(),
+            took.behind.as_secs_f64(),
+            resident_mb(),
+        );
+        Ok(next)
+    }
+}
+
+/// A batch on its way into the table: its rows convert and upload on a task of their own, while
+/// the replay shapes the next batch.
+struct Upload {
+    next: ReplayState,
+    rows: usize,
+    took: BatchTimings,
+    started: Instant,
+    task: JoinHandle<Result<Segment>>,
+}
+
+impl Upload {
+    fn start(
+        table: &Table,
+        schema: &SchemaRef,
+        rows: RecordBatch,
+        next: ReplayState,
+        took: BatchTimings,
+    ) -> Self {
+        let (table, schema) = (table.clone(), Arc::clone(schema));
+        let count = rows.num_rows();
+        let task = tokio::spawn(async move {
+            let batches = record_batches(&cast_to(&rows, &schema)?, RECORD_BATCH_BYTES)?;
+            ingest(&table, &batches).await
+        });
+        Self {
+            next,
+            rows: count,
+            took,
+            started: Instant::now(),
+            task,
+        }
     }
 }
