@@ -65,6 +65,16 @@ def serving_revision(service: dict) -> str:
     return full[0]["revisionName"]
 
 
+def scaled_to_zero(service: dict) -> bool:
+    """Whether the service runs no instances by choice, as a stopped replayer does: manual scaling
+    with none. Cloud Run then shuts down whatever instance serves a revision moved to."""
+    annotations = service["metadata"].get("annotations", {})
+    return (
+        annotations.get("run.googleapis.com/scalingMode") == "manual"
+        and annotations.get("run.googleapis.com/manualInstanceCount") == "0"
+    )
+
+
 def revision_sha(revision: str) -> str:
     described = json.loads(gcloud("run", "revisions", "describe", revision, "--format=json"))
     return described["metadata"].get("labels", {}).get(RELEASE_LABEL, "")
@@ -153,13 +163,14 @@ def release() -> None:
     if serves_app:
         probe(f"{url}/")
     gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={name}=100")
-    try:
-        # Moving the traffic can shut down the revision's only instance; Cloud Run started the
-        # replayer's next one about three minutes later.
-        probe(f"{origin if serves_app else tagged['status']['url']}/api/readiness", attempts=72)
-    except ReleaseError:
-        gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={previous}=100")
-        raise
+    if scaled_to_zero(service):
+        print(f"{service_name} runs no instances by its scaling; nothing to probe", file=sys.stderr)
+    else:
+        try:
+            probe(f"{origin if serves_app else tagged['status']['url']}/api/readiness", attempts=12)
+        except ReleaseError:
+            gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={previous}=100")
+            raise
     # An untagged revision without traffic scales to zero and gives up the replay lease.
     gcloud("run", "services", "update-traffic", service_name, f"--remove-tags={tag}")
     print(f"promoted {name} ({sha})", file=sys.stderr)
