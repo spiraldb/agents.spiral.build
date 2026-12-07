@@ -1,11 +1,14 @@
-//! The Insights page's counts, held in memory per batch of `events` for the last hour.
+//! The Insights page's counts, held in memory per minute of `events` for the last hour.
 //!
 //! The page counts tool calls, failures, Bash commands, prompts and files over a window of the
 //! live table's rows; reading those counts for a viewer took 17 s for five minutes and over a
 //! minute for half an hour. The backend instead counts each batch once, as the installation:
-//! the last hour in the first reads, then each batch the replayer adds. A page's window adds up
-//! the batches whose newest row falls in it, so a batch straddling the window's start counts
-//! whole.
+//! the last hour in the first reads, then each batch the replayer adds. It adds each batch to the
+//! minute its newest row was observed in, so what it holds grows with the hour, not with how
+//! often batches come. A page's window adds up the minutes it reaches into, so the minute
+//! straddling its start counts whole. Once a minute is over, each of its counts keeps only its
+//! `MINUTE_KEYS` largest keys: the page shows the files touched most, and a minute of a large
+//! replay touches tens of thousands.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -33,20 +36,44 @@ const LOAD_BATCHES: usize = 30;
 /// Groups a per-batch count keeps: the most a ScanDAL aggregate allows.
 const MAX_BATCH_GROUPS: u32 = 100_000;
 const NS_PER_MS: i64 = 1_000_000;
+const MINUTE_MS: i64 = 60_000;
+/// The keys each count of a finished minute keeps, its largest.
+const MINUTE_KEYS: usize = 2_000;
+/// How long after a minute ends batches observed in it may still arrive, before it is trimmed.
+const SETTLE_MS: i64 = 60_000;
 
-/// What one batch adds to each of the page's counts.
+/// What the batches observed in one minute add to each of the page's counts.
 #[derive(Default)]
-struct Batch {
-    /// When its newest row was observed, in ms.
-    at_ms: i64,
+struct Minute {
     counts: [HashMap<Vec<Option<String>>, i64>; 5],
+    /// Whether each count was cut to its `MINUTE_KEYS` largest keys once the minute was over.
+    trimmed: bool,
 }
 
-/// The batches whose rows were observed from `from` (ms) on, through batch `batch`.
+impl Minute {
+    fn trim(&mut self) {
+        for counts in &mut self.counts {
+            if counts.len() > MINUTE_KEYS {
+                let mut kept: Vec<_> = counts.drain().collect();
+                kept.select_nth_unstable_by_key(MINUTE_KEYS, |(_, rows)| std::cmp::Reverse(*rows));
+                kept.truncate(MINUTE_KEYS);
+                counts.extend(kept);
+            }
+        }
+        self.trimmed = true;
+    }
+}
+
+/// The minutes, by their start in ms, of the batches observed from `from` (ms) on, through batch
+/// `batch`.
 struct Held {
-    batches: BTreeMap<i64, Batch>,
+    minutes: BTreeMap<i64, Minute>,
     from: i64,
     batch: i64,
+}
+
+fn minute_of(ms: i64) -> i64 {
+    ms.div_euclid(MINUTE_MS) * MINUTE_MS
 }
 
 /// Each of the page's counts of the rows a read kept, per batch: `(batch, values, rows)`.
@@ -74,8 +101,8 @@ impl InsightCounts {
         let held = self.held.read();
         let held = held.as_ref().filter(|held| since_ms >= held.from)?;
         let mut sums: [HashMap<&Vec<Option<String>>, i64>; 5] = Default::default();
-        for batch in held.batches.values().filter(|b| b.at_ms >= since_ms) {
-            for (sum, counts) in sums.iter_mut().zip(&batch.counts) {
+        for minute in held.minutes.range(minute_of(since_ms)..).map(|(_, m)| m) {
+            for (sum, counts) in sums.iter_mut().zip(&minute.counts) {
                 for (values, rows) in counts {
                     *sum.entry(values).or_default() += rows;
                 }
@@ -92,38 +119,43 @@ impl InsightCounts {
     fn start(&self, from: i64) {
         *self.followed_at.lock() = None;
         *self.held.write() = Some(Held {
-            batches: BTreeMap::new(),
+            minutes: BTreeMap::new(),
             from,
             batch: -1,
         });
     }
 
-    /// Adds what `counted` read of the batches `times` dates, in ms.
+    /// Adds what `counted` read of the batches `times` dates, in ms, to their minutes.
     fn add(&self, times: &HashMap<i64, i64>, counted: ByBatch) {
         let mut held = self.held.write();
         let Some(held) = held.as_mut() else {
             return;
         };
-        for (&batch, &at_ms) in times {
-            let entry = held.batches.entry(batch).or_default();
-            entry.at_ms = entry.at_ms.max(at_ms);
-            held.batch = held.batch.max(batch);
+        if let Some(&newest) = times.keys().max() {
+            held.batch = held.batch.max(newest);
         }
         for (i, rows) in counted.into_iter().enumerate() {
             for (batch, values, count) in rows {
-                if let Some(entry) = held.batches.get_mut(&batch) {
-                    *entry.counts[i].entry(values).or_default() += count;
+                if let Some(&at_ms) = times.get(&batch) {
+                    let minute = held.minutes.entry(minute_of(at_ms)).or_default();
+                    *minute.counts[i].entry(values).or_default() += count;
                 }
             }
         }
     }
 
-    /// Marks the counts current, forgetting batches older than the hour.
+    /// Marks the counts current, forgetting minutes older than the hour and trimming those over.
     fn followed(&self, now_ms: i64) {
         if let Some(held) = self.held.write().as_mut() {
             held.from = held.from.max(now_ms - KEEP_MS);
-            let from = held.from;
-            held.batches.retain(|_, batch| batch.at_ms >= from);
+            let first = minute_of(held.from);
+            held.minutes.retain(|&minute, _| minute >= first);
+            let settled = now_ms - SETTLE_MS - MINUTE_MS;
+            for minute in held.minutes.range_mut(..=settled).map(|(_, m)| m) {
+                if !minute.trimmed {
+                    minute.trim();
+                }
+            }
         }
         *self.followed_at.lock() = Some(Instant::now());
     }
@@ -276,19 +308,42 @@ mod tests {
     }
 
     #[test]
-    fn a_window_adds_up_the_batches_observed_in_it() {
+    fn a_window_adds_up_the_minutes_it_reaches_into() {
         let counts = InsightCounts::default();
         counts.start(0);
         counts.add(
-            &HashMap::from([(1, 1_000), (2, 2_000)]),
+            &HashMap::from([(1, 1_000), (2, 61_000)]),
             tools(1, "Bash", 3),
         );
-        counts.add(&HashMap::from([(2, 2_000)]), tools(2, "Bash", 4));
-        counts.followed(10_000);
+        counts.add(&HashMap::from([(2, 61_000)]), tools(2, "Bash", 4));
+        counts.add(&HashMap::from([(3, 62_000)]), tools(3, "Bash", 5));
+        counts.followed(70_000);
         let calls = |since_ms| counts.counted(since_ms).map(|counted| counted[0].clone());
-        assert_eq!(calls(0), Some(vec![(vec![Some("Bash".to_owned())], 7)]));
-        assert_eq!(calls(1_500), Some(vec![(vec![Some("Bash".to_owned())], 4)]));
-        assert_eq!(counts.cursor(), Some(2));
+        assert_eq!(calls(0), Some(vec![(vec![Some("Bash".to_owned())], 12)]));
+        // The minute straddling the window's start counts whole.
+        assert_eq!(
+            calls(61_500),
+            Some(vec![(vec![Some("Bash".to_owned())], 9)])
+        );
+        assert_eq!(calls(120_000), Some(Vec::new()));
+        assert_eq!(counts.cursor(), Some(3));
+    }
+
+    #[test]
+    fn a_finished_minute_keeps_its_largest_keys() {
+        let counts = InsightCounts::default();
+        counts.start(0);
+        let mut files: ByBatch = Default::default();
+        for file in 0..MINUTE_KEYS as i64 + 500 {
+            files[4].push((1, vec![Some(format!("f{file}"))], file + 1));
+        }
+        counts.add(&HashMap::from([(1, 1_000)]), files);
+        counts.followed(MINUTE_MS + SETTLE_MS - 1);
+        assert_eq!(counts.counted(0).unwrap()[4].len(), MINUTE_KEYS + 500);
+        counts.followed(MINUTE_MS + SETTLE_MS);
+        let kept = &counts.counted(0).unwrap()[4];
+        assert_eq!(kept.len(), MINUTE_KEYS);
+        assert!(kept.iter().all(|(_, rows)| *rows > 500));
     }
 
     #[test]
