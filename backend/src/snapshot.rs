@@ -35,8 +35,9 @@ use crate::sessions::{Session, Tally, active_since, tallies, tallies_where};
 
 /// How much of the past the snapshot holds: the longest window a page shows, with room.
 pub const KEEP_MS: i64 = 65 * 60_000;
-/// How much of `session_updates` the first read adds up before the snapshot serves; the rest of
-/// the hour follows.
+/// How much of `session_updates` one read adds up: the first before the snapshot serves, then each
+/// of the backfill's, newest first. At 100,000 sessions this stays within the ScanDAL server's
+/// memory budget for a request, and the whole hour does not.
 const FIRST_MS: i64 = 10 * 60_000;
 /// The newest batches whose rows the snapshot keeps apart, for reads that pass a cursor: five
 /// minutes at the replay's 10 s interval, longer than a page waits between reads.
@@ -494,25 +495,28 @@ async fn keep_once(snapshot: &Snapshot, config: &Config) -> Result<()> {
         started.elapsed().as_secs_f64()
     );
     let backfill = async {
-        // The rows of the hour before the first read's, through the batches it took.
-        let older = tallies_where(
-            &session_table,
-            expr::and(
-                expr::lt_eq(expr::col("batch_seq"), expr::lit(first_batch)),
+        // The rows of the hour before the first read's, through the batches it took, a slice at a
+        // time: each slice's tallies add to those held as the aggregate would add the rows.
+        let (mut until, mut count) = (first_from, 0);
+        while until > keep_from {
+            let from = (until - FIRST_MS).max(keep_from);
+            let older = tallies_where(
+                &session_table,
                 expr::and(
-                    active_since(keep_from)?,
-                    expr::lt(
-                        expr::col("last_at"),
-                        timestamp_literal(first_from * NS_PER_MS)?,
+                    expr::lt_eq(expr::col("batch_seq"), expr::lit(first_batch)),
+                    expr::and(
+                        active_since(from)?,
+                        expr::lt(expr::col("last_at"), timestamp_literal(until * NS_PER_MS)?),
                     ),
                 ),
-            ),
-        )
-        .await?;
-        let count = older.len();
-        snapshot.backfill(older, keep_from);
+            )
+            .await?;
+            count += older.len();
+            snapshot.backfill(older, from);
+            until = from;
+        }
         log!(
-            "snapshot: holds the hour after {:.1} s ({count} older sessions)",
+            "snapshot: holds the hour after {:.1} s ({count} older session tallies)",
             started.elapsed().as_secs_f64()
         );
         Ok::<_, anyhow::Error>(())
