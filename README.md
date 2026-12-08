@@ -4,8 +4,8 @@ A live replay of real coding-agent sessions into Spiral, and a web app that watc
 and lets its operators start, stop and pace the replay.
 
 - `backend/` is one Rust service, the `agent-traces` binary: it signs users in with Spiral,
-  serves the app's reads with each user's own credential, stores the replayer's settings and
-  state in PostgreSQL, and runs the replayer, which turns the
+  serves shared demo reads as the Application's installation and tenant reads as each user,
+  stores the replayer's settings and state in PostgreSQL, and runs the replayer, which turns the
   [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code and Codex sessions
   into a stream that never stops. Python scripts beside it prepare a stack: `copy_source.py`
   copies the replay source, `build_pool.py` picks the sessions the replay plays, and
@@ -18,7 +18,8 @@ and lets its operators start, stop and pace the replay.
 ```
                      Cloud Run service agent-traces (the app)
  browser ──HTTPS──▶ [ web: nginx :8080 ] ──/api/, /oauth/──▶ [ backend :8081 ] ──▶ PostgreSQL
-                                                               user's credential: reads, checks
+                                                               user: tenant reads, permission checks
+                                                               installation: shared demo reads
                      Cloud Run service agent-traces-replayer
                      [ backend :8081, replayer and roller ] ──▶ PostgreSQL
                        installation credential
@@ -56,8 +57,16 @@ the access token expires. The browser never holds a Spiral token.
 **Reads** are typed routes rather than a ScanDAL proxy. A proxy would have kept the browser's
 SDK scans, but the SDK obtains a ScanDAL capability for every Table version it reads, which is a
 Spiral credential in the browser unless the proxy also took over storage resolution. The routes
-run the same scans in the backend with the user's credential, on one pinned table version each,
-and return JSON columns:
+run the same scans in the backend, on one pinned table version each, and return JSON columns.
+The shared demo Project (`AGENT_TRACES_PROJECT`) is readable by signed-in users of any Organization
+with an active Agents installation. The backend reads it using its configured demo installation
+(`AGENT_TRACES_INSTALLATION_ID` and the Application key), including table and vector searches;
+viewers need no personal grant on the publisher's Project. Both cached and direct demo reads
+check the viewer's installation, caching that check for at most 60 seconds and never beyond the
+access token's expiry. All other Projects are read with the user's own credential. Replayer
+changes still require the user's own write permission on the demo Project.
+
+The routes are:
 
 - `GET /api/live?since_ms=&after_activity=&after_sessions=`: what the rollups gained after each
   cursor: events and tokens per second and kind since `since_ms`, and each session's counts,
@@ -234,8 +243,9 @@ Worker pool; without one, ingested rows wait, and a start waits in step 2.
 Besides the demo, a viewer can send their own agents' telemetry to a Spiral Project of theirs
 and pick it from the Project menu, which lists the demo and the viewer's Projects that the app's
 installation in their Organization reaches. Every page's route names its Project
-(`/api/projects/{project}/...`) and reads it with the viewer's own credential; only the demo has
-the backend's in-memory copies, the replay's controls and the Vector Indexes.
+(`/api/projects/{project}/...`). Tenant Projects are read with the viewer's own credential;
+the shared demo uses the server's installation and has the backend's in-memory copies, the
+replay's controls and the Vector Indexes.
 
 - **Connect.** On the Connect page, someone who may write to the Project has the backend create
   its `events`, `activity_by_second` and `session_updates` tables, as the Application's

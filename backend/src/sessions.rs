@@ -22,10 +22,9 @@ use spiral::{ScanOptions, Table};
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::platform::SESSIONS;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, timestamp_literal, user_table};
+use crate::reads::{expression, read_table, timestamp_literal};
 use crate::rollup::untimed;
 use crate::server::{ApiError, AppState, query_int};
-use crate::snapshot::admit;
 
 /// The most sessions one aggregate keeps apart; more fold into one row without a session.
 const MAX_SESSIONS: u32 = 100_000;
@@ -383,13 +382,13 @@ pub fn tallies(rows: &RecordBatch) -> Result<Vec<Tally>> {
     Ok(tallies)
 }
 
-/// `session_updates`, read with the signed-in user's own credential.
+/// `session_updates`, read as the demo installation or the tenant viewer.
 pub async fn rollup_table(
     state: &AppState,
     headers: &HeaderMap,
     project: &str,
 ) -> Result<Table, ApiError> {
-    user_table(state, headers, project, SESSIONS).await
+    read_table(state, headers, project, SESSIONS).await
 }
 
 /// What a session came to, as the list's outcome filter offers it.
@@ -450,7 +449,7 @@ pub async fn list(
         .flatten();
     let all = match held {
         Some(all) => {
-            admit(&state, &headers, &[SESSIONS]).await?;
+            state.auth.admit_demo(&headers).await?;
             all
         }
         None => {
@@ -541,7 +540,7 @@ pub async fn summary(
     if scope.is_demo
         && let Some(family) = state.snapshot.family(&session_id)
     {
-        admit(&state, &headers, &[SESSIONS]).await?;
+        state.auth.admit_demo(&headers).await?;
         return Ok(Json(json!({
             "session": family.session.json(),
             "parent": family.parent.as_ref().map(Session::json),

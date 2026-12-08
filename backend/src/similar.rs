@@ -1,8 +1,8 @@
 //! Similarity search: the prompts nearest a phrase, and the sessions nearest a session.
 //!
 //! It searches the live vector tables, which grow with the stream (see `vectors`): the Vector
-//! Indexes over them answer with the viewer's own credentials, and an Automation refreshes each
-//! every minute, so a search covers what arrived a minute or two ago. A phrase is embedded as a
+//! Indexes use the demo installation or the tenant viewer's credential. An Automation refreshes
+//! each every minute, so a search covers what arrived a minute or two ago. A phrase is embedded as a
 //! query with the model the vectors came from, Vertex AI's `gemini-embedding-001`, as the service
 //! account the app runs as.
 
@@ -27,10 +27,9 @@ use crate::platform::{
     BRANCH, PROMPT_VECTOR_INDEX, SESSION_VECTOR_INDEX, SESSION_VECTORS, SESSIONS,
 };
 use crate::projects::ProjectScope;
-use crate::reads::{ROW_ID, expression, timestamp_literal, user_table};
+use crate::reads::{ROW_ID, expression, read_table, timestamp_literal};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::by_id;
-use crate::snapshot::admit;
 
 const MODEL: &str = "gemini-embedding-001";
 const DIMENSIONS: usize = 1024;
@@ -175,9 +174,9 @@ pub async fn similar_prompts(
     }
     let limit = query_int(&query, "limit", DEFAULT_PROMPTS)?.clamp(1, MAX_PROMPTS) as usize;
     let since_ms = query_int(&query, "since_ms", now_ms() - WINDOW_MS)?;
-    // The model call is paid for by the app: only a caller whose own credentials open the index
+    // The model call is paid for by the app: only a caller allowed to read the index
     // makes one.
-    let index = user_index(&state, &headers, &scope.id, PROMPT_VECTOR_INDEX).await?;
+    let index = read_index(&state, &headers, &scope.id, PROMPT_VECTOR_INDEX).await?;
     let vector = state
         .embedder
         .embed_query(&q)
@@ -234,8 +233,8 @@ pub async fn similar_sessions(
 ) -> Result<Json<Value>, ApiError> {
     let since_ms = now_ms() - WINDOW_MS;
     let (vectors, index) = tokio::try_join!(
-        user_table(&state, &headers, &scope.id, SESSION_VECTORS),
-        user_index(&state, &headers, &scope.id, SESSION_VECTOR_INDEX),
+        read_table(&state, &headers, &scope.id, SESSION_VECTORS),
+        read_index(&state, &headers, &scope.id, SESSION_VECTOR_INDEX),
     )?;
     let read = async {
         // `session_embeddings` keeps a bloom filter on `session_id`, so this reads few files.
@@ -322,15 +321,14 @@ pub async fn similar_sessions(
     Ok(Json(json!({ "sessions": similar, "indexed": true })))
 }
 
-/// The Vector Index `name` of Project `project`, opened with the caller's own credentials.
-async fn user_index(
+/// A page's Vector Index, using the same demo or tenant identity as its table reads.
+async fn read_index(
     state: &AppState,
     headers: &HeaderMap,
     project: &str,
     name: &str,
 ) -> Result<VectorIndex, ApiError> {
-    let caller = state.auth.caller(headers)?;
-    let client = state.auth.client(&caller)?;
+    let client = state.auth.read_client(headers, project).await?;
     let unreadable = |_| ApiError::new(404, format!("{name} is not readable"));
     client
         .project(project)
@@ -394,14 +392,14 @@ async fn sessions_by_id(
     if scope.is_demo
         && let Some(all) = state.snapshot.sessions_since(since_ms)
     {
-        admit(state, headers, &[SESSIONS]).await?;
+        state.auth.admit_demo(headers).await?;
         return Ok(all
             .into_iter()
             .filter(|s| ids.contains(&s.id))
             .map(|s| (s.id.clone(), s.json()))
             .collect());
     }
-    let table = user_table(state, headers, &scope.id, SESSIONS).await?;
+    let table = read_table(state, headers, &scope.id, SESSIONS).await?;
     by_id(&table, ids).await.map_err(ApiError::internal)
 }
 

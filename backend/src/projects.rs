@@ -1,10 +1,10 @@
 //! Projects: the demo, which the replay fills, and the viewer's own Spiral Projects that this
 //! app's installation reaches, which agents fill through the OTLP receiver.
 //!
-//! Every page's route names its Project (`/api/projects/{project}/...`), and every read opens
-//! that Project's tables with the viewer's own credential, so Spiral decides who sees what: a
-//! Project the viewer cannot read answers like a missing one. Only the demo has the backend's
-//! in-memory copies of the last hour and the replay's controls; a tenant's pages read its tables.
+//! Every page's route names its Project (`/api/projects/{project}/...`). Tenant reads use the
+//! viewer's credential; a Project they cannot read answers like a missing one. The shared demo
+//! reads as the app's installation for viewers with an active Agents installation. Only the demo
+//! has the backend's in-memory copies and replay controls; a tenant's pages read its tables.
 
 use std::collections::HashMap;
 use std::iter::once;

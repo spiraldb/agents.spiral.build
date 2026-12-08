@@ -21,12 +21,11 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::events::{PROMPT, TOOL_CALL};
-use crate::platform::{LIVE, SESSIONS};
+use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, named, timestamp_literal, user_table};
+use crate::reads::{expression, named, read_table, timestamp_literal};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::{Session, active_since, by_id, rollup_table, sessions};
-use crate::snapshot::admit;
 
 /// Groups an insight keeps; a window has far fewer distinct tools, categories or files.
 const MAX_GROUPS: u32 = 50_000;
@@ -180,11 +179,11 @@ pub async fn insights(
         && let Some(counted) = state.insight_counts.counted(since_ms)
         && let Some(window_sessions) = state.snapshot.sessions_since(since_ms)
     {
-        admit(&state, &headers, &[LIVE, SESSIONS]).await?;
+        state.auth.admit_demo(&headers).await?;
         return Ok(Json(respond(counted, &window_sessions)));
     }
     let (table, rollup) = tokio::try_join!(
-        user_table(&state, &headers, &scope.id, LIVE),
+        read_table(&state, &headers, &scope.id, LIVE),
         rollup_table(&state, &headers, &scope.id)
     )?;
     let read = async {
@@ -358,7 +357,7 @@ pub async fn search(
         return Err(ApiError::new(422, "Search for at least two characters."));
     }
     let (table, rollup) = tokio::try_join!(
-        user_table(&state, &headers, &scope.id, LIVE),
+        read_table(&state, &headers, &scope.id, LIVE),
         rollup_table(&state, &headers, &scope.id)
     )?;
     let read = async {

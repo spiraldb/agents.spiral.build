@@ -5,9 +5,9 @@
 //! active installation in the user's Organization, then seals the session, the access token and
 //! the refresh grant in separate host-only HttpOnly cookies. One sign-in lasts up to seven days.
 //!
-//! Each API request opens the access cookie and calls Spiral with that same delegated
-//! credential, so every read and permission check runs as the user intersected with the
-//! installation. When the access token expires, the browser asks `/api/browser/session` to redeem
+//! Tenant reads and permission checks use the user's delegated credential. The shared demo
+//! reads as the app's installation, after checking the viewer's own installation is active.
+//! When the access token expires, the browser asks `/api/browser/session` to redeem
 //! the refresh grant. Cookie-authenticated changes must come from the app's own origin.
 
 use std::collections::HashMap;
@@ -36,7 +36,7 @@ use tokio::sync::OnceCell;
 
 use crate::config::Config;
 use crate::log;
-use crate::platform::bearer_client;
+use crate::platform::{bearer_client, embedded_installation_client, installation_client};
 use crate::server::{ApiError, AppState};
 
 const WEEK: i64 = 7 * 24 * 3600;
@@ -53,6 +53,8 @@ const ACCESS_MARGIN: f64 = 30.0;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 /// How many signed-in users' clients the backend keeps.
 const MAX_CLIENTS: usize = 1000;
+/// Recheck a demo viewer's active installation at least once a minute.
+const DEMO_ACCESS_SECONDS: i64 = 60;
 
 fn now() -> f64 {
     SystemTime::now()
@@ -174,6 +176,8 @@ pub struct Auth {
     http: ClientWithMiddleware,
     metadata: OnceCell<Map<String, Value>>,
     clients: Mutex<HashMap<String, (i64, Client)>>,
+    demo_client: OnceCell<Client>,
+    demo_viewers: Mutex<HashMap<String, i64>>,
 }
 
 impl Auth {
@@ -184,6 +188,8 @@ impl Auth {
             http: spiral::http::default_http_client()?,
             metadata: OnceCell::new(),
             clients: Mutex::new(HashMap::new()),
+            demo_client: OnceCell::new(),
+            demo_viewers: Mutex::new(HashMap::new()),
             config: config.clone(),
         })
     }
@@ -308,9 +314,8 @@ impl Auth {
         Ok(issued)
     }
 
-    /// The user and Organization a token signs in, once it has this Application's active
-    /// installation in that Organization.
-    async fn verify(&self, token: &str) -> Result<(String, String), ApiError> {
+    /// The Organization of this Application's active installation for a delegated user token.
+    async fn active_installation(&self, token: &str) -> Result<String, ApiError> {
         let client = Client::builder()
             .api_url(&self.config.platform.api_url)
             .auth_url(&self.config.platform.auth_url)
@@ -332,7 +337,13 @@ impl Auth {
                 "Agents is not installed for your Organization",
             ));
         };
-        let organization = info.organization_id.clone();
+        Ok(info.organization_id.clone())
+    }
+
+    /// The user and Organization a token signs in, once it has this Application's active
+    /// installation in that Organization.
+    async fn verify(&self, token: &str) -> Result<(String, String), ApiError> {
+        let organization = self.active_installation(token).await?;
         let endpoint = self.endpoint("userinfo_endpoint").await?.ok_or_else(|| {
             ApiError::internal(anyhow!("the auth server names no userinfo endpoint"))
         })?;
@@ -453,6 +464,65 @@ impl Auth {
             bearer_client(&self.config.platform, &caller.token).map_err(ApiError::internal)?;
         clients.insert(caller.token.clone(), (caller.expires, client.clone()));
         Ok(client)
+    }
+
+    /// Shared demo reads need a signed-in viewer with an active installation in their own
+    /// Organization, not personal access to the publisher's demo Project.
+    pub async fn admit_demo(&self, headers: &HeaderMap) -> Result<(), ApiError> {
+        let caller = self.caller(headers)?;
+        self.check_demo_viewer(&caller).await
+    }
+
+    async fn check_demo_viewer(&self, caller: &Caller) -> Result<(), ApiError> {
+        let now = now_seconds();
+        if self
+            .demo_viewers
+            .lock()
+            .get(&caller.token)
+            .is_some_and(|until| *until > now)
+        {
+            return Ok(());
+        }
+        let organization = self.active_installation(&caller.token).await?;
+        if organization != caller.organization {
+            return Err(ApiError::new(401, "the account changed; sign in again"));
+        }
+        let mut viewers = self.demo_viewers.lock();
+        viewers.retain(|_, until| *until > now);
+        if viewers.len() >= MAX_CLIENTS {
+            viewers.clear();
+        }
+        viewers.insert(
+            caller.token.clone(),
+            (now + DEMO_ACCESS_SECONDS).min(caller.expires),
+        );
+        Ok(())
+    }
+
+    /// Only the configured demo Project may use server credentials. Tenant reads and all
+    /// mutation permission checks continue to use `client` with the caller's own credential.
+    pub async fn read_client(
+        &self,
+        headers: &HeaderMap,
+        project: &str,
+    ) -> Result<Client, ApiError> {
+        let caller = self.caller(headers)?;
+        if project != self.config.platform.project {
+            return self.client(&caller);
+        }
+        self.check_demo_viewer(&caller).await?;
+        self.demo_client
+            .get_or_try_init(|| async {
+                let platform = &self.config.platform;
+                let client = if platform.read_in_process {
+                    embedded_installation_client(platform).await
+                } else {
+                    installation_client(platform).await
+                };
+                client.map_err(ApiError::internal)
+            })
+            .await
+            .cloned()
     }
 }
 
@@ -751,7 +821,351 @@ pub async fn logout(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use tokio::net::TcpListener;
+
+    use crate::config::{Migrations, Platform};
+
     use super::*;
+
+    struct MockPlatform {
+        installation: Value,
+        tokens: Vec<String>,
+    }
+
+    struct DemoFixture {
+        auth: Arc<Auth>,
+        headers: HeaderMap,
+        platform: Arc<Mutex<MockPlatform>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for DemoFixture {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl DemoFixture {
+        async fn new() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let platform = Arc::new(Mutex::new(MockPlatform {
+                installation: json!({
+                    "id": "inst_customer",
+                    "applicationId": "client_agents",
+                    "organizationId": "org_customer",
+                    "status": "active",
+                    "apiUrl": url,
+                    "requestedScopes": ["tables:read"],
+                    "approvedScopes": ["tables:read"],
+                }),
+                tokens: Vec::new(),
+            }));
+            let app = Router::new()
+                .route(
+                    "/api/apps/user/installation",
+                    get({
+                        let platform = Arc::clone(&platform);
+                        move |headers: HeaderMap| {
+                            let platform = Arc::clone(&platform);
+                            async move {
+                                let mut platform = platform.lock();
+                                platform
+                                    .tokens
+                                    .push(headers["authorization"].to_str().unwrap().to_owned());
+                                Json(json!({ "installation": platform.installation }))
+                            }
+                        }
+                    }),
+                )
+                // The viewer has no grants on the publisher's tables or indexes.
+                .fallback({
+                    let platform = Arc::clone(&platform);
+                    move |headers: HeaderMap| {
+                        let platform = Arc::clone(&platform);
+                        async move {
+                            platform
+                                .lock()
+                                .tokens
+                                .push(headers["authorization"].to_str().unwrap().to_owned());
+                            StatusCode::NOT_FOUND
+                        }
+                    }
+                });
+            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let config = Config {
+                platform: Platform {
+                    client_id: "client_agents".to_owned(),
+                    api_url: url.clone(),
+                    auth_url: url.clone(),
+                    scandal_url: url.clone(),
+                    spfs_url: url.parse().unwrap(),
+                    read_in_process: false,
+                    project: "shared-demo".to_owned(),
+                    installation_id: None,
+                    app_key: None,
+                },
+                origin: url.clone(),
+                resource: url.clone(),
+                scandal_audience: url,
+                cookie_key: vec![7; 64],
+                database_url: "postgres://localhost/unused".to_owned(),
+                migrations: Migrations::Verify,
+                bind: "127.0.0.1:0".to_owned(),
+                run_replayer: false,
+                serve_app: true,
+                interval_seconds: 10.0,
+                max_batch_rows: 100,
+            };
+            let auth = Arc::new(Auth::new(&config).unwrap());
+            let mut headers = HeaderMap::new();
+            let expires = now_seconds() + 300;
+            let session = json!({ "marker": "test", "user": "user_customer", "organization": "org_customer" });
+            let access = json!({ "marker": "test", "token": "customer-token" });
+            headers.insert(
+                COOKIE,
+                HeaderValue::from_str(&format!(
+                    "{SESSION}={}; {ACCESS}={}",
+                    auth.sealer
+                        .seal(SESSION, session.as_object().unwrap(), expires),
+                    auth.sealer
+                        .seal(ACCESS, access.as_object().unwrap(), expires),
+                ))
+                .unwrap(),
+            );
+            Self {
+                auth,
+                headers,
+                platform,
+                task,
+            }
+        }
+
+        fn set_demo_client(&self) {
+            let client = bearer_client(&self.auth.config.platform, "demo-token").unwrap();
+            assert!(self.auth.demo_client.set(client).is_ok());
+        }
+
+        fn state(&self) -> AppState {
+            AppState {
+                config: Arc::new(self.auth.config.clone()),
+                auth: Arc::clone(&self.auth),
+                store: crate::db::Store::new(&self.auth.config.database_url).unwrap(),
+                decisions: Arc::default(),
+                snapshot: Arc::default(),
+                insight_counts: Arc::default(),
+                followed: Arc::default(),
+                embedder: Arc::new(crate::similar::Embedder::from_env().unwrap()),
+                tenants: Arc::default(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn demo_viewers_cannot_change_the_replayer_or_read_private_projects() {
+        let fixture = DemoFixture::new().await;
+        fixture.set_demo_client();
+        let state = fixture.state();
+        let demo = || crate::projects::ProjectScope {
+            id: "shared-demo".to_owned(),
+            is_demo: true,
+        };
+        let Json(cached) = crate::followed::followed(
+            State(state.clone()),
+            demo(),
+            fixture.headers.clone(),
+            Query(HashMap::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached["ids"], json!([]));
+        let mut headers = fixture.headers.clone();
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_str(&fixture.auth.config.origin).unwrap(),
+        );
+        let denied = crate::control::put_replayer(
+            State(state.clone()),
+            demo(),
+            headers,
+            axum::body::Bytes::from_static(br#"{"running": false}"#),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(denied.status, StatusCode::NOT_FOUND);
+        let denied =
+            crate::reads::read_table(&state, &fixture.headers, "private-project", "events")
+                .await
+                .err()
+                .unwrap();
+        assert_eq!(denied.status, StatusCode::NOT_FOUND);
+        assert!(fixture.platform.lock().tokens.len() >= 3);
+        assert!(
+            fixture
+                .platform
+                .lock()
+                .tokens
+                .iter()
+                .all(|token| token == "Bearer customer-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_exact_demo_project_uses_server_credentials() {
+        let fixture = DemoFixture::new().await;
+        fixture.set_demo_client();
+        // Admission needs no personal grant on the demo, including for cached responses.
+        fixture.auth.admit_demo(&fixture.headers).await.unwrap();
+        for project in ["shared-demo", "shared-demo-other", "tenant-project"] {
+            let client = fixture
+                .auth
+                .read_client(&fixture.headers, project)
+                .await
+                .unwrap();
+            client.installations().for_user().await.unwrap();
+        }
+        // Mutation permission checks still get the user's client even after viewing the demo.
+        let caller = fixture.auth.caller(&fixture.headers).unwrap();
+        fixture
+            .auth
+            .client(&caller)
+            .unwrap()
+            .installations()
+            .for_user()
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.platform.lock().tokens,
+            [
+                "Bearer customer-token", // Active installation check.
+                "Bearer demo-token",     // Shared demo read.
+                "Bearer customer-token", // Similarly named Project.
+                "Bearer customer-token", // Tenant Project.
+                "Bearer customer-token", // Permission check.
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_reads_require_a_session_and_the_correct_active_installation() {
+        let fixture = DemoFixture::new().await;
+        fixture.set_demo_client();
+        let empty = HeaderMap::new();
+        assert_eq!(
+            fixture.auth.admit_demo(&empty).await.unwrap_err().status,
+            StatusCode::UNAUTHORIZED
+        );
+        for project in ["shared-demo", "tenant-project"] {
+            assert_eq!(
+                fixture
+                    .auth
+                    .read_client(&empty, project)
+                    .await
+                    .err()
+                    .unwrap()
+                    .status,
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        let active = fixture.platform.lock().installation.clone();
+        let mut suspended = active.clone();
+        suspended["status"] = json!("suspended");
+        let mut other_app = active.clone();
+        other_app["applicationId"] = json!("client_other");
+        let mut other_org = active;
+        other_org["organizationId"] = json!("org_other");
+        for (installation, status) in [
+            (Value::Null, StatusCode::FORBIDDEN),
+            (suspended, StatusCode::FORBIDDEN),
+            (other_app, StatusCode::FORBIDDEN),
+            (other_org, StatusCode::UNAUTHORIZED),
+        ] {
+            fixture.platform.lock().installation = installation;
+            assert_eq!(
+                fixture
+                    .auth
+                    .admit_demo(&fixture.headers)
+                    .await
+                    .unwrap_err()
+                    .status,
+                status
+            );
+            assert_eq!(
+                fixture
+                    .auth
+                    .read_client(&fixture.headers, "shared-demo")
+                    .await
+                    .err()
+                    .unwrap()
+                    .status,
+                status
+            );
+        }
+        assert!(
+            fixture
+                .platform
+                .lock()
+                .tokens
+                .iter()
+                .all(|token| token == "Bearer customer-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_admission_expires_and_rechecks_revoked_installations() {
+        let fixture = DemoFixture::new().await;
+        fixture.set_demo_client();
+        fixture.auth.admit_demo(&fixture.headers).await.unwrap();
+        fixture.auth.admit_demo(&fixture.headers).await.unwrap();
+        assert_eq!(fixture.platform.lock().tokens.len(), 1);
+        let expires = fixture.auth.demo_viewers.lock()["customer-token"];
+        assert!(expires <= now_seconds() + DEMO_ACCESS_SECONDS);
+        assert!(expires <= fixture.auth.caller(&fixture.headers).unwrap().expires);
+        fixture.platform.lock().installation = Value::Null;
+        fixture
+            .auth
+            .demo_viewers
+            .lock()
+            .insert("customer-token".to_owned(), now_seconds() - 1);
+        assert_eq!(
+            fixture
+                .auth
+                .admit_demo(&fixture.headers)
+                .await
+                .unwrap_err()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            fixture
+                .auth
+                .read_client(&fixture.headers, "shared-demo")
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn demo_reads_fail_closed_without_server_credentials() {
+        let fixture = DemoFixture::new().await;
+        assert_eq!(
+            fixture
+                .auth
+                .read_client(&fixture.headers, "shared-demo")
+                .await
+                .err()
+                .unwrap()
+                .status,
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
 
     #[test]
     fn a_seal_opens_only_under_its_own_name_and_before_it_expires() {
