@@ -25,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use arrow_array::{
     Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
 };
+use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use arrow_select::interleave::interleave_record_batch;
 use serde::{Deserialize, Serialize};
@@ -625,7 +626,67 @@ async fn read_pool(table: &Table) -> Result<Pool> {
             ..ScanOptions::default()
         })
         .await?;
-    Pool::new(read_batches(scan).await?)
+    Pool::new(name_results_by_calls(read_batches(scan).await?)?)
+}
+
+/// `batches` with each tool result named as its call. SWE-chat names a Codex result
+/// `tool_result` rather than its tool, so a result takes the name of the `TOOL` row of its session
+/// that shares its `correlation_id`, wherever the scan placed either row.
+fn name_results_by_calls(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
+    let texts = |name: &str| -> Result<Vec<StringArray>> {
+        batches
+            .iter()
+            .map(|batch| strings(column(batch, name)?.as_ref()))
+            .collect()
+    };
+    let (types, names, events) = (texts("type")?, texts("name")?, texts("event_name")?);
+    let (sessions, calls) = (texts("session_id")?, texts("correlation_id")?);
+    let key = |b: usize, r: usize| string_at(&sessions[b], r).zip(string_at(&calls[b], r));
+    let mut tools: HashMap<(&str, &str), &str> = HashMap::new();
+    for (b, batch) in batches.iter().enumerate() {
+        for r in 0..batch.num_rows() {
+            if string_at(&types[b], r) == Some("TOOL")
+                && let (Some(call), Some(name)) = (key(b, r), string_at(&names[b], r))
+            {
+                tools.insert(call, name);
+            }
+        }
+    }
+    batches
+        .iter()
+        .enumerate()
+        .map(|(b, batch)| {
+            let mut is_renamed = false;
+            let named: StringArray = (0..batch.num_rows())
+                .map(|r| {
+                    let own = string_at(&names[b], r);
+                    let call = (string_at(&events[b], r) == Some("tool_result"))
+                        .then(|| key(b, r).and_then(|call| tools.get(&call).copied()))
+                        .flatten();
+                    match call {
+                        Some(call) if Some(call) != own => {
+                            is_renamed = true;
+                            Some(call)
+                        }
+                        _ => own,
+                    }
+                })
+                .collect();
+            if !is_renamed {
+                return Ok(batch.clone());
+            }
+            let schema = batch.schema();
+            let index = schema.index_of("name")?;
+            let mut columns = batch.columns().to_vec();
+            columns[index] = cast(&named, schema.field(index).data_type())?;
+            Ok(RecordBatch::try_new(schema, columns)?)
+        })
+        .collect()
+}
+
+/// Row `i` of `array`, or none when it is null.
+fn string_at(array: &StringArray, i: usize) -> Option<&str> {
+    array.is_valid(i).then(|| array.value(i))
 }
 
 /// A batch's rows as `events` stores them: subagents' messages moved to the subagents' own
@@ -835,6 +896,64 @@ mod tests {
             .collect();
         replay.emitted(until);
         rows
+    }
+
+    #[test]
+    fn a_tool_result_takes_the_name_of_its_call() {
+        let batch = |rows: &[[Option<&str>; 5]]| {
+            let column = |i: usize| -> ArrayRef {
+                Arc::new(StringArray::from_iter(rows.iter().map(|row| row[i])))
+            };
+            RecordBatch::try_new(
+                Arc::new(Schema::new(
+                    ["type", "name", "event_name", "session_id", "correlation_id"]
+                        .map(|name| Field::new(name, DataType::Utf8, true))
+                        .to_vec(),
+                )),
+                (0..5).map(column).collect(),
+            )
+            .unwrap()
+        };
+        let named = name_results_by_calls(vec![
+            batch(&[[
+                Some("TOOL"),
+                Some("exec_command"),
+                None,
+                Some("s"),
+                Some("c1"),
+            ]]),
+            batch(&[
+                // Codex's result, named after its call.
+                [
+                    Some("EVENT"),
+                    Some("tool_result"),
+                    Some("tool_result"),
+                    Some("s"),
+                    Some("c1"),
+                ],
+                // The same call ID in another session names nothing here.
+                [
+                    Some("EVENT"),
+                    Some("tool_result"),
+                    Some("tool_result"),
+                    Some("t"),
+                    Some("c1"),
+                ],
+                [
+                    Some("EVENT"),
+                    Some("Bash"),
+                    Some("tool_result"),
+                    Some("s"),
+                    Some("c2"),
+                ],
+            ]),
+        ])
+        .unwrap();
+        let names = strings(column(&named[1], "name").unwrap().as_ref()).unwrap();
+        assert_eq!(
+            names.iter().collect::<Vec<_>>(),
+            [Some("exec_command"), Some("tool_result"), Some("Bash")]
+        );
     }
 
     #[test]
