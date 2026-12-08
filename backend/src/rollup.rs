@@ -43,7 +43,7 @@ use crate::role::ingest;
 use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
 use crate::vectors::{PoolVectors, prompt_vectors_schema, prompts_of, session_vectors_schema};
 
-/// How often the roller looks whether folds have reached new batches.
+/// How often a roller that has caught up looks whether folds have reached new batches.
 const ROLL_CHECK: Duration = Duration::from_secs(5);
 /// How long the roller waits to read the pool's vectors again after it could not.
 const VECTOR_RETRY: Duration = Duration::from_secs(60);
@@ -544,8 +544,13 @@ pub async fn run_roller(client: Client, project: String, folds: Arc<Mutex<Option
     // tables skip batches, as a restart skips them.
     let mut vectors: Option<PoolVectors> = None;
     let mut next_load = Instant::now();
+    // Whether the last step left no folded batch to roll; behind, the roller steps again at once.
+    let mut caught_up = true;
     loop {
-        tokio::time::sleep(ROLL_CHECK).await;
+        if caught_up {
+            tokio::time::sleep(ROLL_CHECK).await;
+        }
+        caught_up = true;
         if vectors.is_none() && Instant::now() >= next_load {
             match load_vectors(&client, &project).await {
                 Ok(loaded) => {
@@ -569,11 +574,14 @@ pub async fn run_roller(client: Client, project: String, folds: Arc<Mutex<Option
             log!("roller: starts after batch {folded}");
             [folded; 4]
         });
-        if at.iter().any(|&batch| batch < folded)
-            && let Err(error) = roll_next(&client, &project, at, folded, vectors.as_ref()).await
-        {
-            let message: String = format!("{error:#}").chars().take(300).collect();
-            log!("roller: {message}");
+        if at.iter().any(|&batch| batch < folded) {
+            match roll_next(&client, &project, at, folded, vectors.as_ref()).await {
+                Ok(()) => caught_up = at.iter().all(|&batch| batch >= folded),
+                Err(error) => {
+                    let message: String = format!("{error:#}").chars().take(300).collect();
+                    log!("roller: {message}");
+                }
+            }
         }
     }
 }

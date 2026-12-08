@@ -379,12 +379,17 @@ impl Replay {
     }
 
     /// Resume after `state`'s batch, or start afresh when it is None. `stopped` shifts the replay
-    /// by the time since that batch, as after a stop; otherwise it continues where it is. Either
-    /// way `players` play from now on.
+    /// so it resumes now, as after a stop: its players go on where they were, and whatever it was
+    /// behind the clock is not made up. Otherwise it continues where it is. Either way `players`
+    /// play from now on.
     pub fn start(&mut self, state: Option<&ReplayState>, players: u32, now_ns: i64, stopped: bool) {
         let (cast, emitted_before, batch_seq) = match state {
             Some(state) if !state.players.is_empty() => {
-                let shift = if stopped { now_ns - state.taken_at } else { 0 };
+                let shift = if stopped {
+                    now_ns - state.emitted_before
+                } else {
+                    0
+                };
                 let cast = Cast {
                     groups: state.players.clone(),
                     next_group: state.next_group,
@@ -881,6 +886,38 @@ mod tests {
         let mut resumed = replay();
         resumed.start(Some(&state), 4, 150 * S, false);
         rows.extend(emit(&mut resumed, 300 * S));
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn a_replay_stopped_behind_the_clock_resumes_now() {
+        let mut whole = replay();
+        whole.start(None, 4, 100 * S, false);
+        let expected = emit(&mut whole, 300 * S);
+
+        // Stopped at 180 s with the rows due by 150 s emitted, so 30 s behind; started at 400 s.
+        let mut first = replay();
+        first.start(None, 4, 100 * S, false);
+        let mut rows = emit(&mut first, 150 * S);
+        let run = first.run.as_ref().unwrap();
+        let state = ReplayState {
+            batch_seq: 0,
+            taken_at: 180 * S,
+            emitted_before: run.emitted_before,
+            players: run.cast.groups.clone(),
+            next_group: run.cast.next_group,
+            fold: None,
+        };
+        let mut resumed = replay();
+        resumed.start(Some(&state), 4, 400 * S, true);
+        assert_eq!(resumed.run.as_ref().unwrap().emitted_before, 400 * S);
+        // The players go on where they were, 250 s later.
+        let shift = 250 * S;
+        rows.extend(
+            emit(&mut resumed, 550 * S)
+                .into_iter()
+                .map(|(wall, player, group, turn, row)| (wall - shift, player, group, turn, row)),
+        );
         assert_eq!(rows, expected);
     }
 
