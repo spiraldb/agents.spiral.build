@@ -34,10 +34,10 @@ use crate::snapshot::{CURRENT_FOR, FOLLOW_EVERY, KEEP_MS, MAX_FAILURES, Snapshot
 
 /// The sessions the lanes follow at once.
 const FOLLOWED: usize = 14;
-/// A followed session with no event for this long gives up its lane.
+/// A followed session with no event for this long before the newest event gives up its lane.
 const QUIET_MS: i64 = 2 * 60_000;
-/// A session is picked only once it started this long ago: the page trails the clock by a minute
-/// or two, so it has shown the session's start.
+/// A session is picked only once it started this long before the newest event: the page plays
+/// a little behind that, so it has shown the session's start.
 const STARTED_BEFORE_MS: i64 = 2 * 60_000;
 const NS_PER_MS: i64 = 1_000_000;
 
@@ -215,12 +215,15 @@ async fn follow_once(
     project: &str,
 ) -> Result<()> {
     let now = chrono::Utc::now().timestamp_millis();
+    // The rollups trail the clock by as far as the replay, folds and roller run behind, and the
+    // page plays them that far behind it, so sessions are picked by the newest event they hold.
+    let newest = snapshot.newest_event_ms().unwrap_or(now);
     // Until the snapshot is current there is nothing to pick from.
-    let Some(working) = snapshot.working(now - QUIET_MS) else {
+    let Some(working) = snapshot.working(newest - QUIET_MS) else {
         return Ok(());
     };
     let (current, cursor) = followed.current();
-    let ids = choose(&working, &current, now - STARTED_BEFORE_MS);
+    let ids = choose(&working, &current, newest - STARTED_BEFORE_MS);
     let (picked, kept): (Vec<String>, Vec<String>) =
         ids.iter().cloned().partition(|id| !current.contains(id));
     let from = now - KEEP_MS;

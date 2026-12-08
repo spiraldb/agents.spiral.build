@@ -269,6 +269,18 @@ impl Snapshot {
         }))
     }
 
+    /// When the newest event the snapshot holds happened, in ms.
+    pub fn newest_event_ms(&self) -> Option<i64> {
+        let sessions = self.sessions.read();
+        let newest = sessions
+            .as_ref()?
+            .tallies
+            .values()
+            .map(|t| t.last_at)
+            .max()?;
+        Some(newest.div_euclid(NS_PER_MS))
+    }
+
     /// The top-level sessions that have not ended and had an event at or after `since_ms`, as
     /// `(id, first event ms, last event ms)`, unless the snapshot is behind.
     pub fn working(&self, since_ms: i64) -> Option<Vec<(String, i64, i64)>> {
