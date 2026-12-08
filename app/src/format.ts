@@ -74,3 +74,23 @@ export function agentName(agent: string | undefined): string {
   if (!agent) return "Unknown";
   return AGENT_NAMES[agent] ?? agent.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
+
+/** An amount in US dollars: cents above a dollar, four decimals below a cent. */
+export function usd(amount: number): string {
+  if (amount === 0) return "$0";
+  if (amount < 0.01) return `$${amount.toFixed(4)}`;
+  if (amount < 1) return `$${amount.toFixed(3)}`;
+  return `$${amount.toLocaleString([], { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+/** A count in full, with separators. */
+export function count(n: number): string {
+  return Math.round(n).toLocaleString();
+}
+
+/** How long something took: milliseconds under a second, tenths under ten seconds. */
+export function took(ms: number): string {
+  if (ms < 1_000) return `${Math.round(ms)} ms`;
+  if (ms < 10_000) return `${(ms / 1_000).toFixed(1)} s`;
+  return duration(ms);
+}

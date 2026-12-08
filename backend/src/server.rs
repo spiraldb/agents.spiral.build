@@ -20,9 +20,12 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
+use crate::activity;
 use crate::auth::{self, Auth};
+use crate::calls;
 use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
+use crate::conversations;
 use crate::db::Store;
 use crate::followed::{self, FollowedSessions};
 use crate::ingest::{self, Tenants};
@@ -171,6 +174,13 @@ const OTLP_BODY_BYTES: usize = 32 << 20;
 /// The routes of one Project's pages, under `/api/projects/{project}`.
 fn project_routes() -> Router<AppState> {
     Router::new()
+        .route("/activity", get(activity::activity))
+        .route("/conversations", get(conversations::list))
+        .route(
+            "/conversations/{conversation_id}",
+            get(conversations::conversation),
+        )
+        .route("/calls", get(calls::calls))
         .route("/live", get(live::poll))
         .route("/live/followed", get(followed::followed))
         .route("/sessions", get(sessions::list))

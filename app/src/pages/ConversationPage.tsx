@@ -1,0 +1,133 @@
+import { Page } from "@spiraldb/appkit";
+import { Button, CopyButton, Tabs } from "@spiraldb/react/controls";
+import { useMemo } from "react";
+import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+
+import type { ConversationLinkState } from "../components/ConversationTable.tsx";
+import { LoadState, ReadTime } from "../components/Dashboard.tsx";
+import { OutcomeCard } from "../components/Outcome.tsx";
+import { Timeline } from "../components/Timeline.tsx";
+import { Transcript, timeOf, usageOf } from "../components/Transcript.tsx";
+import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
+import { useLoad } from "../data/load.ts";
+import { isFailure } from "../data/sessionEvents.ts";
+import { agentName, clock, compact, duration, harnessKey, repoName } from "../format.ts";
+import { promptTitle } from "../sessionTitle.ts";
+import { shortId } from "./CallsPage.tsx";
+
+/** How far before the time the link names the conversation's read begins: the link knows when the
+ * conversation's first row in its range arrived, not when the conversation began. */
+const LOOKBACK_MS = 3_600_000;
+/** How much further back each "read earlier events" reaches. */
+const EARLIER_MS = 24 * 3_600_000;
+
+/** A conversation: its facts and outcome, its transcript, and its runs on a timeline. */
+export function ConversationPage() {
+  const { id = "" } = useParams();
+  const [params, setParams] = useSearchParams();
+  const link = (useLocation().state ?? {}) as ConversationLinkState;
+  const navigate = useNavigate();
+  const since = Number(params.get("since")) || undefined;
+  const fromMs = since === undefined ? undefined : since - LOOKBACK_MS;
+  const url = conversationUrl(id, fromMs);
+  const loaded = useLoad(url, () => loadConversation(id, url));
+  const conversation = loaded.status === "ready" ? loaded.value : undefined;
+  const title = link.title ?? firstTitle(conversation) ?? `Conversation ${shortId(id)}`;
+  const readEarlier = since === undefined ? undefined : () => setParams({ since: String(since - EARLIER_MS) }, { replace: true, state: link });
+
+  return (
+    <Page
+      layout="workspace"
+      title={clipTitle(title)}
+      back={{ label: "Conversations", onClick: () => navigate(`/conversations${link.back ?? ""}`) }}
+      actions={conversation && <CopyButton label="Copy the transcript as Markdown" value={transcriptMarkdown(title, sessionsOf(conversation)[0]?.events ?? [])} />}
+    >
+      <LoadState loaded={loaded} what="the conversation" />
+      {conversation && (conversation.events.length === 0 ? <p className="at-note">This conversation has no events in the read.</p> : <ConversationBody conversation={conversation} readEarlier={readEarlier} />)}
+      <ReadTime loaded={loaded} />
+    </Page>
+  );
+}
+
+function ConversationBody({ conversation, readEarlier }: { conversation: Conversation; readEarlier?: () => void }) {
+  const sessions = useMemo(() => sessionsOf(conversation), [conversation]);
+  const byId = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const top = sessions[0];
+  const events = conversation.events;
+  const { origin, end } = useMemo(() => span(events), [events]);
+  const first = events.find((e) => e.agent || e.repo || e.user);
+  const toolResults = events.filter((e) => e.kind === "tool_result");
+  const errors = toolResults.filter(isFailure).length + events.filter((e) => e.kind === "api_error").length;
+  const llmCalls = events.filter((e) => e.kind !== "session" && usageOf(e) > 0);
+  const tokens = llmCalls.reduce((sum, e) => sum + usageOf(e), 0);
+  const startsWithPrompt = top.events.some((e) => e.kind === "prompt");
+  return (
+    <>
+      <dl className="at-facts">
+        <div>
+          <dt>Agent</dt>
+          <dd>
+            <span className={`at-agent at-harness-${harnessKey(first?.agent)}`}>
+              <span className="at-swatch" aria-hidden="true" />
+              {agentName(first?.agent)}
+            </span>
+          </dd>
+        </div>
+        {first?.repo && <div><dt>Repository</dt><dd className="at-mono">{repoName(first.repo)}</dd></div>}
+        {first?.user && <div><dt>User</dt><dd className="at-mono">{first.user}</dd></div>}
+        <div><dt>Started</dt><dd>{clock(origin)}</dd></div>
+        <div><dt>Duration</dt><dd>{duration(end - origin)}</dd></div>
+        <div><dt>Prompts</dt><dd>{compact(events.filter((e) => e.kind === "prompt").length)}</dd></div>
+        <div><dt>LLM calls</dt><dd>{compact(llmCalls.length)}</dd></div>
+        <div><dt>Tool calls</dt><dd>{compact(toolResults.length)}</dd></div>
+        <div><dt>Errors</dt><dd>{compact(errors)}</dd></div>
+        <div><dt>Tokens</dt><dd>{compact(tokens)}</dd></div>
+        {sessions.length > 1 && <div><dt>Subagents</dt><dd>{compact(sessions.length - 1)}</dd></div>}
+      </dl>
+      {!startsWithPrompt && readEarlier && (
+        <p className="at-note at-read-earlier">
+          The read starts after this conversation's first prompt.
+          <Button variant="ghost" size="sm" onClick={readEarlier}>Read a day earlier</Button>
+        </p>
+      )}
+      {conversation.outcome && <OutcomeCard outcome={conversation.outcome} />}
+      <Tabs.Root defaultValue="transcript">
+        <Tabs.List aria-label="Conversation views">
+          <Tabs.Trigger value="transcript">Transcript</Tabs.Trigger>
+          <Tabs.Trigger value="timeline">Timeline</Tabs.Trigger>
+        </Tabs.List>
+        <Tabs.Content value="transcript">
+          <Transcript session={top} sessions={byId} origin={origin} />
+        </Tabs.Content>
+        <Tabs.Content value="timeline">
+          <Timeline session={top} sessions={byId} origin={origin} end={end} />
+        </Tabs.Content>
+      </Tabs.Root>
+    </>
+  );
+}
+
+/** The first prompt of the conversation that states intent, as a title. */
+function firstTitle(conversation: Conversation | undefined): string | undefined {
+  for (const e of conversation?.events ?? []) {
+    const title = e.kind === "prompt" && !e.parentSessionId ? promptTitle(e.prompt) : undefined;
+    if (title) return title;
+  }
+  return undefined;
+}
+
+/** When the events began and ended, by the agent's clock where it reports one. */
+function span(events: readonly Conversation["events"][number][]): { origin: number; end: number } {
+  let origin = Infinity;
+  let end = -Infinity;
+  for (const e of events) {
+    origin = Math.min(origin, timeOf(e));
+    end = Math.max(end, timeOf(e) + (e.durationMs ?? 0));
+  }
+  return { origin, end };
+}
+
+function clipTitle(title: string): string {
+  const line = title.replace(/\s+/g, " ").trim();
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line;
+}

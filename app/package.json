@@ -10,6 +10,8 @@
   "dependencies": {
     "@spiraldb/appkit": "^0.0.2",
     "@spiraldb/react": "^0.1.11",
+    "apache-arrow": "^21.2.0",
+    "echarts": "^6.1.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
     "react-router-dom": "^7.9.0"

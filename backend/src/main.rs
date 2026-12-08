@@ -9,10 +9,13 @@
 //!
 //! Configuration is `AGENT_TRACES_*` environment variables; see `config.rs` and the README.
 
+mod activity;
 mod arrow_util;
 mod auth;
+mod calls;
 mod config;
 mod control;
+mod conversations;
 mod db;
 mod engine;
 mod events;
@@ -29,6 +32,7 @@ mod projects;
 mod reads;
 mod role;
 mod rollup;
+mod selection;
 mod server;
 mod sessions;
 mod setup;

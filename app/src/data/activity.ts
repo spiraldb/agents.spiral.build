@@ -1,0 +1,235 @@
+import { agentName } from "../format.ts";
+import { api } from "../spiral/session.ts";
+import { num, rowsOf, str, useLoad } from "./load.ts";
+import { projectApi } from "./projects.ts";
+import { useSelection } from "./selection.ts";
+
+/** The rows of one bucket, agent, kind, model, tool and failure, added up. */
+export interface ActivityGroup {
+  bucket: number;
+  agent?: string;
+  kind: string;
+  model?: string;
+  /** For tool results only: every agent reports a tool once it returned. */
+  tool?: string;
+  failed?: boolean;
+  rows: number;
+  /** Rows that report a model request's usage. */
+  llmCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** Null when no row of the group reported a cost. */
+  costUsd?: number;
+  durationMs: number;
+  /** Rows that reported a duration. */
+  timed: number;
+  maxDurationMs?: number;
+}
+
+export interface Activity {
+  bucketMs: number;
+  /** Whether the range had more groups than one read keeps apart. */
+  isTruncated: boolean;
+  groups: ActivityGroup[];
+  /** Every bucket start in the range, oldest first. */
+  buckets: number[];
+}
+
+export function activityUrl(query: URLSearchParams): string {
+  return projectApi(`/activity?${query}`);
+}
+
+export async function loadActivity(url: string, query: URLSearchParams): Promise<Activity> {
+  const got = await api<{ bucketMs: number; isTruncated: boolean; groups: Record<string, unknown[]> }>(url);
+  const groups = rowsOf(got.groups).map(
+    (g): ActivityGroup => ({
+      bucket: num(g.bucket) ?? 0,
+      agent: str(g.agent),
+      kind: str(g.kind) ?? "other",
+      model: str(g.model),
+      tool: str(g.tool_name),
+      failed: typeof g.tool_failed === "boolean" ? g.tool_failed : undefined,
+      rows: num(g.rows) ?? 0,
+      llmCalls: num(g.llm_calls) ?? 0,
+      inputTokens: num(g.input_tokens) ?? 0,
+      outputTokens: num(g.output_tokens) ?? 0,
+      cacheReadTokens: num(g.cache_read_tokens) ?? 0,
+      cacheWriteTokens: num(g.cache_write_tokens) ?? 0,
+      costUsd: num(g.cost_usd),
+      durationMs: num(g.duration_ms) ?? 0,
+      timed: num(g.timed) ?? 0,
+      maxDurationMs: num(g.max_duration_ms),
+    }),
+  );
+  const fromMs = Number(query.get("from_ms"));
+  const toMs = Number(query.get("to_ms"));
+  const buckets: number[] = [];
+  for (let at = Math.floor(fromMs / got.bucketMs) * got.bucketMs; at < toMs; at += got.bucketMs) buckets.push(at);
+  return { bucketMs: got.bucketMs, isTruncated: got.isTruncated, groups, buckets };
+}
+
+/** What the pages count, the same way on every page. */
+export const measures = {
+  /** An agent run starts with a prompt, the user's or a subagent's. */
+  agentRuns: (g: ActivityGroup) => (g.kind === "prompt" ? g.rows : 0),
+  /** A request to a model: agents report each one's usage once, on the request or on the first row
+   * of the message the model returned. */
+  llmCalls: (g: ActivityGroup) => g.llmCalls,
+  /** A model's answer to the user. */
+  responses: (g: ActivityGroup) => (g.kind === "response" ? g.rows : 0),
+  toolCalls: (g: ActivityGroup) => (g.kind === "tool_result" ? g.rows : 0),
+  toolFailures: (g: ActivityGroup) => (g.kind === "tool_result" && g.failed ? g.rows : 0),
+  /** Failed tools and failed model requests. */
+  errors: (g: ActivityGroup) => ((g.kind === "tool_result" && g.failed) || g.kind === "api_error" ? g.rows : 0),
+  /** Input and output tokens; cached input counts apart. */
+  tokens: (g: ActivityGroup) => g.inputTokens + g.outputTokens,
+  inputTokens: (g: ActivityGroup) => g.inputTokens,
+  outputTokens: (g: ActivityGroup) => g.outputTokens,
+  cacheReadTokens: (g: ActivityGroup) => g.cacheReadTokens,
+  cacheWriteTokens: (g: ActivityGroup) => g.cacheWriteTokens,
+  cost: (g: ActivityGroup) => g.costUsd ?? 0,
+} satisfies Record<string, (g: ActivityGroup) => number>;
+
+export type Measure = (g: ActivityGroup) => number;
+
+export function total(groups: readonly ActivityGroup[], measure: Measure): number {
+  let sum = 0;
+  for (const g of groups) sum += measure(g);
+  return sum;
+}
+
+/** Whether any group reported a cost: agents that report none leave the cost columns empty. */
+export const hasCost = (groups: readonly ActivityGroup[]) => groups.some((g) => (g.costUsd ?? 0) > 0);
+
+/** A measure per bucket for one name. */
+export interface NamedSeries {
+  name: string;
+  values: number[];
+  total: number;
+  color: string;
+}
+
+/** The name the series of the rest is drawn under. */
+export const OTHER = "Other";
+/** Series a chart draws apart; the rest add up under OTHER. */
+const MOST_SERIES = 6;
+const SLOTS = 6;
+const OTHER_COLOR = "var(--sp-ink-muted)";
+/** Each name's color slot, kept for as long as the page is open: a range or filter that changes
+ * which names a chart draws does not repaint the names it keeps. Agents start with the colors the
+ * rest of the app gives them. */
+const slots = new Map<string, Map<string, number>>([
+  [
+    "agents",
+    new Map([
+      [agentName("claude_code"), 1],
+      [agentName("codex"), 4],
+    ]),
+  ],
+]);
+
+/** The color of `name` among the names of `family`, such as models or tools: its slot's, or
+ * undefined when every slot is taken by another name. */
+function slotColor(family: string, name: string): string | undefined {
+  let names = slots.get(family);
+  if (!names) slots.set(family, (names = new Map()));
+  let slot = names.get(name);
+  if (slot === undefined) {
+    const used = new Set(names.values());
+    slot = Array.from({ length: SLOTS }, (_, i) => i).find((i) => !used.has(i));
+    if (slot === undefined) return undefined;
+    names.set(name, slot);
+  }
+  return `var(--sp-chart-${slot + 1})`;
+}
+
+/** The color of `name` among the names of `family`; a name without a slot of its own takes
+ * OTHER's. */
+export function colorOf(family: string, name: string): string {
+  return (name !== OTHER && slotColor(family, name)) || OTHER_COLOR;
+}
+
+/**
+ * `measure` per bucket for each name that `nameOf` gives a group, the largest MOST_SERIES apart
+ * and the rest under OTHER. A name keeps its color on every chart of its family, so one that
+ * finds every color taken by other names adds up under OTHER too. Groups without a name are left
+ * out.
+ */
+export function seriesBy(
+  activity: Activity,
+  family: string,
+  nameOf: (g: ActivityGroup) => string | undefined,
+  measure: Measure,
+): NamedSeries[] {
+  const index = new Map(activity.buckets.map((at, i) => [at, i]));
+  const byName = new Map<string, number[]>();
+  for (const g of activity.groups) {
+    const value = measure(g);
+    const name = value ? nameOf(g) : undefined;
+    const i = index.get(g.bucket);
+    if (name === undefined || i === undefined) continue;
+    let values = byName.get(name);
+    if (!values) byName.set(name, (values = new Array(activity.buckets.length).fill(0)));
+    values[i] += value;
+  }
+  const ranked = [...byName].map(([name, values]) => ({ name, values, total: values.reduce((a, b) => a + b, 0) })).sort((a, b) => b.total - a.total);
+  const kept: NamedSeries[] = [];
+  const rest = new Array<number>(activity.buckets.length).fill(0);
+  for (const r of ranked) {
+    const color = kept.length < MOST_SERIES ? slotColor(family, r.name) : undefined;
+    if (color) kept.push({ ...r, color });
+    else r.values.forEach((v, i) => (rest[i] += v));
+  }
+  const restTotal = rest.reduce((a, b) => a + b, 0);
+  if (restTotal) kept.push({ name: OTHER, values: rest, total: restTotal, color: OTHER_COLOR });
+  return kept;
+}
+
+/** One measure per bucket over every group. */
+export function seriesOf(activity: Activity, name: string, measure: Measure, color: string): NamedSeries {
+  const index = new Map(activity.buckets.map((at, i) => [at, i]));
+  const values = new Array<number>(activity.buckets.length).fill(0);
+  for (const g of activity.groups) {
+    const i = index.get(g.bucket);
+    if (i !== undefined) values[i] += measure(g);
+  }
+  return { name, values, total: values.reduce((a, b) => a + b, 0), color };
+}
+
+/** Totals per name that `nameOf` gives a group, for a table. */
+export function totalsBy<T>(
+  groups: readonly ActivityGroup[],
+  nameOf: (g: ActivityGroup) => string | undefined,
+  add: (sum: T, g: ActivityGroup) => T,
+  empty: () => T,
+): Map<string, T> {
+  const sums = new Map<string, T>();
+  for (const g of groups) {
+    const name = nameOf(g);
+    if (name === undefined) continue;
+    sums.set(name, add(sums.get(name) ?? empty(), g));
+  }
+  return sums;
+}
+
+/** The agents in the groups, most rows first. */
+export function agentsIn(groups: readonly ActivityGroup[]): string[] {
+  const rows = totalsBy(groups, (g) => g.agent, (sum: number, g) => sum + g.rows, () => 0);
+  return [...rows].sort((a, b) => b[1] - a[1]).map(([agent]) => agent);
+}
+
+/** The URL's selection and its activity, read once per range and shared by the pages that chart it. */
+export function useActivity() {
+  const selection = useSelection();
+  const url = activityUrl(selection.query);
+  const loaded = useLoad(url, () => loadActivity(url, selection.query));
+  return { selection, loaded, activity: loaded.status === "ready" ? loaded.value : undefined };
+}
+
+/** A group's model as the agent named it, the name the Calls page filters by. Claude Code's
+ * `<synthetic>` placeholder names none. */
+export const modelOf = (g: ActivityGroup) => (g.model && g.model !== "<synthetic>" ? g.model : undefined);
+/** A group's agent by its name. */
+export const agentOf = (g: ActivityGroup) => agentName(g.agent);

@@ -23,11 +23,16 @@ export function isBoilerplate(prompt: string): boolean {
  */
 export function sessionTitle(session: Session): string {
   if (session.aiTitle) return session.aiTitle;
-  const prompt = session.firstPrompt && !isBoilerplate(session.firstPrompt) ? promptLine(session.firstPrompt) : undefined;
+  const prompt = promptTitle(session.firstPrompt);
   if (prompt) return prompt;
   if (session.parentId) return "Subagent session";
   const repo = repoName(session.repo);
   return repo ? `Untitled session in ${repo}` : "Untitled session";
+}
+
+/** A prompt as a title, unless it is harness context or a utility command. */
+export function promptTitle(prompt: string | undefined): string | undefined {
+  return prompt && !isBoilerplate(prompt) ? promptLine(prompt) : undefined;
 }
 
 /** A slash command becomes `/command args`; anything else loses its markup, tables and extra lines. */

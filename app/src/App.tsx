@@ -20,11 +20,17 @@ import { isDemoProject, loadProjects, projectName, selectProject, useProjects } 
 import { ConnectPage } from "./pages/ConnectPage.tsx";
 import { ago } from "./format.ts";
 import { BuiltOnSpiralPage } from "./pages/BuiltOnSpiralPage.tsx";
+import { CallsPage } from "./pages/CallsPage.tsx";
+import { ConversationPage } from "./pages/ConversationPage.tsx";
+import { ConversationsPage } from "./pages/ConversationsPage.tsx";
 import { InsightsPage } from "./pages/InsightsPage.tsx";
 import { LivePage } from "./pages/LivePage.tsx";
+import { ModelsPage } from "./pages/ModelsPage.tsx";
+import { OverviewPage } from "./pages/OverviewPage.tsx";
 import { SearchPage } from "./pages/SearchPage.tsx";
 import { SessionPage } from "./pages/SessionPage.tsx";
 import { SessionsPage } from "./pages/SessionsPage.tsx";
+import { ToolsPage } from "./pages/ToolsPage.tsx";
 import { session, useSession } from "./spiral/session.ts";
 
 const PRODUCT = "Agents";
@@ -83,9 +89,12 @@ function SignedIn({ user, organization }: { user: string; organization: string }
         navigation={
           <>
             <NavList aria-label="Main">
+              <NavRow to="/overview" icon="chart-column">Overview</NavRow>
+              <NavRow to="/conversations" icon="list-ordered">Conversations</NavRow>
+              <NavRow to="/models" icon="compute">Models</NavRow>
+              <NavRow to="/tools" icon="queue">Tools</NavRow>
+              <NavRow to="/calls" icon="table">Calls</NavRow>
               <NavRow to="/live" icon="signal">Live</NavRow>
-              <NavRow to="/sessions" icon="list-ordered">Sessions</NavRow>
-              <NavRow to="/insights" icon="chart-column">Insights</NavRow>
               <NavRow to="/search" icon="search">Search</NavRow>
               <NavRow to="/connect" icon="link">Connect an agent</NavRow>
               <NavRow to="/built-on-spiral" icon="spiral-logo">Built on Spiral</NavRow>
@@ -95,7 +104,13 @@ function SignedIn({ user, organization }: { user: string; organization: string }
         }
       >
         <Routes>
-          <Route path="/" element={<Navigate to="/live" replace />} />
+          <Route path="/" element={<Navigate to="/overview" replace />} />
+          <Route path="/overview" element={<OverviewPage />} />
+          <Route path="/conversations" element={<ConversationsPage />} />
+          <Route path="/conversations/:id" element={<ConversationPage />} />
+          <Route path="/models" element={<ModelsPage />} />
+          <Route path="/tools" element={<ToolsPage />} />
+          <Route path="/calls" element={<CallsPage />} />
           <Route path="/live" element={<LivePage />} />
           <Route path="/sessions" element={<SessionsPage />} />
           <Route path="/sessions/:id" element={<SessionPage />} />
@@ -124,7 +139,7 @@ function ProjectSwitcher() {
       currentId={current.id}
       onSelect={(id) => {
         selectProject(id);
-        navigate("/live");
+        navigate("/overview");
       }}
       actions={[{ label: "Connect an agent…", icon: "link", onSelect: () => navigate("/connect") }]}
     />
