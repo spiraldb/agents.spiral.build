@@ -1,4 +1,4 @@
-//! The app's reads of `events`, run with the signed-in user's own credential.
+//! Reads of `events`: the demo as the app's installation, tenant Projects as the signed-in user.
 //!
 //! The browser holds no Spiral token, so the backend scans for it. Each route reads one table
 //! version and returns columns as JSON, with times in milliseconds since the epoch.
@@ -21,7 +21,7 @@ use prost::Message as _;
 use serde_json::{Map, Number, Value, json};
 use spiral::emit::{Emit, SortKey, TopK};
 use spiral::expr::{self, Expr};
-use spiral::{Expression, NamedExpression, ScanOptions, Table};
+use spiral::{Client, Expression, NamedExpression, ScanOptions, Table};
 
 use crate::arrow_util::{column, read_all, row_ids, without};
 use crate::outcomes::session_outcome;
@@ -246,6 +246,21 @@ pub(crate) async fn user_table(
 ) -> Result<Table, ApiError> {
     let caller = state.auth.caller(headers)?;
     let client = state.auth.client(&caller)?;
+    open_table(&client, project, name).await
+}
+
+/// A page's table: shared demo reads use the server's installation; other Projects use the user.
+pub(crate) async fn read_table(
+    state: &AppState,
+    headers: &HeaderMap,
+    project: &str,
+    name: &str,
+) -> Result<Table, ApiError> {
+    let client = state.auth.read_client(headers, project).await?;
+    open_table(&client, project, name).await
+}
+
+async fn open_table(client: &Client, project: &str, name: &str) -> Result<Table, ApiError> {
     let project = client
         .project(project)
         .map_err(|_| ApiError::new(404, format!("{name} is not readable")))?;
@@ -285,7 +300,7 @@ pub async fn session_events(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let after = query_int(&query, "after", -1)?;
-    let table = user_table(&state, &headers, &scope.id, LIVE).await?;
+    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
     let since_ns = scope
         .is_demo
         .then(|| state.snapshot.first_event_at(&session_id))

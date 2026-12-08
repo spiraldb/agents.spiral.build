@@ -1,6 +1,6 @@
 //! `/api/replayer`: the replayer's settings and status, and changes to them.
 //!
-//! Anyone signed in may read them. Changing them takes the user's own authority over the live
+//! Viewers with an active Agents installation may read them. Changing them takes the user's own authority over the live
 //! table: the user must be able to read `events` and hold `table:write` on its Project,
 //! as the platform's permission check reports for that same user. The replayer itself writes as
 //! the installation; this check decides only who may steer it.
@@ -228,6 +228,7 @@ pub async fn get_replayer(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     demo_only(&scope)?;
+    state.auth.admit_demo(&headers).await?;
     let caller = state.auth.caller(&headers)?;
     Ok(Json(describe(&state, &caller).await?))
 }

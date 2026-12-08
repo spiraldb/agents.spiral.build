@@ -4,7 +4,8 @@
 //! adding up half an hour of `session_updates` takes a minute and more, so pages that read them
 //! for themselves waited that long on every load. The backend instead reads them once, as the
 //! installation, then follows each batch the roller adds, and answers `/api/live`, the Sessions
-//! list and session headers from memory, to callers whose own credential opens the rollups.
+//! list and session headers from memory. Each route admits viewers through their active Agents
+//! installation before returning cached demo data.
 //!
 //! `/api/live` gets what reads of the rollups would return: it keeps each recent batch's rows
 //! apart for reads that pass a cursor. A session's tally counts its rows of the whole hour held,
@@ -17,8 +18,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use arrow_array::RecordBatch;
-use axum::http::HeaderMap;
-use futures::future::try_join_all;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
 use spiral::expr::{self, Expr};
@@ -29,8 +28,7 @@ use crate::config::Config;
 use crate::live::{Cell, RECENT_MS, activity_rows, after_batch, cells, second_since};
 use crate::log;
 use crate::platform::{ACTIVITY, SESSIONS, installation_client, main_head};
-use crate::reads::{expression, timestamp_literal, user_table};
-use crate::server::{ApiError, AppState};
+use crate::reads::{expression, timestamp_literal};
 use crate::sessions::{Session, Tally, active_since, tallies, tallies_where};
 
 /// How much of the past the snapshot holds: the longest window a page shows, with room.
@@ -51,8 +49,6 @@ pub const FOLLOW_EVERY: Duration = Duration::from_secs(2);
 pub const MAX_FAILURES: u32 = 5;
 /// How long after its last read of what the roller added the snapshot still answers.
 pub const CURRENT_FOR: Duration = Duration::from_secs(30);
-/// How long a caller's check that they can open the rollups holds, in seconds.
-const ADMIT_SECONDS: i64 = 60;
 const NS_PER_MS: i64 = 1_000_000;
 
 /// The rows of each batch after `base`: all of the rows after any cursor at or after `base`.
@@ -171,15 +167,13 @@ pub struct Family {
     pub subagents: Vec<Session>,
 }
 
-/// The last hour of the rollups, and the callers whose credential lately opened them.
+/// The last hour of the demo rollups.
 #[derive(Default)]
 pub struct Snapshot {
     activity: RwLock<Option<Activity>>,
     sessions: RwLock<Option<Sessions>>,
     /// When the snapshot last read what the roller added.
     followed_at: Mutex<Option<Instant>>,
-    /// The tables each access token opened lately, and until when, in seconds since the epoch.
-    admitted: Mutex<HashMap<(String, &'static str), i64>>,
 }
 
 impl Snapshot {
@@ -437,45 +431,6 @@ impl Snapshot {
         }
         *self.followed_at.lock() = Some(Instant::now());
     }
-}
-
-/// Lets the caller read what the backend holds of `tables` when their own credential opens each
-/// of them, as a read of the tables would check; each check holds for a minute.
-pub async fn admit(
-    state: &AppState,
-    headers: &HeaderMap,
-    tables: &[&'static str],
-) -> Result<(), ApiError> {
-    let caller = state.auth.caller(headers)?;
-    let now = chrono::Utc::now().timestamp();
-    let unchecked: Vec<&'static str> = {
-        let admitted = state.snapshot.admitted.lock();
-        tables
-            .iter()
-            .copied()
-            .filter(|&table| {
-                admitted
-                    .get(&(caller.token.clone(), table))
-                    .is_none_or(|until| *until <= now)
-            })
-            .collect()
-    };
-    if unchecked.is_empty() {
-        return Ok(());
-    }
-    try_join_all(
-        unchecked
-            .iter()
-            .map(|table| user_table(state, headers, &state.config.platform.project, table)),
-    )
-    .await?;
-    let until = (now + ADMIT_SECONDS).min(caller.expires);
-    let mut admitted = state.snapshot.admitted.lock();
-    admitted.retain(|_, until| *until > now);
-    for table in unchecked {
-        admitted.insert((caller.token.clone(), table), until);
-    }
-    Ok(())
 }
 
 /// Keeps `snapshot` as the installation, reading the rollups from the start again after errors.

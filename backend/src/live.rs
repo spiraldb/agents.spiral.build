@@ -21,10 +21,9 @@ use spiral::{ScanOptions, Table};
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::platform::{ACTIVITY, SESSIONS};
 use crate::projects::ProjectScope;
-use crate::reads::{expression, timestamp_literal, user_table};
+use crate::reads::{expression, read_table, timestamp_literal};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::{active_since, sessions};
-use crate::snapshot::admit;
 
 /// How far back a first read takes sessions: those that worked in the last five minutes are the
 /// ones the page's counts, lanes and feed show.
@@ -129,12 +128,12 @@ pub async fn poll(
             .snapshot
             .live(since_ms, after_activity, after_sessions, now_ms)
     {
-        admit(&state, &headers, &[ACTIVITY, SESSIONS]).await?;
+        state.auth.admit_demo(&headers).await?;
         return Ok(Json(found));
     }
     let (activity_table, session_table) = tokio::try_join!(
-        user_table(&state, &headers, &scope.id, ACTIVITY),
-        user_table(&state, &headers, &scope.id, SESSIONS),
+        read_table(&state, &headers, &scope.id, ACTIVITY),
+        read_table(&state, &headers, &scope.id, SESSIONS),
     )?;
     let recent = if after_sessions < 0 {
         active_since(now_ms - RECENT_MS)

@@ -25,12 +25,12 @@ use spiral::{Client, ScanOptions, Table};
 use crate::arrow_util::{column, i64_values, read_all, row_ids, strings};
 use crate::config::Config;
 use crate::log;
-use crate::platform::{LIVE, SESSIONS, installation_client, main_head};
+use crate::platform::{LIVE, installation_client, main_head};
 use crate::projects::ProjectScope;
 use crate::reads::{ROW_ID, expression, newest_row, observed_since};
 use crate::server::{ApiError, AppState, query_int};
 use crate::sessions::session_and_subagents;
-use crate::snapshot::{CURRENT_FOR, FOLLOW_EVERY, KEEP_MS, MAX_FAILURES, Snapshot, admit};
+use crate::snapshot::{CURRENT_FOR, FOLLOW_EVERY, KEEP_MS, MAX_FAILURES, Snapshot};
 
 /// The sessions the lanes follow at once.
 const FOLLOWED: usize = 14;
@@ -164,7 +164,7 @@ pub async fn followed(
     if !scope.is_demo {
         return Err(ApiError::new(404, "Not Found"));
     }
-    admit(&state, &headers, &[LIVE, SESSIONS]).await?;
+    state.auth.admit_demo(&headers).await?;
     Ok(Json(
         state
             .followed
