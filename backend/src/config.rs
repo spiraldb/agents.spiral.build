@@ -149,7 +149,7 @@ impl Config {
             interval_seconds,
             max_batch_rows: optional("AGENT_TRACES_MAX_BATCH_ROWS")
                 .as_deref()
-                .unwrap_or("20000")
+                .unwrap_or("50000")
                 .parse()
                 .context("AGENT_TRACES_MAX_BATCH_ROWS")?,
             platform,

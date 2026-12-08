@@ -37,7 +37,7 @@ use crate::platform::{
     BRANCH, LIVE, POOL, drain, embedded_installation_client, folded_since, main_head, newest_batch,
 };
 use crate::rollup::run_roller;
-use crate::slices::{MAX_BYTES, RECORD_BATCH_BYTES, record_batches};
+use crate::slices::{RECORD_BATCH_BYTES, record_batches};
 
 const RETRY: Duration = Duration::from_secs(30);
 const INGEST_ATTEMPTS: u32 = 30;
@@ -298,7 +298,7 @@ impl ReplayerRole {
                     None
                 } else {
                     replay
-                        .take(now_ns(), config.max_batch_rows, MAX_BYTES)?
+                        .take(now_ns(), config.max_batch_rows)?
                         .map(|(rows, next)| (rows, next, replay.timings()))
                 };
                 if let Some(upload) = uploading.take() {

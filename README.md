@@ -154,7 +154,7 @@ that joined last at once; a higher one adds players that join then.
   prompt's intent and pushback, and a tool call's file path.
 
 Every 10 s the rows due by then form one batch, of at most `AGENT_TRACES_MAX_BATCH_ROWS` rows
-(20,000) and 100 MiB; a replay that has fallen behind takes batch after batch until it is
+(50,000) and about 100 MiB; a replay that has fallen behind takes batch after batch until it is
 caught up, and logs how far behind it is. Each row also records `replay_pass`,
 `source_session_id` and the `batch_seq` that ingested it. `events` is sorted by `session_id`,
 `observed_time`, and keeps a bloom filter on `session_id`.

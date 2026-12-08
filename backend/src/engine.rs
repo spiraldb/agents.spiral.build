@@ -58,8 +58,12 @@ const TIME_COLUMNS: [&str; 4] = [
 /// A batch stops this long before the interval boundary it reaches, so that a row placed exactly
 /// on it is never emitted by a clock that has barely passed it.
 const DUE_MARGIN_NS: i64 = 1_000_000;
-/// The most a batch may hold: ScanDAL takes at most 128 MiB in one segment.
-const SEGMENT_BYTES: usize = 100 << 20;
+/// What a batch aims to hold, by the pool's average row: as much as a segment safely takes, since
+/// each ingest has a fixed cost. Batches of as many rows vary by about an eighth around it.
+const BATCH_BYTES: usize = 100 << 20;
+/// The most a batch may hold; a batch of larger rows narrows until it fits. As `events` its rows
+/// take about 60% of these bytes, within the 128 MiB ScanDAL takes in one segment.
+const SEGMENT_BYTES: usize = 120 << 20;
 /// What the scans that read the pool buffer ahead of the batch they deliver, not the SDK's
 /// default gibibyte.
 const READ_AHEAD_BYTES: u64 = 64 << 20;
@@ -432,7 +436,6 @@ impl Replay {
         &mut self,
         now_ns: i64,
         max_rows: usize,
-        max_bytes: usize,
     ) -> Result<Option<(RecordBatch, ReplayState)>> {
         if self.run.is_none() {
             bail!("start the replay first");
@@ -440,7 +443,7 @@ impl Replay {
         // Batches come once an interval: they take the rows due by the last interval boundary.
         let due_by = (now_ns - DUE_MARGIN_NS).div_euclid(self.interval_ns) * self.interval_ns;
         let gathering = Instant::now();
-        let cap = max_rows.min(max_bytes / self.pool.row_bytes).max(1);
+        let cap = max_rows.min(BATCH_BYTES / self.pool.row_bytes).max(1);
         let Some((mut due, mut until)) = self.next_due(due_by, cap) else {
             return Ok(None);
         };
