@@ -35,6 +35,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "0004_tenants",
         include_str!("../migrations/0004_tenants.sql"),
     ),
+    (
+        "0005_drop_ingest_batches",
+        include_str!("../migrations/0005_drop_ingest_batches.sql"),
+    ),
 ];
 const LEASE_RETRY: Duration = Duration::from_secs(5);
 /// How long opening a connection may take; a database that accepts a socket but never answers
