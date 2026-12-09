@@ -658,9 +658,10 @@ fn redirect(location: &str, headers: HeaderMap) -> Response {
     response
 }
 
+/// appkit's `signIn` form: the page to come back to and what Spiral should ask.
 #[derive(Deserialize)]
 pub struct LoginForm {
-    #[serde(default = "root")]
+    #[serde(default = "root", rename = "returnTo")]
     return_to: String,
     #[serde(default)]
     prompt: String,

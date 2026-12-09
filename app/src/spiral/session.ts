@@ -29,9 +29,6 @@ type SessionResponse = {
   isAdmin: boolean;
 };
 
-/** What Spiral asks while signing in: `select_account` chooses the Organization again. */
-export type SignInPrompt = "consent" | "select_account";
-
 const RENEW_BEFORE_MS = 60_000;
 
 class Session {
@@ -74,27 +71,6 @@ class Session {
     this.set({ status: "signed-in", ...body, accessExpiry: body.accessExpiry * 1000 });
     const renewIn = Math.max(5_000, body.accessExpiry * 1000 - Date.now() - RENEW_BEFORE_MS);
     this.timer = setTimeout(() => void this.restore(), renewIn);
-  }
-
-  /** Start sign-in: the backend redirects to Spiral and back to `returnTo`. */
-  signIn(returnTo = window.location.pathname, prompt?: SignInPrompt): void {
-    const form = document.createElement("form");
-    form.method = "POST";
-    form.action = "/oauth/cookie/login";
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = "return_to";
-    input.value = returnTo;
-    form.append(input);
-    if (prompt) {
-      const asked = document.createElement("input");
-      asked.type = "hidden";
-      asked.name = "prompt";
-      asked.value = prompt;
-      form.append(asked);
-    }
-    document.body.append(form);
-    form.submit();
   }
 
   async signOut(): Promise<void> {

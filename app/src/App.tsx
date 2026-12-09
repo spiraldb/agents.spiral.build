@@ -7,6 +7,7 @@ import {
   NavLabel,
   NavList,
   ScopeSwitcher,
+  signIn,
   SplashScreen,
   ThemeSwitch,
   type IconName,
@@ -40,7 +41,7 @@ export function App() {
         title={<Lockup product={PRODUCT} size={24} />}
         lede={LEDE}
         notices={state.error ? <Callout tone="error" title="Sign-in failed">{state.error}</Callout> : undefined}
-        action={<Button variant="primary" onClick={() => session.signIn()}>Sign in with Spiral</Button>}
+        action={<Button variant="primary" onClick={() => signIn()}>Sign in with Spiral</Button>}
         footer={<ThemeSwitch includeSystem />}
       />
     );
@@ -85,7 +86,6 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
           userId={account.user}
           picture={account.picture}
           organization={{ id: account.organization, name: account.organizationName, avatarUrl: account.organizationAvatarUrl }}
-          onSwitchOrganization={() => session.signIn(window.location.pathname, "select_account")}
           onSignOut={() => void session.signOut()}
         />
       }
