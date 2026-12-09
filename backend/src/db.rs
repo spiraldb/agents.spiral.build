@@ -1,5 +1,5 @@
 //! PostgreSQL: the replayer's settings, its rounds and the lease that lets one backend replay;
-//! connected Projects, their ingest keys and their ingest batch numbers.
+//! connected Projects and their ingest keys.
 //!
 //! The demo has one settings row, one row per replayer round with what it delivered (in
 //! `replayer_batches`), and the backend that holds the replay. Migrations are the SQL files in `migrations/`, applied
@@ -477,20 +477,6 @@ impl Store {
             .query_opt("SELECT 1 FROM tenants WHERE project_id = $1", &[&project])
             .await?;
         Ok(row.is_some())
-    }
-
-    /// The next `batch_seq` of `project`'s ingest.
-    pub async fn next_ingest_batch(&self, project: &str) -> Result<i64> {
-        let client = self.client().await?;
-        let row = client
-            .query_one(
-                "INSERT INTO ingest_batches (project_id, next_batch) VALUES ($1, 1) \
-                 ON CONFLICT (project_id) DO UPDATE SET next_batch = ingest_batches.next_batch + 1 \
-                 RETURNING next_batch - 1",
-                &[&project],
-            )
-            .await?;
-        Ok(row.get(0))
     }
 
     /// Hold the project's replay lease, waiting while another backend holds it; None when

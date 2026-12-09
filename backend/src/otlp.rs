@@ -97,8 +97,7 @@ impl Attributes<'_> {
     }
 }
 
-/// The log records of `request`, received at `received_ns`, as `events` rows. Their `batch_seq`
-/// is 0 until the batch that stores them numbers them (see `ingest`).
+/// The log records of `request`, received at `received_ns`, as `events` rows.
 pub fn rows(request: &ExportLogsServiceRequest, received_ns: i64) -> Result<RecordBatch> {
     let mut rows = Vec::new();
     for resource_logs in &request.resource_logs {

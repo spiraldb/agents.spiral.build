@@ -18,8 +18,9 @@
 //! Text the agent redacts by default (prompts, responses, tool input and output) is null when it
 //! does. The OTLP receiver fills the table from the agents' own log records (`otlp`); the replay
 //! reads SWE-chat's observations as rows (`from_observations`) to make the records its agents
-//! export. The columns after `resource` are bookkeeping: the receiver's request number in
-//! `batch_seq`, and the replay's own pass and source session, which the receiver leaves empty.
+//! export. The columns after `resource` are bookkeeping the receiver leaves 0 or empty: `batch_seq`,
+//! which nothing reads but connected Projects' tables require, and the replay's own pass and
+//! source session.
 
 use std::sync::Arc;
 

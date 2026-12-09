@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
 use axum::Json;
 use axum::body::Bytes;
@@ -408,12 +408,10 @@ async fn write_exports(state: AppState, tenant: Tenant, mut exports: mpsc::Recei
     }
 }
 
-/// Append `exports` to `tenant`'s `events` as one batch: one segment, its rows numbered by the
-/// Project's next `batch_seq`.
+/// Append `exports` to `tenant`'s `events` as one batch: one segment.
 async fn append(state: &AppState, tenant: &Tenant, exports: &[RecordBatch]) -> Result<()> {
     let table = state.tenants.events(&state.config, tenant).await?;
-    let batch_seq = state.store.next_ingest_batch(&tenant.project).await?;
-    let rows = numbered(&concat_batches(&schema_of(exports)?, exports)?, batch_seq)?;
+    let rows = concat_batches(&schema_of(exports)?, exports)?;
     let pieces = record_batches(&rows, RECORD_BATCH_BYTES)?;
     ingest(&table, &pieces).await.context("events")?;
     Ok(())
@@ -425,14 +423,6 @@ fn schema_of(batches: &[RecordBatch]) -> Result<arrow_schema::SchemaRef> {
         .first()
         .ok_or_else(|| anyhow!("an empty batch"))?
         .schema())
-}
-
-/// `rows` with every row's `batch_seq` set to `batch_seq`.
-fn numbered(rows: &RecordBatch, batch_seq: i64) -> Result<RecordBatch> {
-    let index = rows.schema().index_of("batch_seq")?;
-    let mut columns = rows.columns().to_vec();
-    columns[index] = Arc::new(Int64Array::from(vec![batch_seq; rows.num_rows()]));
-    Ok(RecordBatch::try_new(rows.schema(), columns)?)
 }
 
 /// Ingest `pieces` as one segment of `table`'s writer, trying again a few times.
