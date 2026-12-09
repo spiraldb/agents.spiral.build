@@ -3,11 +3,11 @@ import { Button, CopyButton, Tabs } from "@spiraldb/react/controls";
 import { useMemo } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
-import type { ConversationLinkState } from "../components/ConversationTable.tsx";
+import { callOf, type CallRef, type ConversationLinkState } from "../components/ConversationTable.tsx";
 import { LoadState, ReadTime } from "../components/Dashboard.tsx";
 import { OutcomeCard } from "../components/Outcome.tsx";
 import { Timeline } from "../components/Timeline.tsx";
-import { Transcript, timeOf, usageOf } from "../components/Transcript.tsx";
+import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
 import { isFailure } from "../data/sessionEvents.ts";
@@ -33,7 +33,18 @@ export function ConversationPage() {
   const loaded = useLoad(url, () => loadConversation(id, url));
   const conversation = loaded.status === "ready" ? loaded.value : undefined;
   const title = link.title ?? firstTitle(conversation) ?? `Conversation ${shortId(id)}`;
-  const readEarlier = since === undefined ? undefined : () => setParams({ since: String(since - EARLIER_MS) }, { replace: true, state: link });
+  const call = callOf(params.get("call"));
+  const view = params.get("view") ?? (call ? "timeline" : "transcript");
+  const setParam = (name: string, value: string) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.set(name, value);
+        return next;
+      },
+      { replace: true, state: link },
+    );
+  const readEarlier = since === undefined ? undefined : () => setParam("since", String(since - EARLIER_MS));
 
   return (
     <Page
@@ -43,13 +54,19 @@ export function ConversationPage() {
       actions={conversation && <CopyButton label="Copy the transcript as Markdown" value={transcriptMarkdown(title, sessionsOf(conversation)[0]?.events ?? [])} />}
     >
       <LoadState loaded={loaded} what="the conversation" />
-      {conversation && (conversation.events.length === 0 ? <p className="at-note">This conversation has no events in the read.</p> : <ConversationBody conversation={conversation} readEarlier={readEarlier} />)}
+      {conversation && (conversation.events.length === 0 ? <p className="at-note">This conversation has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
       <ReadTime loaded={loaded} />
     </Page>
   );
 }
 
-function ConversationBody({ conversation, readEarlier }: { conversation: Conversation; readEarlier?: () => void }) {
+function ConversationBody({ conversation, view, onView, call, readEarlier }: {
+  conversation: Conversation;
+  view: string;
+  onView: (view: string) => void;
+  call?: CallRef;
+  readEarlier?: () => void;
+}) {
   const sessions = useMemo(() => sessionsOf(conversation), [conversation]);
   const byId = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
   const top = sessions[0];
@@ -91,7 +108,7 @@ function ConversationBody({ conversation, readEarlier }: { conversation: Convers
         </p>
       )}
       {conversation.outcome && <OutcomeCard outcome={conversation.outcome} />}
-      <Tabs.Root defaultValue="transcript">
+      <Tabs.Root value={view} onValueChange={onView}>
         <Tabs.List aria-label="Conversation views">
           <Tabs.Trigger value="transcript">Transcript</Tabs.Trigger>
           <Tabs.Trigger value="timeline">Timeline</Tabs.Trigger>
@@ -100,7 +117,7 @@ function ConversationBody({ conversation, readEarlier }: { conversation: Convers
           <Transcript session={top} sessions={byId} origin={origin} />
         </Tabs.Content>
         <Tabs.Content value="timeline">
-          <Timeline session={top} sessions={byId} origin={origin} end={end} />
+          <Timeline session={top} sessions={byId} origin={origin} end={end} call={call} />
         </Tabs.Content>
       </Tabs.Root>
     </>
@@ -121,8 +138,8 @@ function span(events: readonly Conversation["events"][number][]): { origin: numb
   let origin = Infinity;
   let end = -Infinity;
   for (const e of events) {
-    origin = Math.min(origin, timeOf(e));
-    end = Math.max(end, timeOf(e) + (e.durationMs ?? 0));
+    origin = Math.min(origin, startOf(e));
+    end = Math.max(end, timeOf(e));
   }
   return { origin, end };
 }

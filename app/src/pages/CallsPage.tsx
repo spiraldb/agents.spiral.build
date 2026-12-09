@@ -130,7 +130,7 @@ function CallTable({ calls, type }: { calls: Call[]; type: CallType }) {
                 {withCost && <td className="is-num">{c.costUsd ? usd(c.costUsd) : <span className="at-empty">—</span>}</td>}
                 <td>
                   {c.conversationId ? (
-                    <Link className="at-row-link at-mono" to={conversationPath({ id: c.conversationId, firstSeen: c.observedAt, startedAt: undefined })}>
+                    <Link className="at-row-link at-mono" to={conversationPath({ id: c.conversationId, firstSeen: c.observedAt, startedAt: undefined }, { kind: type, at: c.at ?? c.observedAt })}>
                       {shortId(c.conversationId)}
                     </Link>
                   ) : (

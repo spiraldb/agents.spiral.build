@@ -1,5 +1,6 @@
 import { useNavigate } from "react-router-dom";
 
+import type { CallType } from "../data/calls.ts";
 import { useNow } from "../data/now.ts";
 import { conversationTitle, lasted, type ConversationSummary } from "../data/conversations.ts";
 import { shortId } from "../pages/CallsPage.tsx";
@@ -8,11 +9,25 @@ import { agentName, ago, compact, duration, harnessKey, usd } from "../format.ts
 /** Tools a row names, most called first. */
 const TOOLS_SHOWN = 2;
 
+/** A model or tool call of a conversation, by its kind and the time the agent reported it. */
+export interface CallRef {
+  kind: CallType;
+  at: number;
+}
+
 /** Where a conversation's page is, with where its read starts: the list knows when its first row
- * in the range arrived. */
-export function conversationPath(c: Pick<ConversationSummary, "id" | "firstSeen" | "startedAt">): string {
+ * in the range arrived. A `call` opens the page's timeline on that call. */
+export function conversationPath(c: Pick<ConversationSummary, "id" | "firstSeen" | "startedAt">, call?: CallRef): string {
   const since = Math.min(c.firstSeen, c.startedAt ?? c.firstSeen);
-  return `/conversations/${encodeURIComponent(c.id)}?since=${Math.floor(since)}`;
+  const path = `/conversations/${encodeURIComponent(c.id)}?since=${Math.floor(since)}`;
+  return call ? `${path}&call=${call.kind}:${call.at}` : path;
+}
+
+/** The call a conversation page's `call` parameter names. */
+export function callOf(param: string | null): CallRef | undefined {
+  const [kind, at] = param?.split(":") ?? [];
+  const time = Number(at);
+  return (kind === "llm" || kind === "tool") && Number.isFinite(time) ? { kind, at: time } : undefined;
 }
 
 /** What a conversation's page needs from the list that opened it. */

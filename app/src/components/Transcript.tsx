@@ -118,6 +118,12 @@ export function timeOf(e: Pick<ConversationEvent, "at" | "observedAt">): number 
   return e.at ?? e.observedAt;
 }
 
+/** When an event's work began. Agents report a timed event, such as a tool's result or a model
+ * request, once it finished, so its duration runs back from its time. */
+export function startOf(e: Pick<ConversationEvent, "at" | "observedAt" | "durationMs">): number {
+  return timeOf(e) - (e.durationMs ?? 0);
+}
+
 /** A row's own tokens: input and output. */
 export function usageOf(e: Pick<ConversationEvent, "inputTokens" | "outputTokens">): number {
   return (e.inputTokens ?? 0) + (e.outputTokens ?? 0);

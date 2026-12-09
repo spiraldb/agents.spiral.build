@@ -1,11 +1,12 @@
 import { Card } from "@spiraldb/react/controls";
-import { useMemo, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 
 import { colorOf } from "../data/activity.ts";
 import { runsOf, type ConversationEvent, type ConversationSession } from "../data/conversations.ts";
 import { subagentOf } from "../data/sessionEvents.ts";
-import { compact, modelName, took } from "../format.ts";
-import { offset, timeOf, usageOf, type SessionsById } from "./Transcript.tsx";
+import { compact, modelName, took, usd } from "../format.ts";
+import type { CallRef } from "./ConversationTable.tsx";
+import { offset, startOf, timeOf, usageOf, type SessionsById } from "./Transcript.tsx";
 
 /** A bar of the timeline: a run, a model call, a tool call, or a subagent under its `Task` call. */
 interface Span {
@@ -29,11 +30,14 @@ const MARKS_TIME = new Set(["prompt", "queued_prompt", "response", "thinking", "
 const TICKS = 6;
 const TICK_STEPS_MS = [1, 5, 10, 30, 60, 300, 600, 1_800, 3_600, 7_200, 21_600].map((s) => s * 1_000);
 
-/** Every span of `session` and of the subagents its `Task` calls started, in order. */
+/**
+ * Every span of `session` and of the subagents its `Task` calls started: each run, then its model
+ * and tool calls by when they began.
+ */
 function spansOf(session: ConversationSession, sessions: SessionsById, depth: number, out: Span[]): Span[] {
+  const calls = new Map(session.events.filter((e) => e.kind === "tool_call" && e.toolCallId).map((e) => [e.toolCallId!, e]));
   const results = new Map(session.events.filter((e) => e.kind === "tool_result" && e.toolCallId).map((e) => [e.toolCallId!, e]));
   runsOf(session.events).forEach((run, i) => {
-    const runAt = out.length;
     out.push({
       key: `${session.id}/run/${i}`,
       kind: "run",
@@ -45,56 +49,79 @@ function spansOf(session: ConversationSession, sessions: SessionsById, depth: nu
       color: "var(--at-run)",
       event: run.prompt,
     });
+    // Each call with the spans of the subagent it started, if any.
+    const steps: Span[][] = [];
     let previous = run.startedAt;
     for (const e of run.events) {
       const at = timeOf(e);
       const tokens = usageOf(e);
       if (tokens > 0) {
-        out.push({
+        steps.push([{
           key: `${e.sessionId}/${e.seq}/llm`,
           kind: "llm",
           depth: depth + 1,
           label: modelName(e.model) ?? "Model",
           detail: `${compact(tokens)} tokens`,
-          start: previous,
+          // Without a duration, the model answers what came before it.
+          start: e.durationMs === undefined ? previous : startOf(e),
           end: at,
           isFailed: false,
           color: "var(--sp-chart-1)",
           event: e,
-        });
+        }]);
       }
-      if (e.kind === "tool_call") {
-        const result = e.toolCallId ? results.get(e.toolCallId) : undefined;
+      // Agents report a tool call once it returned, as its result; a call row of its own draws the
+      // span instead of its result.
+      const isPairedResult = e.kind === "tool_result" && e.toolCallId !== undefined && calls.has(e.toolCallId);
+      if (e.kind === "tool_call" || (e.kind === "tool_result" && !isPairedResult)) {
+        const result = e.kind === "tool_result" ? e : e.toolCallId ? results.get(e.toolCallId) : undefined;
+        const start = e.kind === "tool_call" ? at : startOf(e);
         const end = result ? timeOf(result) : at;
-        out.push({
+        const step: Span[] = [{
           key: `${e.sessionId}/${e.seq}/tool`,
           kind: "tool",
           depth: depth + 1,
           label: e.toolName ?? "Tool",
-          detail: result ? took(end - at) : "no result",
-          start: at,
+          detail: result ? took(end - start) : "no result",
+          start,
           end,
           isFailed: result?.toolFailed === true,
           color: colorOf("tools", e.toolName ?? "Tool"),
           event: e,
           result,
-        });
+        }];
         const child = subagentOf(session.id, e);
         const subagent = child ? sessions.get(child) : undefined;
-        if (subagent) spansOf(subagent, sessions, depth + 2, out);
+        if (subagent) spansOf(subagent, sessions, depth + 2, step);
+        steps.push(step);
       }
       if (MARKS_TIME.has(e.kind)) previous = at;
     }
     // Harness bookkeeping before the first prompt is no run of its own.
-    if (!run.prompt && out.length === runAt + 1) out.pop();
+    if (!run.prompt && steps.length === 0) {
+      out.pop();
+      return;
+    }
+    out.push(...steps.sort((a, b) => a[0].start - b[0].start).flat());
   });
   return out;
 }
 
-/** The conversation's runs, model calls and tool calls on one time axis, and the one picked. */
-export function Timeline({ session, sessions, origin, end }: { session: ConversationSession; sessions: SessionsById; origin: number; end: number }) {
+/** Whether `span` is the model or tool call `call` names. */
+function isCall(span: Span, call: CallRef): boolean {
+  const reported = span.result ?? span.event;
+  return span.kind === call.kind && reported !== undefined && timeOf(reported) === call.at;
+}
+
+/** The conversation's runs, model calls and tool calls on one time axis, and the one picked: at
+ * first `call`, when a link names one. */
+export function Timeline({ session, sessions, origin, end, call }: { session: ConversationSession; sessions: SessionsById; origin: number; end: number; call?: CallRef }) {
   const spans = useMemo(() => spansOf(session, sessions, 0, []), [session, sessions]);
-  const [picked, setPicked] = useState<string>();
+  const [picked, setPicked] = useState(() => (call ? spans.find((s) => isCall(s, call))?.key : undefined));
+  const rows = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    rows.current?.querySelector(".is-picked")?.scrollIntoView({ block: "center" });
+  }, []);
   const width = Math.max(1, end - origin);
   const step = TICK_STEPS_MS.find((s) => width / s <= TICKS) ?? TICK_STEPS_MS[TICK_STEPS_MS.length - 1];
   const ticks = Array.from({ length: Math.floor(width / step) + 1 }, (_, i) => i * step);
@@ -102,7 +129,7 @@ export function Timeline({ session, sessions, origin, end }: { session: Conversa
   const shown = spans.find((s) => s.key === picked);
   return (
     <div className="at-timeline-layout">
-      <div className="at-timeline">
+      <div className="at-timeline" ref={rows}>
         <div className="at-tl-axis" aria-hidden="true">
           <span className="at-tl-label" />
           <span className="at-tl-track">
@@ -146,6 +173,8 @@ function SpanDetails({ span, origin }: { span: Span; origin: number }) {
         {span.kind === "llm" && e?.model && <div><dt>Model</dt><dd className="at-mono">{e.model}</dd></div>}
         {span.kind === "llm" && <div><dt>Input</dt><dd>{compact(e?.inputTokens ?? 0)}</dd></div>}
         {span.kind === "llm" && <div><dt>Output</dt><dd>{compact(e?.outputTokens ?? 0)}</dd></div>}
+        {span.kind === "llm" && e?.cacheReadTokens ? <div><dt>Cache read</dt><dd>{compact(e.cacheReadTokens)}</dd></div> : null}
+        {span.kind === "llm" && e?.costUsd ? <div><dt>Cost</dt><dd>{usd(e.costUsd)}</dd></div> : null}
         {span.kind === "tool" && <div><dt>Result</dt><dd>{span.result ? (span.isFailed ? <span className="at-failed">Failed</span> : "Returned") : "None yet"}</dd></div>}
       </dl>
       {text && (

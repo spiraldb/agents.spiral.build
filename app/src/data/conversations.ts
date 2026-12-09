@@ -200,17 +200,18 @@ export interface Run {
 }
 
 /** A session's events cut into runs at each prompt. Events before the first prompt form a run
- * without one. */
+ * without one. A timed event is reported once it finished, so its duration runs back from its
+ * time. */
 export function runsOf(events: readonly ConversationEvent[]): Run[] {
   const runs: Run[] = [];
   for (const e of events) {
     const at = e.at ?? e.observedAt;
     const last = runs[runs.length - 1];
     if (e.kind === "prompt" || !last) {
-      runs.push({ prompt: e.kind === "prompt" ? e : undefined, events: [e], startedAt: at, endedAt: at + (e.durationMs ?? 0) });
+      runs.push({ prompt: e.kind === "prompt" ? e : undefined, events: [e], startedAt: at - (e.durationMs ?? 0), endedAt: at });
     } else {
       last.events.push(e);
-      last.endedAt = Math.max(last.endedAt, at + (e.durationMs ?? 0));
+      last.endedAt = Math.max(last.endedAt, at);
     }
   }
   return runs;
