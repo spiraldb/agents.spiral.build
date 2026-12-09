@@ -36,7 +36,9 @@ use tokio::sync::OnceCell;
 
 use crate::config::Config;
 use crate::log;
-use crate::platform::{bearer_client, embedded_installation_client, installation_client};
+use crate::platform::{
+    bearer_client, embedded_installation_client, installation_client, installation_organization,
+};
 use crate::server::{ApiError, AppState};
 
 const WEEK: i64 = 7 * 24 * 3600;
@@ -178,6 +180,8 @@ pub struct Auth {
     clients: Mutex<HashMap<String, (i64, Client)>>,
     demo_client: OnceCell<Client>,
     demo_viewers: Mutex<HashMap<String, i64>>,
+    /// The Organization of the app's own installation, which publishes the demo: Spiral's.
+    publisher: OnceCell<String>,
 }
 
 impl Auth {
@@ -190,6 +194,7 @@ impl Auth {
             clients: Mutex::new(HashMap::new()),
             demo_client: OnceCell::new(),
             demo_viewers: Mutex::new(HashMap::new()),
+            publisher: OnceCell::new(),
             config: config.clone(),
         })
     }
@@ -464,6 +469,32 @@ impl Auth {
             bearer_client(&self.config.platform, &caller.token).map_err(ApiError::internal)?;
         clients.insert(caller.token.clone(), (caller.expires, client.clone()));
         Ok(client)
+    }
+
+    /// Whether `organization`, the one a user signed in to, publishes the app and its demo. Its
+    /// members administer the app, such as the demo's load generator.
+    async fn is_publisher(&self, organization: &str) -> bool {
+        let publisher = self
+            .publisher
+            .get_or_try_init(|| installation_organization(&self.config.platform))
+            .await;
+        match publisher {
+            Ok(publisher) => publisher == organization,
+            Err(error) => {
+                log!("reading the app's own Organization failed: {error:#}");
+                false
+            }
+        }
+    }
+
+    /// The signed-in user of a request who administers the app, or 404 like a missing route.
+    pub async fn admin(&self, headers: &HeaderMap) -> Result<Caller, ApiError> {
+        let caller = self.caller(headers)?;
+        if self.is_publisher(&caller.organization).await {
+            Ok(caller)
+        } else {
+            Err(ApiError::new(404, "Not Found"))
+        }
     }
 
     /// Shared demo reads need a signed-in viewer with an active installation in their own
@@ -741,6 +772,8 @@ pub async fn session(
     else {
         return Err(ApiError::new(401, "sign in with Spiral"));
     };
+    let organization = text_of(&session, "organization").unwrap_or_default();
+    let is_admin = auth.is_publisher(&organization).await;
     let access = auth
         .sealer
         .open(ACCESS, cookies.get(ACCESS).map(String::as_str));
@@ -754,6 +787,7 @@ pub async fn session(
             "project": auth.config.platform.project,
             "accessExpiry": int_of(&access, "exp"),
             "sessionExpiry": int_of(&session, "exp"),
+            "isAdmin": is_admin,
         }))
         .into_response());
     }
@@ -781,7 +815,8 @@ pub async fn session(
         .entry("refresh_token")
         .or_insert_with(|| json!(refresh));
     let mut headers = HeaderMap::new();
-    let described = auth.signed_in(&mut headers, &issued, &session);
+    let mut described = auth.signed_in(&mut headers, &issued, &session);
+    described["isAdmin"] = json!(is_admin);
     Ok((headers, axum::Json(described)).into_response())
 }
 
@@ -989,8 +1024,9 @@ mod tests {
                 .err()
                 .unwrap();
         assert_eq!(denied.status, StatusCode::NOT_FOUND);
-        // The replayer change and the private read each ask the platform, as the viewer.
-        assert!(fixture.platform.lock().tokens.len() >= 2);
+        // The replayer change stops at the admin check; the private read asks the platform, as
+        // the viewer.
+        assert!(!fixture.platform.lock().tokens.is_empty());
         assert!(
             fixture
                 .platform
@@ -998,6 +1034,28 @@ mod tests {
                 .tokens
                 .iter()
                 .all(|token| token == "Bearer customer-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn only_members_of_the_publisher_administer_the_app() {
+        let fixture = DemoFixture::new().await;
+        assert!(fixture.auth.publisher.set("org_spiral".to_owned()).is_ok());
+        let denied = fixture.auth.admin(&fixture.headers).await.err().unwrap();
+        assert_eq!(denied.status, StatusCode::NOT_FOUND);
+
+        let fixture = DemoFixture::new().await;
+        assert!(
+            fixture
+                .auth
+                .publisher
+                .set("org_customer".to_owned())
+                .is_ok()
+        );
+        let admin = fixture.auth.admin(&fixture.headers).await.ok();
+        assert_eq!(
+            admin.map(|caller| caller.organization),
+            Some("org_customer".to_owned())
         );
     }
 

@@ -1,9 +1,10 @@
 //! `/api/replayer`: the replayer's settings and status, and changes to them.
 //!
-//! Viewers with an active Agents installation may read them. Changing them takes the user's own authority over the live
-//! table: the user must be able to read `events` and hold `table:write` on its Project,
-//! as the platform's permission check reports for that same user. The replayer itself writes as
-//! the installation; this check decides only who may steer it.
+//! Only the app's administrators, members of the Organization that publishes it, may read them;
+//! to anyone else the route answers like a missing one. Changing them also takes the user's own
+//! authority over the live table: the user must be able to read `events` and hold `table:write`
+//! on its Project, as the platform's permission check reports for that same user. The replayer
+//! itself writes as the installation; these checks decide only who may steer it.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -214,8 +215,8 @@ pub async fn get_replayer(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     demo_only(&scope)?;
+    let caller = state.auth.admin(&headers).await?;
     state.auth.admit_demo(&headers).await?;
-    let caller = state.auth.caller(&headers)?;
     Ok(Json(describe(&state, &caller).await?))
 }
 
@@ -230,7 +231,7 @@ pub async fn put_replayer(
     if !state.auth.same_origin(&headers) {
         return Err(ApiError::new(403, "change the replayer from the app"));
     }
-    let caller = state.auth.caller(&headers)?;
+    let caller = state.auth.admin(&headers).await?;
     if !can_change(&state, &caller, true).await {
         return Err(ApiError::new(
             404,

@@ -4,10 +4,8 @@ import { Link } from "react-router-dom";
 
 import { ChartCard, EmptyRange, LoadState, ReadTime, SelectionBar } from "../components/Dashboard.tsx";
 import { ConversationTable } from "../components/ConversationTable.tsx";
-import { ReplayerControls } from "../components/ReplayerControls.tsx";
 import { agentOf, agentsIn, hasCost, measures, modelOf, seriesBy, total, useActivity, type Activity } from "../data/activity.ts";
 import { conversationsUrl, loadConversations } from "../data/conversations.ts";
-import { isDemoProject } from "../data/projects.ts";
 import { useLoad } from "../data/load.ts";
 import type { Selection } from "../data/selection.ts";
 import { compact, usd } from "../format.ts";
@@ -27,7 +25,6 @@ export function OverviewPage() {
       <LoadState loaded={loaded} what="activity" />
       {activity && (activity.groups.length === 0 ? <EmptyRange what="agent activity" /> : <Dashboard activity={activity} />)}
       <LatestConversations selection={selection} />
-      {isDemoProject() && <ReplayerControls />}
     </Page>
   );
 }

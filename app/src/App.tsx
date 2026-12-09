@@ -4,6 +4,7 @@ import {
   LoadingScreen,
   Lockup,
   NavItem,
+  NavLabel,
   NavList,
   ScopeSwitcher,
   SplashScreen,
@@ -20,6 +21,7 @@ import { BuiltOnSpiralPage } from "./pages/BuiltOnSpiralPage.tsx";
 import { CallsPage } from "./pages/CallsPage.tsx";
 import { ConversationPage } from "./pages/ConversationPage.tsx";
 import { ConversationsPage } from "./pages/ConversationsPage.tsx";
+import { LoadGeneratorPage } from "./pages/LoadGeneratorPage.tsx";
 import { ModelsPage } from "./pages/ModelsPage.tsx";
 import { OverviewPage } from "./pages/OverviewPage.tsx";
 import { ToolsPage } from "./pages/ToolsPage.tsx";
@@ -43,11 +45,14 @@ export function App() {
       />
     );
   }
-  return <SignedIn user={state.user} organization={state.organization} />;
+  return <SignedIn user={state.user} organization={state.organization} isAdmin={state.isAdmin} />;
 }
 
-/** The app for a signed-in viewer, once it knows which Projects they can pick. */
-function SignedIn({ user, organization }: { user: string; organization: string }) {
+/**
+ * The app for a signed-in viewer, once it knows which Projects they can pick. Its administrators,
+ * members of the Organization that publishes it, also get the Admin pages.
+ */
+function SignedIn({ user, organization, isAdmin }: { user: string; organization: string; isAdmin: boolean }) {
   const projects = useProjects();
   useEffect(() => {
     void loadProjects();
@@ -80,15 +85,25 @@ function SignedIn({ user, organization }: { user: string; organization: string }
         />
       }
       navigation={
-        <NavList aria-label="Main">
-          <NavRow to="/overview" icon="chart-column">Overview</NavRow>
-          <NavRow to="/conversations" icon="list-ordered">Conversations</NavRow>
-          <NavRow to="/models" icon="compute">Models</NavRow>
-          <NavRow to="/tools" icon="queue">Tools</NavRow>
-          <NavRow to="/calls" icon="table">Calls</NavRow>
-          <NavRow to="/connect" icon="link">Connect an agent</NavRow>
-          <NavRow to="/built-on-spiral" icon="spiral-logo">Built on Spiral</NavRow>
-        </NavList>
+        <>
+          <NavList aria-label="Main">
+            <NavRow to="/overview" icon="chart-column">Overview</NavRow>
+            <NavRow to="/conversations" icon="list-ordered">Conversations</NavRow>
+            <NavRow to="/models" icon="compute">Models</NavRow>
+            <NavRow to="/tools" icon="queue">Tools</NavRow>
+            <NavRow to="/calls" icon="table">Calls</NavRow>
+            <NavRow to="/connect" icon="link">Connect an agent</NavRow>
+            <NavRow to="/built-on-spiral" icon="spiral-logo">Built on Spiral</NavRow>
+          </NavList>
+          {isAdmin && (
+            <>
+              <NavLabel>Admin</NavLabel>
+              <NavList aria-label="Admin">
+                <NavRow to="/admin/load-generator" icon="workload">Load generator</NavRow>
+              </NavList>
+            </>
+          )}
+        </>
       }
     >
       <Routes>
@@ -101,6 +116,7 @@ function SignedIn({ user, organization }: { user: string; organization: string }
         <Route path="/calls" element={<CallsPage />} />
         <Route path="/connect" element={<ConnectPage />} />
         <Route path="/built-on-spiral" element={<BuiltOnSpiralPage />} />
+        {isAdmin && <Route path="/admin/load-generator" element={<LoadGeneratorPage />} />}
         <Route path="*" element={<Navigate to="/overview" replace />} />
       </Routes>
     </AppShell>

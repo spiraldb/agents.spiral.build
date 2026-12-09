@@ -1,11 +1,11 @@
-import { Section } from "@spiraldb/appkit";
+import { Page } from "@spiraldb/appkit";
 import { Button, Field, Slider, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useState } from "react";
 
 import { pollLoop } from "../data/poll.ts";
+import { demoApi } from "../data/projects.ts";
 import { compact } from "../format.ts";
 import { ApiError, api } from "../spiral/session.ts";
-import { projectApi } from "../data/projects.ts";
 
 /** What `/api/replayer` reports. */
 interface Replayer {
@@ -42,12 +42,12 @@ function nearestStop(target: number): number {
 const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.round(rate)));
 
 /**
- * The demo's load generator: how many replayed sessions export to the demo at once, and the log
- * records the OTLP endpoint accepted from them. Users who can write the demo's `events` also get a
- * slider for the number of sessions, which applies at once (more sessions join part way through,
- * fewer end those that joined last), and a Start/Pause button.
+ * The demo's load generator, for the app's administrators: how many replayed sessions export to
+ * the demo at once, and the log records the OTLP endpoint accepted from them. Those who can write
+ * the demo's `events` also get a slider for the number of sessions, which applies at once (more
+ * sessions join part way through, fewer end those that joined last), and a Start/Pause button.
  */
-export function ReplayerControls() {
+export function LoadGeneratorPage() {
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
   /** The number the slider is on while it is dragged or saved. */
@@ -65,7 +65,7 @@ export function ReplayerControls() {
       pollLoop(
         async () => {
           try {
-            show(await api<Replayer>(projectApi("/replayer")));
+            show(await api<Replayer>(demoApi("/replayer")));
           } catch (e) {
             setError(message(e));
             throw e;
@@ -80,7 +80,7 @@ export function ReplayerControls() {
     async (body: Partial<Pick<Replayer, "running" | "activeSessions">>) => {
       setSaving(true);
       try {
-        show(await api<Replayer>(projectApi("/replayer"), { method: "PUT", body: JSON.stringify(body) }));
+        show(await api<Replayer>(demoApi("/replayer"), { method: "PUT", body: JSON.stringify(body) }));
       } catch (e) {
         setError(e instanceof ApiError && e.status === 404 ? "You cannot change the load generator." : message(e));
       } finally {
@@ -100,12 +100,12 @@ export function ReplayerControls() {
   );
 
   const description =
-    "Sessions from the public SWE-chat dataset, replayed as Claude Code and Codex sending their OpenTelemetry logs to this Project, as connected agents do.";
+    "Sessions from the public SWE-chat dataset, replayed as Claude Code and Codex sending their OpenTelemetry logs to the demo, as connected agents do.";
   if (!replayer) {
     return (
-      <Section title="Load generator" description={description}>
+      <Page layout="document" title="Load generator" description={description}>
         <p className="at-note">{error ? `The load generator is unavailable: ${error}` : "Reading the load generator…"}</p>
-      </Section>
+      </Page>
     );
   }
 
@@ -113,7 +113,8 @@ export function ReplayerControls() {
   const target = draft ?? replayer.activeSessions;
   const stop = nearestStop(target);
   return (
-    <Section
+    <Page
+      layout="document"
       title="Load generator"
       description={description}
       actions={<Status tone={replayer.running && replayer.active ? "live" : "idle"}>{state}</Status>}
@@ -163,6 +164,6 @@ export function ReplayerControls() {
         </div>
       )}
       {error && <p className="at-error">{error}</p>}
-    </Section>
+    </Page>
   );
 }

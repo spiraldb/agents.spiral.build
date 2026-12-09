@@ -82,14 +82,15 @@ holds most live sessions, so the time bound is what skips older files.
 **Controls.** `GET /replayer` returns the settings and status: running or stopped, how many
 sessions replay at once (`activeSessions`), whether a backend holds the replay, its last round,
 and the log records `/v1/logs` accepted from it per second over the last minute and the last 15
-minutes. `PUT /replayer` changes `running` and `activeSessions`, from 1 to 100,000. Anyone
-signed in sees the status; a change needs the user's own authority over the live table: the user
-must read `events` and hold `table:write` on its Project, as Spiral's permission check reports
-for that user. So that the check reports the
+minutes. `PUT /replayer` changes `running` and `activeSessions`, from 1 to 100,000. Both are for
+the app's administrators, users signed in to the Organization of the app's own installation
+(Spiral's); to anyone else they answer 404, like a missing route. A change also needs the user's
+own authority over the live table: the user must read `events` and hold `table:write` on its
+Project, as Spiral's permission check reports for that user. So that the check reports the
 user's real permission, sessions request `tables:write`; the backend uses the token only to read
-and check. Changes must come from the app's origin. The demo's Overview shows the load generator,
-and to those who may change it, a slider for how many sessions replay at once and a Start/Pause
-button.
+and check. Changes must come from the app's origin. Administrators find the load generator under
+Admin in the sidebar (the session reports `isAdmin`), and those who may change it get a slider
+for how many sessions replay at once and a Start/Pause button.
 
 **The replayer** runs as a background task of the backend. It reads the pool as the
 Application's installation, then connects the demo Project as a user connects theirs (a

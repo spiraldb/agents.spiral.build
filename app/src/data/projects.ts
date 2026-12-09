@@ -75,9 +75,11 @@ export function projectApi(path: string): string {
   return `/api/projects/${encodeURIComponent(id)}${path}`;
 }
 
-/** Whether the current Project is the replayed demo. */
-export function isDemoProject(): boolean {
-  return state.current?.isDemo ?? false;
+/** `path` in the demo's API, whichever Project the pages show. */
+export function demoApi(path: string): string {
+  const demo = state.projects.find((p) => p.isDemo);
+  if (!demo) throw new Error("The demo is not listed.");
+  return `/api/projects/${encodeURIComponent(demo.id)}${path}`;
 }
 
 export function useProjects(): ProjectsState {

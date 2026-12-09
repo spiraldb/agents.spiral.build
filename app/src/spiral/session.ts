@@ -8,9 +8,10 @@ import { useSyncExternalStore } from "react";
 export type SessionState =
   | { status: "restoring" }
   | { status: "signed-out"; error?: string }
-  | { status: "signed-in"; user: string; organization: string; project: string; accessExpiry: number };
+  | { status: "signed-in"; user: string; organization: string; project: string; accessExpiry: number; isAdmin: boolean };
 
-type SessionResponse = { user: string; organization: string; project: string; accessExpiry: number };
+/** `isAdmin`: the user signed in to the Organization that publishes Agents, which administers it. */
+type SessionResponse = { user: string; organization: string; project: string; accessExpiry: number; isAdmin: boolean };
 
 const RENEW_BEFORE_MS = 60_000;
 
