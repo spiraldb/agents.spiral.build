@@ -8,10 +8,26 @@ import { useSyncExternalStore } from "react";
 export type SessionState =
   | { status: "restoring" }
   | { status: "signed-out"; error?: string }
-  | { status: "signed-in"; user: string; organization: string; project: string; accessExpiry: number; isAdmin: boolean };
+  | ({ status: "signed-in"; accessExpiry: number } & Omit<SessionResponse, "accessExpiry">);
 
-/** `isAdmin`: the user signed in to the Organization that publishes Agents, which administers it. */
-type SessionResponse = { user: string; organization: string; project: string; accessExpiry: number; isAdmin: boolean };
+/**
+ * `user` and `organization` are IDs. The profile fields are present only when Spiral has them:
+ * `name`, `email` and `picture` from the user's claims, and the Organization's display name and
+ * uploaded avatar. `isAdmin`: the user signed in to the Organization that publishes Agents, which
+ * administers it.
+ */
+type SessionResponse = {
+  user: string;
+  organization: string;
+  name?: string;
+  email?: string;
+  picture?: string;
+  organizationName?: string;
+  organizationAvatarUrl?: string;
+  project: string;
+  accessExpiry: number;
+  isAdmin: boolean;
+};
 
 const RENEW_BEFORE_MS = 60_000;
 
@@ -55,20 +71,6 @@ class Session {
     this.set({ status: "signed-in", ...body, accessExpiry: body.accessExpiry * 1000 });
     const renewIn = Math.max(5_000, body.accessExpiry * 1000 - Date.now() - RENEW_BEFORE_MS);
     this.timer = setTimeout(() => void this.restore(), renewIn);
-  }
-
-  /** Start sign-in: the backend redirects to Spiral and back to `returnTo`. */
-  signIn(returnTo = window.location.pathname): void {
-    const form = document.createElement("form");
-    form.method = "POST";
-    form.action = "/oauth/cookie/login";
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = "return_to";
-    input.value = returnTo;
-    form.append(input);
-    document.body.append(form);
-    form.submit();
   }
 
   async signOut(): Promise<void> {
