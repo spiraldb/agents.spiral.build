@@ -9,9 +9,9 @@ use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod, Runtime};
+use deadpool_postgres::{Manager, ManagerConfig, Pool, PoolError, RecyclingMethod, Runtime};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_postgres::types::ToSql;
@@ -40,6 +40,9 @@ const LEASE_RETRY: Duration = Duration::from_secs(5);
 /// How long opening a connection may take; a database that accepts a socket but never answers
 /// fails instead of hanging the caller.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a pooled connection may go unused before it is closed. Every backend instance keeps
+/// a pool, and the database takes few connections in all (25 at Cloud SQL's smallest tier).
+const IDLE_CONNECTION: Duration = Duration::from_secs(60);
 
 /// `apply` the committed migrations a database lacks, or `verify` that it has exactly them.
 pub async fn migrate(client: &Client, mode: Migrations) -> Result<()> {
@@ -199,10 +202,21 @@ impl Store {
     }
 
     async fn client(&self) -> Result<deadpool_postgres::Object> {
-        self.pool
-            .get()
-            .await
-            .map_err(|error| anyhow!("database connection: {error}"))
+        self.pool.get().await.map_err(|error| match error {
+            // PostgreSQL's message, such as that it has no connection slot left, is the cause.
+            PoolError::Backend(error) => Error::new(error).context("database connection"),
+            error => anyhow!("database connection: {error}"),
+        })
+    }
+
+    /// Closes the pool's connections that went unused for `IDLE_CONNECTION`, every
+    /// `IDLE_CONNECTION`, for as long as the process runs.
+    pub async fn close_idle_connections(self) {
+        loop {
+            tokio::time::sleep(IDLE_CONNECTION).await;
+            self.pool
+                .retain(|_, metrics| metrics.last_used() < IDLE_CONNECTION);
+        }
     }
 
     pub async fn migrate(&self, mode: Migrations) -> Result<()> {

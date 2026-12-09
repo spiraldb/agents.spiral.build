@@ -100,10 +100,12 @@ pub struct Tenants {
     keys: Mutex<HashMap<[u8; 32], KeyLookup>>,
 }
 
-/// A lookup of a key by its hash: the Project it names, if any, and when.
+/// A lookup of a key by its hash, started at `at`: the Project it names, if any, once the first
+/// request to miss it has asked the database. The requests that miss it meanwhile wait for that
+/// answer, so a key's lookup takes one connection however many exports carry it.
 struct KeyLookup {
     at: Instant,
-    tenant: Option<Tenant>,
+    tenant: Arc<OnceCell<Option<Tenant>>>,
 }
 
 /// An accepted export's rows, waiting for the batch that stores them; `stored` says whether it
@@ -199,31 +201,33 @@ impl Tenants {
             .filter(|key| key.starts_with(KEY_PREFIX))
             .ok_or_else(unauthorized)?;
         let hash: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-        let kept = self
-            .keys
-            .lock()
-            .get(&hash)
-            .filter(|lookup| lookup.at.elapsed() < KEY_TTL)
-            .map(|lookup| lookup.tenant.clone());
-        let tenant = match kept {
-            Some(tenant) => tenant,
-            None => {
-                let found = store.ingest_key(&hash).await.map_err(ApiError::internal)?;
-                let mut keys = self.keys.lock();
-                if keys.len() >= KEPT_KEY_LOOKUPS {
-                    keys.retain(|_, lookup| lookup.at.elapsed() < KEY_TTL);
-                }
-                if keys.len() < KEPT_KEY_LOOKUPS {
-                    let lookup = KeyLookup {
-                        at: Instant::now(),
-                        tenant: found.clone(),
-                    };
-                    keys.insert(hash, lookup);
-                }
-                found
-            }
-        };
-        tenant.ok_or_else(unauthorized)
+        self.key_lookup(hash)
+            .get_or_try_init(|| store.ingest_key(&hash))
+            .await
+            .map_err(ApiError::internal)?
+            .clone()
+            .ok_or_else(unauthorized)
+    }
+
+    /// The lookup of the key hashed `hash` that serves a request: the kept one while it is fresh,
+    /// otherwise a new one, kept if there is room.
+    fn key_lookup(&self, hash: [u8; 32]) -> Arc<OnceCell<Option<Tenant>>> {
+        let mut keys = self.keys.lock();
+        if let Some(lookup) = keys.get(&hash).filter(|l| l.at.elapsed() < KEY_TTL) {
+            return Arc::clone(&lookup.tenant);
+        }
+        let tenant = Arc::new(OnceCell::new());
+        if keys.len() >= KEPT_KEY_LOOKUPS {
+            keys.retain(|_, lookup| lookup.at.elapsed() < KEY_TTL);
+        }
+        if keys.len() < KEPT_KEY_LOOKUPS {
+            let lookup = KeyLookup {
+                at: Instant::now(),
+                tenant: Arc::clone(&tenant),
+            };
+            keys.insert(hash, lookup);
+        }
+        tenant
     }
 
     /// The writer of `tenant`'s exports, started on its first.
@@ -684,5 +688,18 @@ pub async fn maintain(tenants: Arc<Tenants>, store: Store, config: Arc<Config>) 
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_that_miss_a_key_together_share_its_lookup() {
+        let tenants = Tenants::default();
+        let first = tenants.key_lookup([1; 32]);
+        assert!(Arc::ptr_eq(&first, &tenants.key_lookup([1; 32])));
+        assert!(!Arc::ptr_eq(&first, &tenants.key_lookup([2; 32])));
     }
 }

@@ -8,6 +8,10 @@ metadata:
   name: agent-traces
   annotations:
     run.googleapis.com/ingress: all
+    # Each instance's backend may hold four PostgreSQL connections, and a db-f1-micro takes 25
+    # with the replayer's and a release's candidate among them. Set for the service, it bounds
+    # the revision serving traffic too, and changes without a new revision.
+    run.googleapis.com/maxScale: "3"
 spec:
   template:
     metadata:
@@ -16,13 +20,12 @@ spec:
         # requests: the backend asks for tenant tables' maintenance on a timer.
         autoscaling.knative.dev/minScale: "1"
         run.googleapis.com/cpu-throttling: "false"
-        autoscaling.knative.dev/maxScale: "6"
         run.googleapis.com/container-dependencies: '{"web":["backend"]}'
         run.googleapis.com/cloudsql-instances: <PROJECT>:<REGION>:<INSTANCE>
     spec:
       serviceAccountName: <RUNTIME_SERVICE_ACCOUNT>
       # An OTLP export waits up to half a second for others to its Project, then for the write:
-      # the replay's 5,000 sessions keep several hundred such requests open at once.
+      # the replay's 5,000 sessions keep about 200 such requests open at once.
       containerConcurrency: 400
       timeoutSeconds: 300
       containers:

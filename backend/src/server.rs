@@ -213,6 +213,7 @@ pub async fn serve(config: Config) -> Result<()> {
         .migrate(config.migrations)
         .await
         .context("database migrations")?;
+    tokio::spawn(store.clone().close_idle_connections());
     let config = Arc::new(config);
     let state = AppState {
         auth: Arc::new(Auth::new(&config)?),
