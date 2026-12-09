@@ -8,10 +8,29 @@ import { useSyncExternalStore } from "react";
 export type SessionState =
   | { status: "restoring" }
   | { status: "signed-out"; error?: string }
-  | { status: "signed-in"; user: string; organization: string; project: string; accessExpiry: number; isAdmin: boolean };
+  | ({ status: "signed-in"; accessExpiry: number } & Omit<SessionResponse, "accessExpiry">);
 
-/** `isAdmin`: the user signed in to the Organization that publishes Agents, which administers it. */
-type SessionResponse = { user: string; organization: string; project: string; accessExpiry: number; isAdmin: boolean };
+/**
+ * `user` and `organization` are IDs. The profile fields are present only when Spiral has them:
+ * `name`, `email` and `picture` from the user's claims, and the Organization's display name and
+ * uploaded avatar. `isAdmin`: the user signed in to the Organization that publishes Agents, which
+ * administers it.
+ */
+type SessionResponse = {
+  user: string;
+  organization: string;
+  name?: string;
+  email?: string;
+  picture?: string;
+  organizationName?: string;
+  organizationAvatarUrl?: string;
+  project: string;
+  accessExpiry: number;
+  isAdmin: boolean;
+};
+
+/** What Spiral asks while signing in: `select_account` chooses the Organization again. */
+export type SignInPrompt = "consent" | "select_account";
 
 const RENEW_BEFORE_MS = 60_000;
 
@@ -58,7 +77,7 @@ class Session {
   }
 
   /** Start sign-in: the backend redirects to Spiral and back to `returnTo`. */
-  signIn(returnTo = window.location.pathname): void {
+  signIn(returnTo = window.location.pathname, prompt?: SignInPrompt): void {
     const form = document.createElement("form");
     form.method = "POST";
     form.action = "/oauth/cookie/login";
@@ -67,6 +86,13 @@ class Session {
     input.name = "return_to";
     input.value = returnTo;
     form.append(input);
+    if (prompt) {
+      const asked = document.createElement("input");
+      asked.type = "hidden";
+      asked.name = "prompt";
+      asked.value = prompt;
+      form.append(asked);
+    }
     document.body.append(form);
     form.submit();
   }

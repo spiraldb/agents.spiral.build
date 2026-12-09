@@ -32,6 +32,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use spiral::Client;
 use spiral::resources::applications::InstallationStatus;
+use spiral::resources::organization::OrganizationDetails;
 use tokio::sync::OnceCell;
 
 use crate::config::Config;
@@ -142,6 +143,33 @@ pub struct Caller {
     pub token: String,
     /// When the access token expires, in seconds since the epoch.
     pub expires: i64,
+}
+
+/// Who a token signs in, and what the account menu shows of them: the claims `name`, `email`
+/// and `picture`, and the Organization's `organizationName` and `organizationAvatarUrl`, each
+/// present only when Spiral has it.
+struct SignedIn {
+    user: String,
+    organization: String,
+    profile: Map<String, Value>,
+}
+
+/// The session's description for the page: who is signed in, with their profile.
+fn described(session: &Map<String, Value>) -> Map<String, Value> {
+    let mut found = session
+        .get("profile")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    found.insert(
+        "user".to_owned(),
+        session.get("user").cloned().unwrap_or(Value::Null),
+    );
+    found.insert(
+        "organization".to_owned(),
+        session.get("organization").cloned().unwrap_or(Value::Null),
+    );
+    found
 }
 
 /// The cookies a request carries, by name.
@@ -346,8 +374,8 @@ impl Auth {
     }
 
     /// The user and Organization a token signs in, once it has this Application's active
-    /// installation in that Organization.
-    async fn verify(&self, token: &str) -> Result<(String, String), ApiError> {
+    /// installation in that Organization, with what the account menu shows of them.
+    async fn verify(&self, token: &str) -> Result<SignedIn, ApiError> {
         let organization = self.active_installation(token).await?;
         let endpoint = self.endpoint("userinfo_endpoint").await?.ok_or_else(|| {
             ApiError::internal(anyhow!("the auth server names no userinfo endpoint"))
@@ -370,7 +398,47 @@ impl Auth {
             Some(Value::Number(sub)) if sub.as_f64() != Some(0.0) => sub.to_string(),
             _ => return Err(named()),
         };
-        Ok((user, organization))
+        let mut profile = Map::new();
+        for claim in ["name", "email", "picture"] {
+            if let Some(Value::String(value)) = userinfo.get(claim) {
+                profile.insert(claim.to_owned(), json!(value));
+            }
+        }
+        if let Some(found) = self.organization_profile(token, &organization).await {
+            if let Some(name) = found.name {
+                profile.insert("organizationName".to_owned(), json!(name));
+            }
+            if let Some(avatar) = found.avatar_url {
+                profile.insert("organizationAvatarUrl".to_owned(), json!(avatar));
+            }
+        }
+        Ok(SignedIn {
+            user,
+            organization,
+            profile,
+        })
+    }
+
+    /// The Organization's display name and avatar. The menu falls back to the Organization's
+    /// derived default when the read fails, so a failure only logs.
+    async fn organization_profile(
+        &self,
+        token: &str,
+        organization: &str,
+    ) -> Option<OrganizationDetails> {
+        let client = Client::builder()
+            .api_url(&self.config.platform.api_url)
+            .auth_url(&self.config.platform.auth_url)
+            .bearer_token(token)
+            .build()
+            .map_err(|error| log!("reading the Organization failed: {error}"))
+            .ok()?;
+        client
+            .organization()
+            .read_organization(organization.to_owned())
+            .await
+            .map_err(|error| log!("reading the Organization failed: {error}"))
+            .ok()
     }
 
     /// Seal a token response into the session's cookies; return the session's description.
@@ -417,13 +485,11 @@ impl Auth {
                 false,
             );
         }
-        json!({
-            "user": session.get("user"),
-            "organization": session.get("organization"),
-            "project": self.config.platform.project,
-            "accessExpiry": access_expiry,
-            "sessionExpiry": session_expiry,
-        })
+        let mut description = described(session);
+        description.insert("project".to_owned(), json!(self.config.platform.project));
+        description.insert("accessExpiry".to_owned(), json!(access_expiry));
+        description.insert("sessionExpiry".to_owned(), json!(session_expiry));
+        Value::Object(description)
     }
 
     /// The signed-in user of a request, with a current access token, or 401.
@@ -639,8 +705,10 @@ pub async fn login(
     for resource in &resources {
         params.append_pair("resource", resource);
     }
-    if form.prompt == "consent" {
-        params.append_pair("prompt", "consent");
+    // `select_account` asks Spiral to choose the Organization again: the menu's Switch
+    // organization.
+    if matches!(form.prompt.as_str(), "consent" | "select_account") {
+        params.append_pair("prompt", &form.prompt);
     }
     let query = params.finish();
     let mut cookies = HeaderMap::new();
@@ -724,11 +792,11 @@ pub async fn callback(
             .as_str()
             .unwrap_or_default()
             .to_owned();
-        let (user, organization) = auth.verify(&token).await?;
-        Ok::<_, ApiError>((issued, user, organization))
+        let signed_in = auth.verify(&token).await?;
+        Ok::<_, ApiError>((issued, signed_in))
     }
     .await;
-    let (issued, user, organization) = match signed_in {
+    let (issued, signed_in) = match signed_in {
         Ok(signed_in) => signed_in,
         Err(error) if error.status != StatusCode::INTERNAL_SERVER_ERROR => {
             log!("sign-in failed: {}", error.detail);
@@ -749,8 +817,9 @@ pub async fn callback(
         "marker".to_owned(),
         json!(uuid::Uuid::new_v4().simple().to_string()),
     );
-    session.insert("user".to_owned(), json!(user));
-    session.insert("organization".to_owned(), json!(organization));
+    session.insert("user".to_owned(), json!(signed_in.user));
+    session.insert("organization".to_owned(), json!(signed_in.organization));
+    session.insert("profile".to_owned(), Value::Object(signed_in.profile));
     session.insert("exp".to_owned(), json!(now_seconds() + lifetime));
     let mut headers = HeaderMap::new();
     auth.signed_in(&mut headers, &issued, &session);
@@ -781,15 +850,12 @@ pub async fn session(
         access.get("marker") == session.get("marker")
             && int_of(access, "exp") as f64 - ACCESS_MARGIN > now()
     }) {
-        return Ok(axum::Json(json!({
-            "user": session.get("user"),
-            "organization": session.get("organization"),
-            "project": auth.config.platform.project,
-            "accessExpiry": int_of(&access, "exp"),
-            "sessionExpiry": int_of(&session, "exp"),
-            "isAdmin": is_admin,
-        }))
-        .into_response());
+        let mut description = described(&session);
+        description.insert("project".to_owned(), json!(auth.config.platform.project));
+        description.insert("accessExpiry".to_owned(), json!(int_of(&access, "exp")));
+        description.insert("sessionExpiry".to_owned(), json!(int_of(&session, "exp")));
+        description.insert("isAdmin".to_owned(), json!(is_admin));
+        return Ok(axum::Json(Value::Object(description)).into_response());
     }
     let grant = auth
         .sealer
@@ -805,12 +871,16 @@ pub async fn session(
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    let (user, organization) = auth.verify(&token).await?;
-    if Some(user.as_str()) != session.get("user").and_then(Value::as_str)
-        || Some(organization.as_str()) != session.get("organization").and_then(Value::as_str)
+    let signed_in = auth.verify(&token).await?;
+    if Some(signed_in.user.as_str()) != session.get("user").and_then(Value::as_str)
+        || Some(signed_in.organization.as_str())
+            != session.get("organization").and_then(Value::as_str)
     {
         return Err(ApiError::new(401, "the account changed; sign in again"));
     }
+    // Renewing picks up a changed name, picture or Organization avatar.
+    let mut session = session;
+    session.insert("profile".to_owned(), Value::Object(signed_in.profile));
     issued
         .entry("refresh_token")
         .or_insert_with(|| json!(refresh));

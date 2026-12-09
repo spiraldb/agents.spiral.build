@@ -25,7 +25,7 @@ import { LoadGeneratorPage } from "./pages/LoadGeneratorPage.tsx";
 import { ModelsPage } from "./pages/ModelsPage.tsx";
 import { OverviewPage } from "./pages/OverviewPage.tsx";
 import { ToolsPage } from "./pages/ToolsPage.tsx";
-import { session, useSession } from "./spiral/session.ts";
+import { session, useSession, type SessionState } from "./spiral/session.ts";
 
 const PRODUCT = "Agents";
 const SIDEBAR_STORAGE_KEY = "agent-traces.sidebar";
@@ -45,14 +45,15 @@ export function App() {
       />
     );
   }
-  return <SignedIn user={state.user} organization={state.organization} isAdmin={state.isAdmin} />;
+  return <SignedIn account={state} />;
 }
 
 /**
  * The app for a signed-in viewer, once it knows which Projects they can pick. Its administrators,
  * members of the Organization that publishes it, also get the Admin pages.
  */
-function SignedIn({ user, organization, isAdmin }: { user: string; organization: string; isAdmin: boolean }) {
+function SignedIn({ account }: { account: Extract<SessionState, { status: "signed-in" }> }) {
+  const { isAdmin } = account;
   const projects = useProjects();
   useEffect(() => {
     void loadProjects();
@@ -79,8 +80,12 @@ function SignedIn({ user, organization, isAdmin }: { user: string; organization:
       topbar={<ProjectSwitcher />}
       actions={
         <AccountMenu
-          name={user}
-          details={<span>{organization}</span>}
+          name={account.name ?? account.email ?? "Signed in"}
+          details={account.name && account.email ? <span>{account.email}</span> : undefined}
+          userId={account.user}
+          picture={account.picture}
+          organization={{ id: account.organization, name: account.organizationName, avatarUrl: account.organizationAvatarUrl }}
+          onSwitchOrganization={() => session.signIn(window.location.pathname, "select_account")}
           onSignOut={() => void session.signOut()}
         />
       }
