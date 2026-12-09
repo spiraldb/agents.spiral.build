@@ -1,9 +1,10 @@
 # Deploy Agents to Cloud Run
 
 One Cloud Run service runs two containers: `web` (nginx, port 8080, the ingress) serves the built
-app and forwards `/api/` and `/oauth/` to `backend` (port 8081), a sidecar that signs users in,
-serves the app's reads, stores state in Cloud SQL for PostgreSQL and runs the replayer. Spiral
-owns sign-in, the Application, its installation and the Tables.
+app and forwards `/api/`, `/oauth/` and `/v1/` to `backend` (port 8081), a sidecar that signs
+users in, serves the app's reads, takes agents' OpenTelemetry exports and stores state in Cloud
+SQL for PostgreSQL. A second service, `<service>-replayer`, runs the same backend image as the
+replayer alone. Spiral owns sign-in, the Application, its installation and the Tables.
 
 Every step below is for an operator.
 
@@ -31,8 +32,8 @@ Every step below is for an operator.
    checkout without a local stack's `data/`: it writes `data/backend.env` and reuses an existing
    `data/app-key.json`. Keep the key only long enough to store it in Secret Manager.
 
-   `setup` creates `events`, its rollups `activity_by_second` and `session_updates`, and
-   each one's fold and maintenance Automations; rerun it to add what an older setup lacks. Spiral runs an
+   `setup` creates `events` and its fold and maintenance Automations; rerun it to add what an
+   older setup lacks. Spiral runs an
    Automation as the user or workload that created it, so `setup` acts with a user's access token
    rather than as the installation. The token must be one `auth.spiraldb.com` issued, which the
    current SDK's `spiral login` obtains: `setup` reads tables through ScanDAL, whose credential
@@ -68,7 +69,8 @@ Every step below is for an operator.
    Make both public (`allUsers` as Cloud Run Invoker): the app enforces Spiral sign-in and
    authorization, and the replayer's service answers only `/api/readiness`, which a release
    probes. The replayer's template disables CPU throttling and keeps one instance: it works
-   between requests. Check `/api/readiness`, sign in, and start the replayer from the Live page.
+   between requests. Check `/api/readiness`, sign in, and start the replayer from the demo's
+   Overview.
 5. **DNS.** Map `agents.spiral.build` to the service (a Cloud Run domain mapping or a load
    balancer) and wait for its certificate. The origin must equal `AGENT_TRACES_PUBLIC_ORIGIN` and
    the Application's registered callback exactly. The app's former hostname,
@@ -120,5 +122,5 @@ the tag, so the old revision scales to zero.
 It then releases `<GCP_CLOUD_RUN_SERVICE>-replayer` the same way, after its own preflight, with the
 backend image alone,
 probing its `/api/readiness`. Once its old revision scales to zero and gives up the PostgreSQL
-lease, the new revision's replayer, which waited for it, takes over and resumes after the last
-batch. Without that service, the app's service runs the replayer, as before the split.
+lease, the new revision's replayer, which waited for it, takes over and starts a new run of the
+replay. Without that service, the app's service runs the replayer, as before the split.

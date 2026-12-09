@@ -911,15 +911,14 @@ mod tests {
                 },
                 origin: url.clone(),
                 resource: url.clone(),
-                scandal_audience: url,
+                scandal_audience: url.clone(),
                 cookie_key: vec![7; 64],
                 database_url: "postgres://localhost/unused".to_owned(),
                 migrations: Migrations::Verify,
                 bind: "127.0.0.1:0".to_owned(),
                 run_replayer: false,
                 serve_app: true,
-                interval_seconds: 10.0,
-                max_batch_rows: 100,
+                otlp_endpoint: format!("{url}/v1/logs"),
             };
             let auth = Arc::new(Auth::new(&config).unwrap());
             let mut headers = HeaderMap::new();
@@ -956,10 +955,6 @@ mod tests {
                 auth: Arc::clone(&self.auth),
                 store: crate::db::Store::new(&self.auth.config.database_url).unwrap(),
                 decisions: Arc::default(),
-                snapshot: Arc::default(),
-                insight_counts: Arc::default(),
-                followed: Arc::default(),
-                embedder: Arc::new(crate::similar::Embedder::from_env().unwrap()),
                 tenants: Arc::default(),
             }
         }
@@ -974,15 +969,6 @@ mod tests {
             id: "shared-demo".to_owned(),
             is_demo: true,
         };
-        let Json(cached) = crate::followed::followed(
-            State(state.clone()),
-            demo(),
-            fixture.headers.clone(),
-            Query(HashMap::new()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(cached["ids"], json!([]));
         let mut headers = fixture.headers.clone();
         headers.insert(
             ORIGIN,
@@ -1003,7 +989,8 @@ mod tests {
                 .err()
                 .unwrap();
         assert_eq!(denied.status, StatusCode::NOT_FOUND);
-        assert!(fixture.platform.lock().tokens.len() >= 3);
+        // The replayer change and the private read each ask the platform, as the viewer.
+        assert!(fixture.platform.lock().tokens.len() >= 2);
         assert!(
             fixture
                 .platform

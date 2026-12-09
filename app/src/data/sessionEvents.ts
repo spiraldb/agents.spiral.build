@@ -1,6 +1,3 @@
-import { api } from "../spiral/session.ts";
-import { projectApi } from "./projects.ts";
-
 export interface TraceEvent {
   seq: number;
   /** When the agent says the event happened; harness bookkeeping rows often have none. */
@@ -23,8 +20,6 @@ export interface TraceEvent {
   toolOutput?: string;
 }
 
-type Columns = Record<string, unknown[]>;
-
 /** A session's whole outcome, from the span SWE-chat writes when it ends. */
 export interface SessionOutcome {
   endedAt: number | null;
@@ -45,40 +40,6 @@ export interface SessionOutcome {
   openItems: string[];
   /** The session's transcript on Hugging Face. */
   source: string | null;
-}
-
-const text = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
-
-/**
- * A session's events in `events`, those after row ID `after` when it is given, and the
- * newest row ID read. The backend finds them by session ID, from the session's first event on.
- */
-export async function loadSessionEvents(
-  sessionId: string,
-  after: number | undefined,
-  signal?: AbortSignal,
-): Promise<{ events: TraceEvent[]; through: number | undefined; outcome?: SessionOutcome }> {
-  const query = after === undefined ? "" : `?after=${after}`;
-  const result = await api<{ events: Columns; through: number | null; outcome: SessionOutcome | null }>(
-    projectApi(`/sessions/${encodeURIComponent(sessionId)}/events${query}`),
-    { signal },
-  );
-  const c = result.events;
-  const events: TraceEvent[] = (c.sequence ?? []).map((seq, i) => ({
-    seq: typeof seq === "number" ? seq : 0,
-    at: typeof c.event_time[i] === "number" ? (c.event_time[i] as number) : undefined,
-    kind: text(c.kind[i]) ?? "other",
-    eventName: text(c.event_name[i]),
-    toolName: text(c.tool_name[i]),
-    toolCallId: text(c.tool_call_id[i]),
-    toolFailed: typeof c.tool_failed[i] === "boolean" ? (c.tool_failed[i] as boolean) : undefined,
-    model: text(c.model[i]),
-    prompt: text(c.prompt_text[i]),
-    response: text(c.response_text[i]),
-    toolInput: text(c.tool_input[i]),
-    toolOutput: text(c.tool_output[i]),
-  }));
-  return { events, through: result.through ?? after, outcome: result.outcome ?? undefined };
 }
 
 /** The session of the subagent a `Task` call started, in session `sessionId`. */

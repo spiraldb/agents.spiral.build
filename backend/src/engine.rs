@@ -1,38 +1,34 @@
-//! The replay: SWE-chat as a live stream of coding-agent sessions, as many at once as asked for.
+//! The replay: SWE-chat as a live fleet of coding agents, as many sessions at once as asked for,
+//! each exporting its OpenTelemetry logs as the agent does (see `clients`).
 //!
 //! `replay_pool` holds SWE-chat sessions of similar size and length, every timestamp the time
-//! since its session's first event (see `build_pool.py`). The replay reads it into memory once and
-//! plays it with players: while the replay runs `n` players, players `0..n` each play one pool
-//! session after another, back to back, at their original pace. Which sessions a player plays, and
-//! how far into the first it joins, follow from a hash of the player and the group it joined with,
-//! so players that join together play different sessions from random points of them, and the
-//! replay carries the steady load of `n` sessions from its first batch. A smaller count stops the
-//! players that joined last at once; a larger one adds a group that joins then.
+//! since its session's first event (see `build_pool.py`). The replay reads it once, turns each
+//! session into the exports its agent sends, and plays them with players: while the replay runs
+//! `n` players, players `0..n` each play one pool session after another, back to back, at their
+//! original pace. Which sessions a player plays, and how far into the first it joins, follow from
+//! a hash of the run, the player and the group it joined with, so players that join together play
+//! different sessions from random points of them, and the replay carries the steady load of `n`
+//! sessions from the start. A smaller count stops the players that joined last at once; a larger
+//! one adds a group that joins then.
 //!
-//! Each session a player plays is a new session: its IDs get a `~p<player>g<group>k<turn>` suffix,
-//! `replay_pass` holds the turn and `source_session_id` the pool session's own ID. `observed_time`
-//! is when the row arrives.
-//!
-//! A batch holds the rows the players reach in a stretch of wall time `(emitted_before, until]`.
-//! Its state (which players play since when, and `until`) is what a restart resumes from: which
-//! rows the replay emitted follows from it and the pool alone.
+//! Each session a player plays is a new session: its IDs get a `~<run>p<player>g<group>k<turn>`
+//! suffix, where the run is new each time the replay starts, so no two runs share a session.
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use arrow_array::{
-    Array, ArrayRef, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
-};
+use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_cast::cast;
-use arrow_schema::{DataType, Field, Schema, TimeUnit};
-use arrow_select::interleave::interleave_record_batch;
-use serde::{Deserialize, Serialize};
+use arrow_schema::{DataType, Field, Schema};
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use rand::Rng as _;
 use serde_json::{Map, Value};
 use spiral::{Client, ScanOptions, Table};
+use std::sync::Arc;
 
-use crate::arrow_util::{batch_bytes, cast_to, column, i64_values, read_batches, strings, without};
+use crate::arrow_util::{cast_to, column, i64_values, read_batches, strings, without};
+use crate::clients::{Export, Process, SessionExports, exports_of, gather};
 use crate::events::from_observations;
 use crate::platform::{BRANCH, POOL};
 use crate::subagents::{Children, Spawns, as_child_sessions};
@@ -40,95 +36,13 @@ use crate::subagents::{Children, Spawns, as_child_sessions};
 const ROW_ID: &str = "_row_id";
 /// The pool session a row belongs to, numbered from 0.
 const POOL_SESSION: &str = "pool_session";
-/// Columns that identify a session's rows; each session a player plays gives them new values.
-const ID_COLUMNS: [&str; 7] = [
-    "id",
-    "trace_id",
-    "span_id",
-    "parent_span_id",
-    "session_id",
-    "parent_session_id",
-    "correlation_id",
-];
-const TIME_COLUMNS: [&str; 4] = [
-    "start_time",
-    "end_time",
-    "completion_start_time",
-    "observed_time",
-];
-/// A batch stops this long before the interval boundary it reaches, so that a row placed exactly
-/// on it is never emitted by a clock that has barely passed it.
-const DUE_MARGIN_NS: i64 = 1_000_000;
-/// What a batch aims to hold, by the pool's average row: as much as a segment safely takes, since
-/// each ingest has a fixed cost. Batches of as many rows vary by about an eighth around it.
-const BATCH_BYTES: usize = 100 << 20;
-/// The most a batch may hold; a batch of larger rows narrows until it fits. As `events` its rows
-/// take about 60% of these bytes, within the 128 MiB ScanDAL takes in one segment.
-const SEGMENT_BYTES: usize = 120 << 20;
 /// What the scans that read the pool buffer ahead of the batch they deliver, not the SDK's
 /// default gibibyte.
 const READ_AHEAD_BYTES: u64 = 64 << 20;
-/// The shortest a pool session lasts for its player, which starts its next session as it ends.
-const MIN_SESSION_NS: i64 = 1_000_000_000;
 /// Salts the hash that places a player in its first session.
 const ENTRY_SALT: u64 = 0x5EED_0FE2_7E00_0000;
-
-/// The replay's state after a batch: what a restart resumes from. It is stored as JSON in
-/// `replayer_batches.state`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ReplayState {
-    pub batch_seq: i64,
-    pub taken_at: i64,
-    /// Every row the players reach by this wall time has been emitted, and none after it.
-    pub emitted_before: i64,
-    /// The players, in the groups they joined in; empty in the states of the replays before the
-    /// pool, which a new replay continues after.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub players: Vec<PlayerGroup>,
-    /// The number the next group of players takes.
-    #[serde(default)]
-    pub next_group: u64,
-    /// How far folds had reached when the batch was taken.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fold: Option<FoldStatus>,
-}
-
-/// `count` players that joined the replay together at wall time `since`. `group` numbers the
-/// groups in the order they joined, so that a player's sessions differ from those of the player of
-/// that number before it.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct PlayerGroup {
-    pub count: u32,
-    pub since: i64,
-    pub group: u64,
-}
-
-/// How far folds have reached: the newest batch in `events`, and the batches ingested
-/// after it, which wait for a fold.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct FoldStatus {
-    pub batch: Option<i64>,
-    /// A row ID the watcher saw in the table: rows that later folds append follow it.
-    pub row: Option<u64>,
-    pub waiting: i64,
-    /// How long the oldest waiting batch has waited.
-    pub lag_ms: i64,
-    pub measured_at_ms: i64,
-}
-
-/// Where the last batch's time went, and how far the replay trails the clock after it.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct BatchTimings {
-    /// Finding the rows the players reach.
-    pub gather: Duration,
-    /// Turning them into the live table's rows.
-    pub shape: Duration,
-    pub bytes: usize,
-    pub players: u32,
-    /// How far behind the last interval boundary the batch ends: rows due that it left for the
-    /// next batch.
-    pub behind: Duration,
-}
+/// How many base-36 digits of the run's salt name it in session IDs.
+const RUN_DIGITS: usize = 5;
 
 pub fn now_ns() -> i64 {
     SystemTime::now()
@@ -137,22 +51,27 @@ pub fn now_ns() -> i64 {
         .unwrap_or_default()
 }
 
-/// `replay_pool` in memory: its rows as the scan returned them, and each session's rows in
-/// the order they arrive.
-struct Pool {
-    batches: Vec<RecordBatch>,
-    sessions: Vec<PoolSession>,
-    /// The bytes a row takes, on average.
-    row_bytes: usize,
+/// `count` players that joined the replay together at wall time `since`. `group` numbers the
+/// groups in the order they joined, so that a player's sessions differ from those of the player of
+/// that number before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PlayerGroup {
+    count: u32,
+    since: i64,
+    group: u64,
 }
 
-struct PoolSession {
-    /// Its rows, as (batch, row) of the pool's batches.
-    rows: Vec<(usize, usize)>,
-    /// When each row arrives, since the session's first event.
-    observed: Vec<i64>,
-    /// How long the session lasts: its player starts the next one when it ends.
-    length_ns: i64,
+/// The pool's sessions as their agents export them.
+struct Pool {
+    sessions: Vec<SessionExports>,
+}
+
+/// What the pool holds, and the exports a playing session sends per second on average.
+pub struct PoolSize {
+    pub sessions: usize,
+    pub exports: usize,
+    pub records: usize,
+    pub exports_per_session_second: f64,
 }
 
 /// One session a player plays: its `turn`th since the player joined, and the wall time of its first
@@ -165,59 +84,28 @@ struct Turn {
 }
 
 impl Pool {
-    /// The pool of `batches`, which hold `POOL_SESSION`, `observed_time` and the row ID.
-    fn new(read: Vec<RecordBatch>) -> Result<Self> {
-        let Some(first) = read.first() else {
-            bail!("{POOL} is empty; build it with backend/build_pool.py");
-        };
-        let schema = without(&without(first, ROW_ID)?, POOL_SESSION)?.schema();
-        // Each session's rows as (observed, row ID, batch, row): row IDs order rows that arrive
-        // at once as the table stores them.
-        let mut rows: Vec<Vec<(i64, i64, usize, usize)>> = Vec::new();
-        let mut batches = Vec::with_capacity(read.len());
-        for (index, batch) in read.into_iter().enumerate() {
-            let sessions = i64_values(column(&batch, POOL_SESSION)?.as_ref())?;
-            let observed = i64_values(column(&batch, "observed_time")?.as_ref())?;
-            let ids = i64_values(column(&batch, ROW_ID)?.as_ref())?;
-            for (row, ((session, time), id)) in
-                sessions.into_iter().zip(observed).zip(ids).enumerate()
-            {
-                let (Some(session), Some(time), Some(id)) = (session, time, id) else {
-                    bail!("a row of {POOL} lacks its {POOL_SESSION}, observed_time or row ID");
-                };
-                let session = usize::try_from(session).context("a negative pool session")?;
-                if rows.len() <= session {
-                    rows.resize_with(session + 1, Vec::new);
-                }
-                rows[session].push((time, id, index, row));
-            }
-            batches.push(cast_to(
-                &without(&without(&batch, ROW_ID)?, POOL_SESSION)?,
-                &schema,
-            )?);
+    fn new(sessions: Vec<SessionExports>) -> Result<Self> {
+        if sessions.is_empty() {
+            bail!("{POOL} holds no session the replay plays; build it with backend/build_pool.py");
         }
-        let sessions = rows
-            .into_iter()
-            .enumerate()
-            .map(|(session, mut rows)| {
-                rows.sort_unstable();
-                let Some(last) = rows.last() else {
-                    bail!("{POOL} has no rows of pool session {session}; rebuild it with backend/build_pool.py");
-                };
-                Ok(PoolSession {
-                    length_ns: last.0.max(MIN_SESSION_NS),
-                    observed: rows.iter().map(|row| row.0).collect(),
-                    rows: rows.iter().map(|row| (row.2, row.3)).collect(),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
-        let bytes: usize = batches.iter().map(batch_bytes).sum();
-        Ok(Self {
-            batches,
-            sessions,
-            row_bytes: (bytes / count.max(1)).max(1),
-        })
+        Ok(Self { sessions })
+    }
+
+    fn size(&self) -> PoolSize {
+        let exports: usize = self.sessions.iter().map(|s| s.exports.len()).sum();
+        let records = self
+            .sessions
+            .iter()
+            .flat_map(|s| &s.exports)
+            .map(Export::records)
+            .sum();
+        let seconds: f64 = self.sessions.iter().map(|s| s.length_ns as f64 / 1e9).sum();
+        PoolSize {
+            sessions: self.sessions.len(),
+            exports,
+            records,
+            exports_per_session_second: exports as f64 / seconds.max(1.0),
+        }
     }
 
     fn end(&self, turn: &Turn) -> i64 {
@@ -226,8 +114,8 @@ impl Pool {
 
     /// The session player `player` of `group` plays first: one at random, which it joins at a
     /// random point when the group joins.
-    fn first_turn(&self, player: u32, group: &PlayerGroup) -> Turn {
-        let seed = seed(player, group.group);
+    fn first_turn(&self, salt: u64, player: u32, group: &PlayerGroup) -> Turn {
+        let seed = seed(salt, player, group.group);
         let session = self.pick(seed, 0);
         let length = self.sessions[session].length_ns;
         let entry = (unit(mix(seed ^ ENTRY_SALT)) * length as f64) as i64;
@@ -239,11 +127,11 @@ impl Pool {
     }
 
     /// The session player `player` of group `group` plays after `turn`, from when `turn` ends.
-    fn next_turn(&self, player: u32, group: u64, turn: &Turn) -> Turn {
+    fn next_turn(&self, salt: u64, player: u32, group: u64, turn: &Turn) -> Turn {
         let next = turn.turn + 1;
         Turn {
             turn: next,
-            session: self.pick(seed(player, group), next),
+            session: self.pick(seed(salt, player, group), next),
             start: self.end(turn),
         }
     }
@@ -262,8 +150,8 @@ fn mix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
-fn seed(player: u32, group: u64) -> u64 {
-    mix(mix(group) ^ u64::from(player))
+fn seed(salt: u64, player: u32, group: u64) -> u64 {
+    mix(mix(group ^ salt) ^ u64::from(player))
 }
 
 /// A hash as a fraction in `[0, 1)`.
@@ -305,13 +193,6 @@ impl Cast {
         self
     }
 
-    fn shifted(mut self, delta_ns: i64) -> Self {
-        for group in &mut self.groups {
-            group.since += delta_ns;
-        }
-        self
-    }
-
     /// Each player, in order, with its group.
     fn members(&self) -> impl Iterator<Item = (u32, &PlayerGroup)> {
         self.groups
@@ -325,300 +206,163 @@ impl Cast {
     }
 }
 
-/// A started replay: who plays, and how far it has emitted.
-struct Started {
+/// A running replay: its salt, who plays, and how far it has played.
+struct Run {
+    /// Seeds the players' choices and names the run in its session IDs.
+    salt: u64,
     cast: Cast,
-    emitted_before: i64,
-    batch_seq: i64,
-    /// Each player's first session that holds rows after `emitted_before`, in player order.
+    played_before: i64,
+    /// Each player's first session that holds exports after `played_before`, in player order.
     turns: Vec<Turn>,
 }
 
-/// A row a player reaches: when, in which of its sessions, and which row of the pool.
-#[derive(Clone, Copy, Debug)]
-struct Due {
-    wall: i64,
+impl Run {
+    /// The run's name in session IDs: a few base-36 digits of its salt.
+    fn name(&self) -> String {
+        let mut salt = self.salt;
+        (0..RUN_DIGITS)
+            .map(|_| {
+                let digit = (salt % 36) as u32;
+                salt /= 36;
+                char::from_digit(digit, 36).unwrap_or('0')
+            })
+            .collect()
+    }
+}
+
+/// An export a player reaches: when, in which of its sessions, and which export of the session.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Due {
+    pub wall: i64,
     player: u32,
     group: u64,
     turn: Turn,
-    row: (usize, usize),
+    export: usize,
 }
 
 pub struct Replay {
     pool: Pool,
-    spawns: Spawns,
-    timings: BatchTimings,
-    interval_ns: i64,
-    run: Option<Started>,
+    run: Option<Run>,
 }
 
 impl Replay {
-    pub async fn open(client: &Client, project: &str, interval_ns: i64) -> Result<Self> {
+    pub async fn open(client: &Client, project: &str) -> Result<Self> {
         let head = client.project(project)?.branch(BRANCH).await?;
         let table = head
             .table(POOL)
             .await
             .with_context(|| format!("{POOL}; build it with backend/build_pool.py"))?;
-        let pool = read_pool(&table).await?;
         let spawns = Spawns::read(&table)
             .await
             .context("the Task calls of the pool")?;
         Ok(Self {
-            pool,
-            spawns,
-            timings: BatchTimings::default(),
-            interval_ns,
+            pool: read_pool(&table, &spawns).await?,
             run: None,
         })
     }
 
-    /// How many sessions and rows the pool holds.
-    pub fn pool_size(&self) -> (usize, usize) {
-        let rows = self.pool.sessions.iter().map(|s| s.rows.len()).sum();
-        (self.pool.sessions.len(), rows)
+    pub fn pool_size(&self) -> PoolSize {
+        self.pool.size()
     }
 
-    /// Where the last batch's time went.
-    pub fn timings(&self) -> BatchTimings {
-        self.timings
+    /// The players playing, or None when the replay is stopped.
+    pub fn players(&self) -> Option<u32> {
+        self.run.as_ref().map(|run| run.cast.players())
     }
 
-    /// Resume after `state`'s batch, or start afresh when it is None. `stopped` shifts the replay
-    /// so it resumes now, as after a stop: its players go on where they were, and whatever it was
-    /// behind the clock is not made up. Otherwise it continues where it is. Either way `players`
-    /// play from now on.
-    pub fn start(&mut self, state: Option<&ReplayState>, players: u32, now_ns: i64, stopped: bool) {
-        let (cast, emitted_before, batch_seq) = match state {
-            Some(state) if !state.players.is_empty() => {
-                let shift = if stopped {
-                    now_ns - state.emitted_before
-                } else {
-                    0
-                };
-                let cast = Cast {
-                    groups: state.players.clone(),
-                    next_group: state.next_group,
-                };
-                (
-                    cast.shifted(shift).changed(now_ns, players),
-                    state.emitted_before + shift,
-                    state.batch_seq + 1,
-                )
-            }
-            // Afresh, and after a replay before the pool, whose sessions keep their own IDs.
-            _ => (
-                Cast::default().changed(now_ns, players),
-                now_ns,
-                state.map_or(0, |state| state.batch_seq + 1),
-            ),
-        };
+    /// `players` play from `now_ns` on: a stopped replay starts a new run, a running one adds or
+    /// stops players.
+    pub fn play(&mut self, players: u32, now_ns: i64) {
+        let run = self.run.take().unwrap_or_else(|| Run {
+            salt: rand::rng().random(),
+            cast: Cast::default(),
+            played_before: now_ns,
+            turns: Vec::new(),
+        });
+        let cast = run.cast.changed(now_ns, players);
         let pool = &self.pool;
         let turns = cast
             .members()
             .map(|(player, group)| {
-                let mut turn = pool.first_turn(player, group);
-                while pool.end(&turn) <= emitted_before {
-                    turn = pool.next_turn(player, group.group, &turn);
+                let mut turn = pool.first_turn(run.salt, player, group);
+                while pool.end(&turn) <= run.played_before {
+                    turn = pool.next_turn(run.salt, player, group.group, &turn);
                 }
                 turn
             })
             .collect();
-        self.run = Some(Started {
-            cast,
-            emitted_before,
-            batch_seq,
-            turns,
-        });
+        self.run = Some(Run { cast, turns, ..run });
     }
 
-    /// The next due batch as `events` rows, and the state after it; None when no row is
-    /// due yet.
-    pub fn take(
-        &mut self,
-        now_ns: i64,
-        max_rows: usize,
-    ) -> Result<Option<(RecordBatch, ReplayState)>> {
-        if self.run.is_none() {
-            bail!("start the replay first");
-        }
-        // Batches come once an interval: they take the rows due by the last interval boundary.
-        let due_by = (now_ns - DUE_MARGIN_NS).div_euclid(self.interval_ns) * self.interval_ns;
-        let gathering = Instant::now();
-        let cap = max_rows.min(BATCH_BYTES / self.pool.row_bytes).max(1);
-        let Some((mut due, mut until)) = self.next_due(due_by, cap) else {
-            return Ok(None);
-        };
-        let gather = gathering.elapsed();
-        let shaping = Instant::now();
-        // The cap follows the rows' average size; a batch of larger rows narrows until it fits.
-        let mut batch = self.replayed(&due)?;
-        while batch_bytes(&batch) > SEGMENT_BYTES && due.len() > 1 {
-            let half = due.len() / 2;
-            until = narrowed(&mut due, half);
-            batch = self.replayed(&due)?;
-        }
-        self.emitted(until);
-        let run = self.run.as_mut().expect("a started replay");
-        let rows = live_rows(&batch, run.batch_seq, &self.spawns)?;
-        self.timings = BatchTimings {
-            gather,
-            shape: shaping.elapsed(),
-            bytes: batch_bytes(&batch),
-            players: run.cast.players(),
-            behind: Duration::from_nanos((due_by - until).max(0) as u64),
-        };
-        let state = ReplayState {
-            batch_seq: run.batch_seq,
-            taken_at: self::now_ns(),
-            emitted_before: until,
-            players: run.cast.groups.clone(),
-            next_group: run.cast.next_group,
-            fold: None,
-        };
-        run.batch_seq += 1;
-        Ok(Some((rows, state)))
+    /// Stops every player; the next `play` starts a new run.
+    pub fn stop(&mut self) {
+        self.run = None;
     }
 
-    /// The rows of the next batch due by `due_by`, and when they end: at most `cap` rows, and at
-    /// most an interval's, so a replay that fell behind gathers no more than one batch at a time.
-    /// A stretch without rows only moves the replay on. None once every row due has been emitted.
-    fn next_due(&mut self, due_by: i64, cap: usize) -> Option<(Vec<Due>, i64)> {
-        loop {
-            let run = self.run.as_ref().expect("a started replay");
-            let from = run.emitted_before;
-            if due_by <= from {
-                return None;
-            }
-            let end = due_by.min(from + self.interval_ns);
-            let mut due = self.due(run, from, end);
-            if due.is_empty() {
-                self.emitted(end);
-                continue;
-            }
-            let until = if due.len() > cap {
-                narrowed(&mut due, cap)
-            } else {
-                end
-            };
-            return Some((due, until));
-        }
-    }
-
-    /// The rows the players reach in `(from, until]`, in the order they arrive.
-    fn due(&self, run: &Started, from: i64, until: i64) -> Vec<Due> {
-        let mut due = Vec::new();
-        for ((player, group), first) in run.cast.members().zip(&run.turns) {
-            // A player plays only what arrives after it joined.
-            let after = from.max(group.since);
-            let mut turn = *first;
-            while turn.start <= until {
-                let session = &self.pool.sessions[turn.session];
-                let begin = session
-                    .observed
-                    .partition_point(|t| turn.start + t <= after);
-                let end = session
-                    .observed
-                    .partition_point(|t| turn.start + t <= until);
-                due.extend((begin..end).map(|i| Due {
-                    wall: turn.start + session.observed[i],
-                    player,
-                    group: group.group,
-                    turn,
-                    row: session.rows[i],
-                }));
-                turn = self.pool.next_turn(player, group.group, &turn);
-            }
-        }
-        due.sort_unstable_by_key(|due| (due.wall, due.player, due.turn.turn, due.row));
+    /// The exports the players reach by `until` that they had not reached, in the order they are
+    /// sent; nothing when the replay is stopped.
+    pub fn take(&mut self, until: i64) -> Vec<Due> {
+        let Some(run) = self.run.as_ref() else {
+            return Vec::new();
+        };
+        let due = self.due(run, run.played_before, until);
+        self.played(until);
         due
     }
 
-    /// Every row the players reach by `until` has been emitted.
-    fn emitted(&mut self, until: i64) {
+    /// `due` as its player sends it, and how many records it carries.
+    pub fn request(&self, due: &Due) -> (ExportLogsServiceRequest, usize) {
+        let export = &self.pool.sessions[due.turn.session].exports[due.export];
+        let run = self.run.as_ref().map(Run::name).unwrap_or_default();
+        let suffix = format!("~{run}p{}g{}k{}", due.player, due.group, due.turn.turn);
+        (export.request(due.turn.start, &suffix), export.records())
+    }
+
+    /// The exports the players reach in `(from, until]`, in the order they are sent.
+    fn due(&self, run: &Run, from: i64, until: i64) -> Vec<Due> {
+        let mut due = Vec::new();
+        for ((player, group), first) in run.cast.members().zip(&run.turns) {
+            // A player plays only what it sends after it joined.
+            let after = from.max(group.since);
+            let mut turn = *first;
+            while turn.start <= until {
+                let exports = &self.pool.sessions[turn.session].exports;
+                let begin = exports.partition_point(|e| turn.start + e.at <= after);
+                let end = exports.partition_point(|e| turn.start + e.at <= until);
+                due.extend((begin..end).map(|export| Due {
+                    wall: turn.start + exports[export].at,
+                    player,
+                    group: group.group,
+                    turn,
+                    export,
+                }));
+                turn = self.pool.next_turn(run.salt, player, group.group, &turn);
+            }
+        }
+        due.sort_unstable_by_key(|due| (due.wall, due.player, due.turn.turn, due.export));
+        due
+    }
+
+    /// Every export the players reach by `until` has been played.
+    fn played(&mut self, until: i64) {
         let pool = &self.pool;
-        let run = self.run.as_mut().expect("a started replay");
-        run.emitted_before = until;
+        let Some(run) = self.run.as_mut() else {
+            return;
+        };
+        run.played_before = until;
         for ((player, group), turn) in run.cast.members().zip(run.turns.iter_mut()) {
             while pool.end(turn) <= until {
-                *turn = pool.next_turn(player, group.group, turn);
+                *turn = pool.next_turn(run.salt, player, group.group, turn);
             }
         }
     }
-
-    /// The pool rows of `due` as their players replay them: timestamps moved to the wall times the
-    /// players reach them, new IDs, and the lineage columns.
-    fn replayed(&self, due: &[Due]) -> Result<RecordBatch> {
-        let batches: Vec<&RecordBatch> = self.pool.batches.iter().collect();
-        let indices: Vec<(usize, usize)> = due.iter().map(|due| due.row).collect();
-        let rows = interleave_record_batch(&batches, &indices)?;
-        let mut replaced: HashMap<&str, ArrayRef> = HashMap::new();
-        for name in TIME_COLUMNS {
-            let source = column(&rows, name)?;
-            let timezone = match source.data_type() {
-                DataType::Timestamp(TimeUnit::Nanosecond, timezone) => timezone.clone(),
-                other => bail!("{name} is {other}, not a nanosecond timestamp"),
-            };
-            let placed: TimestampNanosecondArray = i64_values(source.as_ref())?
-                .into_iter()
-                .zip(due)
-                .map(|(time, due)| time.map(|time| time + due.turn.start))
-                .collect();
-            replaced.insert(name, Arc::new(placed.with_timezone_opt(timezone)));
-        }
-        let suffixes: Vec<String> = due
-            .iter()
-            .map(|due| format!("~p{}g{}k{}", due.player, due.group, due.turn.turn))
-            .collect();
-        for name in ID_COLUMNS {
-            let ids = strings(column(&rows, name)?.as_ref())?;
-            let suffixed: StringArray = ids
-                .iter()
-                .zip(&suffixes)
-                .map(|(id, suffix)| id.map(|id| format!("{id}{suffix}")))
-                .collect();
-            replaced.insert(
-                name,
-                arrow_cast::cast(&suffixed, column(&rows, name)?.data_type())?,
-            );
-        }
-        let sessions = strings(column(&rows, "session_id")?.as_ref())?;
-
-        let schema = rows.schema();
-        let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
-        let mut columns: Vec<ArrayRef> = schema
-            .fields()
-            .iter()
-            .zip(rows.columns())
-            .map(|(field, values)| {
-                replaced
-                    .get(field.name().as_str())
-                    .cloned()
-                    .unwrap_or_else(|| Arc::clone(values))
-            })
-            .collect();
-        fields.push(Field::new("replay_pass", DataType::Int64, false));
-        columns.push(Arc::new(Int64Array::from_iter_values(
-            due.iter().map(|due| due.turn.turn as i64),
-        )));
-        fields.push(Field::new("source_session_id", DataType::Utf8, true));
-        columns.push(Arc::new(sessions));
-        Ok(RecordBatch::try_new(
-            Arc::new(Schema::new(fields)),
-            columns,
-        )?)
-    }
 }
 
-/// Keeps the first `count` rows of `due` and those that arrive with the last of them, and returns
-/// when that is.
-fn narrowed(due: &mut Vec<Due>, count: usize) -> i64 {
-    let until = due[count.max(1) - 1].wall;
-    due.truncate(due.partition_point(|due| due.wall <= until));
-    until
-}
-
-/// The whole pool, each scanned batch copied out as it arrives.
-async fn read_pool(table: &Table) -> Result<Pool> {
+/// The whole pool as its agents export it. The scan is read whole, since a tool result takes its
+/// name from a call that may sit in another batch; then each batch is normalized and dropped in
+/// turn, and each session's events become its exports, so the raw rows, the events and the
+/// exports are never all held whole at once.
+async fn read_pool(table: &Table, spawns: &Spawns) -> Result<Pool> {
     let scan = table
         .scan(ScanOptions {
             row_id_column: Some(ROW_ID.to_owned()),
@@ -626,7 +370,50 @@ async fn read_pool(table: &Table) -> Result<Pool> {
             ..ScanOptions::default()
         })
         .await?;
-    Pool::new(name_results_by_calls(read_batches(scan).await?)?)
+    let batches = name_results_by_calls(read_batches(scan).await?)?;
+    let Some(first) = batches.first() else {
+        bail!("{POOL} is empty; build it with backend/build_pool.py");
+    };
+    let schema = without(&without(first, ROW_ID)?, POOL_SESSION)?.schema();
+    let mut processes: Vec<Process> = Vec::new();
+    for batch in batches {
+        let ids = |name: &str| -> Result<Vec<i64>> {
+            i64_values(column(&batch, name)?.as_ref())?
+                .into_iter()
+                .map(|id| id.with_context(|| format!("a row of {POOL} lacks its {name}")))
+                .collect()
+        };
+        let sessions = ids(POOL_SESSION)?
+            .into_iter()
+            .map(|session| usize::try_from(session).context("a negative pool session"))
+            .collect::<Result<Vec<_>>>()?;
+        let row_ids = ids(ROW_ID)?;
+        let rows = cast_to(&without(&without(&batch, ROW_ID)?, POOL_SESSION)?, &schema)?;
+        let Children { rows, titles } = as_child_sessions(&as_sources(&rows)?, spawns)?;
+        gather(
+            &from_observations(&rows, &titles)?,
+            &sessions,
+            &row_ids,
+            &mut processes,
+        )?;
+    }
+    Pool::new(processes.into_iter().filter_map(exports_of).collect())
+}
+
+/// Pool rows with the lineage columns of rows that are their own source: pass 0, and their own
+/// session as the source session.
+fn as_sources(rows: &RecordBatch) -> Result<RecordBatch> {
+    let schema = rows.schema();
+    let mut fields: Vec<Field> = schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let mut columns = rows.columns().to_vec();
+    fields.push(Field::new("replay_pass", DataType::Int64, false));
+    columns.push(Arc::new(Int64Array::from(vec![0; rows.num_rows()])));
+    fields.push(Field::new("source_session_id", DataType::Utf8, true));
+    columns.push(Arc::new(strings(column(rows, "session_id")?.as_ref())?) as ArrayRef);
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new(fields)),
+        columns,
+    )?)
 }
 
 /// `batches` with each tool result named as its call. SWE-chat names a Codex result
@@ -687,13 +474,6 @@ fn name_results_by_calls(batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> 
 /// Row `i` of `array`, or none when it is null.
 fn string_at(array: &StringArray, i: usize) -> Option<&str> {
     array.is_valid(i).then(|| array.value(i))
-}
-
-/// A batch's rows as `events` stores them: subagents' messages moved to the subagents' own
-/// sessions (see `subagents`), then mapped onto the agent-neutral columns (see `events`).
-fn live_rows(rows: &RecordBatch, batch_seq: i64, spawns: &Spawns) -> Result<RecordBatch> {
-    let Children { rows, titles } = as_child_sessions(rows, spawns)?;
-    from_observations(&rows, batch_seq, &titles)
 }
 
 /// A JSON object from text, or an empty one when the text is missing, invalid or not an object.
@@ -759,10 +539,13 @@ fn python_int(text: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::UInt64Array;
+    use std::collections::HashSet;
+
     use serde_json::json;
 
     use super::*;
+
+    const S: i64 = 1_000_000_000;
 
     #[test]
     fn counts_read_like_python_int() {
@@ -790,29 +573,6 @@ mod tests {
     }
 
     #[test]
-    fn states_of_earlier_replays_read_without_players() {
-        let lanes = json!({
-            "batch_seq": 4187, "taken_at": 5_i64, "emitted_before": 4_i64, "origin": 1_i64,
-            "lanes": [{"wall": 1_i64, "lanes": 195}], "session_ns": 2_430_000_000_000_i64
-        });
-        let state: ReplayState = serde_json::from_value(lanes).unwrap();
-        assert_eq!(state.batch_seq, 4187);
-        assert!(state.players.is_empty());
-        let playing = ReplayState {
-            players: vec![PlayerGroup {
-                count: 3,
-                since: 5,
-                group: 0,
-            }],
-            next_group: 1,
-            ..state
-        };
-        let again: ReplayState =
-            serde_json::from_value(serde_json::to_value(&playing).unwrap()).unwrap();
-        assert_eq!(again, playing);
-    }
-
-    #[test]
     fn fewer_players_stop_those_that_joined_last() {
         let cast = Cast::default().changed(10, 3).changed(20, 5);
         let members: Vec<(u32, i64)> = cast.members().map(|(p, g)| (p, g.since)).collect();
@@ -831,71 +591,90 @@ mod tests {
             group: 2,
         };
         assert_eq!(cast.groups, [first, joined]);
-        assert_eq!(cast.shifted(5).groups[1].since, 45);
     }
 
-    const S: i64 = 1_000_000_000;
-
-    /// A pool of sessions with rows at these seconds since their first event, as a partitioned
-    /// scan may return it: in two batches, the second first.
-    fn pool(sessions: &[&[i64]]) -> Pool {
-        let (mut pool_sessions, mut times, mut ids) = (vec![], vec![], vec![]);
-        for (session, seconds) in sessions.iter().enumerate() {
-            for second in *seconds {
-                let id = ids.len() as u64;
-                pool_sessions.push(session as i64);
-                times.push(second * S);
-                ids.push(id);
-            }
-        }
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(POOL_SESSION, DataType::Int64, false),
-            Field::new(
-                "observed_time",
-                DataType::Timestamp(TimeUnit::Nanosecond, None),
-                true,
-            ),
-            Field::new(ROW_ID, DataType::UInt64, false),
-        ]));
-        let batch = RecordBatch::try_new(
-            schema,
-            vec![
-                Arc::new(Int64Array::from(pool_sessions)),
-                Arc::new(TimestampNanosecondArray::from(times)),
-                Arc::new(UInt64Array::from(ids)),
-            ],
-        )
-        .unwrap();
-        let half = batch.num_rows() / 2;
-        Pool::new(vec![
-            batch.slice(half, batch.num_rows() - half),
-            batch.slice(0, half),
+    /// A replay of three sessions with exports at these offsets, `players` playing from `now`
+    /// in a run of a fixed salt.
+    fn started(players: u32, now: i64) -> Replay {
+        let pool = Pool::new(vec![
+            SessionExports::at(&[0, 5 * S, 10 * S, 20 * S], 20 * S),
+            SessionExports::at(&[0, S, 2 * S], 2 * S),
+            SessionExports::at(&[0, 15 * S, 16 * S], 16 * S),
         ])
-        .unwrap()
+        .unwrap();
+        let mut replay = Replay {
+            pool,
+            run: Some(Run {
+                salt: 7,
+                cast: Cast::default(),
+                played_before: now,
+                turns: Vec::new(),
+            }),
+        };
+        replay.play(players, now);
+        replay
     }
 
-    fn replay() -> Replay {
-        Replay {
-            pool: pool(&[&[0, 3, 7, 7, 20], &[0, 1, 2], &[0, 15, 16, 16]]),
-            spawns: Spawns::default(),
-            timings: BatchTimings::default(),
-            interval_ns: 10 * S,
-            run: None,
-        }
-    }
+    type Played = (i64, u32, u64, u64, usize);
 
-    type Emitted = (i64, u32, u64, u64, (usize, usize));
-
-    /// The rows due up to `until`, which then count as emitted.
-    fn emit(replay: &mut Replay, until: i64) -> Vec<Emitted> {
-        let run = replay.run.as_ref().unwrap();
-        let rows = replay
-            .due(run, run.emitted_before, until)
+    fn take(replay: &mut Replay, until: i64) -> Vec<Played> {
+        replay
+            .take(until)
             .iter()
-            .map(|due| (due.wall, due.player, due.group, due.turn.turn, due.row))
-            .collect();
-        replay.emitted(until);
-        rows
+            .map(|due| (due.wall, due.player, due.group, due.turn.turn, due.export))
+            .collect()
+    }
+
+    #[test]
+    fn a_replay_taken_in_steps_plays_each_export_once() {
+        let mut whole = started(4, 100 * S);
+        let expected = take(&mut whole, 300 * S);
+        assert!(expected.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        let mut stepped = started(4, 100 * S);
+        let mut played = Vec::new();
+        for until in (107..300).step_by(7).chain([300]) {
+            played.extend(take(&mut stepped, until * S));
+        }
+        assert_eq!(played, expected);
+    }
+
+    #[test]
+    fn players_join_mid_session_and_play_sessions_back_to_back() {
+        let mut replay = started(50, 100 * S);
+        let played = take(&mut replay, 400 * S);
+        assert!(played.iter().all(|export| export.0 > 100 * S));
+        let (pool, run) = (&replay.pool, replay.run.as_ref().unwrap());
+        let group = run.cast.groups[0];
+        for player in 0..50 {
+            let first = pool.first_turn(run.salt, player, &group);
+            assert!(first.start <= 100 * S && 100 * S <= pool.end(&first));
+            let second = pool.next_turn(run.salt, player, group.group, &first);
+            assert_eq!((second.turn, second.start), (1, pool.end(&first)));
+            let turns: Vec<u64> = played
+                .iter()
+                .filter(|export| export.1 == player)
+                .map(|export| export.3)
+                .collect();
+            assert!(turns.windows(2).all(|pair| pair[0] <= pair[1]));
+        }
+        // Joining at random points of random sessions, players do not move in step.
+        let starts: HashSet<i64> = run.turns.iter().map(|turn| turn.start).collect();
+        assert!(starts.len() > 10);
+    }
+
+    #[test]
+    fn each_run_names_its_sessions_apart() {
+        let name = |salt| {
+            Run {
+                salt,
+                cast: Cast::default(),
+                played_before: 0,
+                turns: Vec::new(),
+            }
+            .name()
+        };
+        assert_eq!(name(7).len(), RUN_DIGITS);
+        assert_ne!(name(7), name(8));
     }
 
     #[test]
@@ -954,149 +733,5 @@ mod tests {
             names.iter().collect::<Vec<_>>(),
             [Some("exec_command"), Some("tool_result"), Some("Bash")]
         );
-    }
-
-    #[test]
-    fn a_pool_orders_each_sessions_rows_by_arrival() {
-        let pool = replay().pool;
-        let observed: Vec<&[i64]> = pool
-            .sessions
-            .iter()
-            .map(|s| s.observed.as_slice())
-            .collect();
-        assert_eq!(
-            observed,
-            [
-                &[0, 3 * S, 7 * S, 7 * S, 20 * S][..],
-                &[0, S, 2 * S],
-                &[0, 15 * S, 16 * S, 16 * S]
-            ]
-        );
-        assert_eq!(pool.sessions[0].length_ns, 20 * S);
-        // The rows of the second batch (rows 6 on) come first.
-        assert_eq!(pool.sessions[0].rows[0], (1, 0));
-    }
-
-    #[test]
-    fn batches_split_the_replay_without_gaps_or_repeats() {
-        let mut whole = replay();
-        whole.start(None, 4, 100 * S, false);
-        let expected = emit(&mut whole, 300 * S);
-        assert!(expected.windows(2).all(|pair| pair[0].0 <= pair[1].0));
-
-        let mut stepped = replay();
-        stepped.start(None, 4, 100 * S, false);
-        let mut rows = Vec::new();
-        for until in (107..300).step_by(7).chain([300]) {
-            rows.extend(emit(&mut stepped, until * S));
-        }
-        assert_eq!(rows, expected);
-
-        // A replay resumed from a batch's state emits the rest.
-        let mut first = replay();
-        first.start(None, 4, 100 * S, false);
-        let mut rows = emit(&mut first, 150 * S);
-        let run = first.run.as_ref().unwrap();
-        let state = ReplayState {
-            batch_seq: 0,
-            taken_at: 150 * S,
-            emitted_before: run.emitted_before,
-            players: run.cast.groups.clone(),
-            next_group: run.cast.next_group,
-            fold: None,
-        };
-        let mut resumed = replay();
-        resumed.start(Some(&state), 4, 150 * S, false);
-        rows.extend(emit(&mut resumed, 300 * S));
-        assert_eq!(rows, expected);
-    }
-
-    #[test]
-    fn a_replay_stopped_behind_the_clock_resumes_now() {
-        let mut whole = replay();
-        whole.start(None, 4, 100 * S, false);
-        let expected = emit(&mut whole, 300 * S);
-
-        // Stopped at 180 s with the rows due by 150 s emitted, so 30 s behind; started at 400 s.
-        let mut first = replay();
-        first.start(None, 4, 100 * S, false);
-        let mut rows = emit(&mut first, 150 * S);
-        let run = first.run.as_ref().unwrap();
-        let state = ReplayState {
-            batch_seq: 0,
-            taken_at: 180 * S,
-            emitted_before: run.emitted_before,
-            players: run.cast.groups.clone(),
-            next_group: run.cast.next_group,
-            fold: None,
-        };
-        let mut resumed = replay();
-        resumed.start(Some(&state), 4, 400 * S, true);
-        assert_eq!(resumed.run.as_ref().unwrap().emitted_before, 400 * S);
-        // The players go on where they were, 250 s later.
-        let shift = 250 * S;
-        rows.extend(
-            emit(&mut resumed, 550 * S)
-                .into_iter()
-                .map(|(wall, player, group, turn, row)| (wall - shift, player, group, turn, row)),
-        );
-        assert_eq!(rows, expected);
-    }
-
-    #[test]
-    fn a_replay_behind_the_clock_catches_up_an_interval_at_a_time() {
-        for players in [1, 40] {
-            let mut whole = replay();
-            whole.start(None, players, 100 * S, false);
-            let expected = emit(&mut whole, 300 * S);
-
-            let mut behind = replay();
-            behind.start(None, players, 100 * S, false);
-            let mut rows = Vec::new();
-            while let Some((due, until)) = behind.next_due(300 * S, 7) {
-                // A batch spans less than an interval, however far behind the replay is.
-                assert!(until - due[0].wall < behind.interval_ns);
-                // Past the cap only rows that arrive with the last one it keeps.
-                assert!(due.iter().skip(7).all(|due| due.wall == until));
-                rows.extend(
-                    due.iter()
-                        .map(|due| (due.wall, due.player, due.group, due.turn.turn, due.row)),
-                );
-                behind.emitted(until);
-            }
-            assert_eq!(rows, expected);
-        }
-    }
-
-    #[test]
-    fn players_join_mid_session_and_play_sessions_back_to_back() {
-        let mut replay = replay();
-        replay.start(None, 50, 100 * S, false);
-        let rows = emit(&mut replay, 400 * S);
-        assert!(rows.iter().all(|row| row.0 > 100 * S));
-        let pool = &replay.pool;
-        let group = replay.run.as_ref().unwrap().cast.groups[0];
-        for player in 0..50 {
-            let first = pool.first_turn(player, &group);
-            assert!(first.start <= 100 * S && 100 * S <= pool.end(&first));
-            let second = pool.next_turn(player, group.group, &first);
-            assert_eq!((second.turn, second.start), (1, pool.end(&first)));
-            let played: Vec<u64> = rows
-                .iter()
-                .filter(|row| row.1 == player)
-                .map(|row| row.3)
-                .collect();
-            assert!(played.windows(2).all(|pair| pair[0] <= pair[1]));
-        }
-        // Joining at random points of random sessions, players do not move in step.
-        let starts: std::collections::HashSet<i64> = replay
-            .run
-            .as_ref()
-            .unwrap()
-            .turns
-            .iter()
-            .map(|turn| turn.start)
-            .collect();
-        assert!(starts.len() > 10);
     }
 }

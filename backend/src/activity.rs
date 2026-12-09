@@ -21,7 +21,7 @@ use crate::arrow_util::read_all;
 use crate::events::TOOL_RESULT;
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, named, user_table};
+use crate::reads::{expression, named, read_table};
 use crate::selection::{
     Selection, count, groups_json, is_truncated, llm_call, max, on_kind, sum, usage, when,
 };
@@ -47,7 +47,7 @@ pub async fn activity(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let selection = Selection::from_query(&query, None)?;
-    let table = user_table(&state, &headers, &scope.id, LIVE).await?;
+    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
     Ok(Json(
         read(&table, &selection).await.map_err(ApiError::internal)?,
     ))
@@ -77,8 +77,7 @@ async fn groups(table: &Table, selection: &Selection, bucket_seconds: u64) -> Re
         named("agent", expr::col("agent"))?,
         named("kind", expr::col("kind"))?,
         named("model", expr::col("model"))?,
-        // Every agent reports a tool once it returned, so tools count by their results; the replay's
-        // call rows would only split each tool's groups by model.
+        // Every agent reports a tool once it returned, so tools count by their results.
         named("tool_name", on_kind(TOOL_RESULT, "tool_name"))?,
         named("tool_failed", expr::col("tool_failed"))?,
         named("duration_ms", expr::col("duration_ms"))?,

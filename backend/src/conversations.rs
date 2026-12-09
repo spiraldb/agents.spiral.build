@@ -31,7 +31,7 @@ use crate::events::{API_ERROR, PROMPT, RESPONSE, SESSION, TOOL_RESULT};
 use crate::outcomes::session_outcome;
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, json_columns, named, user_table};
+use crate::reads::{expression, json_columns, named, read_table};
 use crate::selection::{
     Selection, any_of, count, groups_json, is_truncated, llm_call, max, min, on_kind, sum, usage,
     when,
@@ -195,7 +195,7 @@ pub async fn list(
     let selection = Selection::from_query(&query, None)?;
     let order = Order::parse(query.get("order").map(String::as_str))?;
     let offset = usize::try_from(query_int(&query, "offset", 0)?.max(0)).unwrap_or(0);
-    let table = user_table(&state, &headers, &scope.id, LIVE).await?;
+    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
     Ok(Json(
         read_page(&table, &selection, order, offset)
             .await
@@ -585,7 +585,7 @@ pub async fn conversation(
         agent: None,
         ..Selection::from_query(&query, Some(CONVERSATION_SPAN_MS))?
     };
-    let table = user_table(&state, &headers, &scope.id, LIVE).await?;
+    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
     Ok(Json(
         read_conversation(&table, &selection, &conversation_id)
             .await

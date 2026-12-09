@@ -13,8 +13,6 @@
 //!   as in the parent; on the prompt row it is the `Task` call.
 //! - `scope_name` holds the subagent's type as the `Task` call names it (`Explore`, `Plan`, ...),
 //!   and the prompt row carries the call's description as the session's title.
-//!
-//! Each source row still gives one live row, so the replay's schedule and resume are unchanged.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -116,8 +114,9 @@ enum Step {
         tool: String,
         input: Value,
         model: Option<String>,
-        input_tokens: i64,
-        output_tokens: i64,
+        /// The usage of the model request that made the call, where the message recorded it.
+        input_tokens: Option<i64>,
+        output_tokens: Option<i64>,
     },
     ToolResult {
         id: Option<String>,
@@ -145,12 +144,7 @@ fn message(output: &str) -> Option<Message> {
         },
         ("assistant", "tool_use") => {
             let usage = body.get("usage").and_then(Value::as_object);
-            let tokens = |name: &str| {
-                usage
-                    .and_then(|usage| usage.get(name))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0)
-            };
+            let tokens = |name: &str| usage.and_then(|usage| usage.get(name)?.as_i64());
             Step::ToolCall {
                 id: text(block.get("id")),
                 tool: text(block.get("name"))?,
@@ -212,8 +206,9 @@ struct StepRow {
     input: Option<String>,
     output: Option<String>,
     model: Option<String>,
-    input_tokens: i64,
-    output_tokens: i64,
+    /// Usage only a model request has: none on a prompt or a tool result.
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
 }
 
 impl StepRow {
@@ -229,8 +224,8 @@ impl StepRow {
                 input: Some(json!({ "content": text }).to_string()),
                 output: None,
                 model: None,
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: None,
+                output_tokens: None,
             },
             Step::ToolCall {
                 id,
@@ -260,8 +255,8 @@ impl StepRow {
                 input: None,
                 output: Some(json!({ "content": output }).to_string()),
                 model: None,
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: None,
+                output_tokens: None,
             },
         }
     }
@@ -383,7 +378,7 @@ pub fn as_child_sessions(rows: &RecordBatch, spawns: &Spawns) -> Result<Children
     for (name, pick) in [
         (
             "input_tokens",
-            (|c: &Child| c.step.input_tokens) as fn(&Child) -> i64,
+            (|c: &Child| c.step.input_tokens) as fn(&Child) -> Option<i64>,
         ),
         ("output_tokens", |c: &Child| c.step.output_tokens),
     ] {
@@ -392,7 +387,7 @@ pub fn as_child_sessions(rows: &RecordBatch, spawns: &Spawns) -> Result<Children
         let after: Int64Array = children
             .iter()
             .zip(before)
-            .map(|(child, before)| child.as_ref().map_or(before, |c| Some(pick(c))))
+            .map(|(child, before)| child.as_ref().map_or(before, pick))
             .collect();
         replaced.insert(name, arrow_cast::cast(&after, original.data_type())?);
     }
@@ -589,7 +584,7 @@ mod tests {
         );
         assert_eq!(
             i64_values(column(&rows, "input_tokens").unwrap().as_ref()).unwrap(),
-            vec![Some(0), Some(12), Some(0), None, None]
+            vec![None, Some(12), None, None, None]
         );
         assert_eq!(
             titles,

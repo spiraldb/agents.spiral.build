@@ -97,13 +97,9 @@ impl Attributes<'_> {
     }
 }
 
-/// The log records of `request`, received at `received_ns`, as `events` rows of batch
-/// `batch_seq`.
-pub fn rows(
-    request: &ExportLogsServiceRequest,
-    batch_seq: i64,
-    received_ns: i64,
-) -> Result<RecordBatch> {
+/// The log records of `request`, received at `received_ns`, as `events` rows. Their `batch_seq`
+/// is 0 until the batch that stores them numbers them (see `ingest`).
+pub fn rows(request: &ExportLogsServiceRequest, received_ns: i64) -> Result<RecordBatch> {
     let mut rows = Vec::new();
     for resource_logs in &request.resource_logs {
         let resource_attributes = resource_logs
@@ -118,7 +114,7 @@ pub fn rows(
             }
         }
     }
-    columns(&rows, batch_seq, received_ns)
+    columns(&rows, received_ns)
 }
 
 /// `pairs` by key.
@@ -154,7 +150,7 @@ fn row(record: &LogRecord, resource: &[KeyValue]) -> Option<Row> {
             .as_deref()
             .and_then(agent_id),
         agent_version: attributes.text(&["app.version", "service.version"]),
-        agent_type: attributes.text(&["agent_type", "agent.type", "agent_name"]),
+        agent_type: attributes.text(&["agent_type", "agent.name", "agent.type", "agent_name"]),
         prompt_id: attributes.text(&["prompt.id", "prompt_id", "turn.id"]),
         sequence: attributes.int(&["event.sequence", "tool_result_seq"]),
         event_id: attributes
@@ -220,8 +216,8 @@ fn row(record: &LogRecord, resource: &[KeyValue]) -> Option<Row> {
 
 /// The run a record belongs to. Claude Code and Gemini CLI name a subagent's records by the
 /// parent's session and the subagent's `agent_id`: the subagent's run becomes the session
-/// `<session>:<agent_id>`, as the replay names subagents. Codex gives each subagent a conversation
-/// of its own, and names the parent's on some records.
+/// `<session>:<agent_id>`. Codex gives each subagent a conversation of its own, and names the
+/// parent's on some records.
 fn sessions(row: &mut Row, attributes: &Attributes<'_>) {
     let Some(session) =
         attributes.text(&["session.id", "conversation.id", "gen_ai.conversation.id"])
@@ -315,7 +311,7 @@ fn kind_of(base: &str) -> &'static str {
 }
 
 /// The rows as `events` columns.
-fn columns(rows: &[Row], batch_seq: i64, received_ns: i64) -> Result<RecordBatch> {
+fn columns(rows: &[Row], received_ns: i64) -> Result<RecordBatch> {
     let count = rows.len();
     let text = |f: fn(&Row) -> Option<&str>| -> ArrayRef {
         Arc::new(rows.iter().map(f).collect::<StringArray>())
@@ -386,10 +382,7 @@ fn columns(rows: &[Row], batch_seq: i64, received_ns: i64) -> Result<RecordBatch
         ("file_path", text(|r| r.file_path.as_deref())),
         ("attributes", text(|r| Some(r.attributes.as_str()))),
         ("resource", text(|r| Some(r.resource.as_str()))),
-        (
-            "batch_seq",
-            Arc::new(Int64Array::from(vec![batch_seq; count])),
-        ),
+        ("batch_seq", Arc::new(Int64Array::from(vec![0; count]))),
         ("replay_pass", Arc::new(Int64Array::from(vec![0; count]))),
         ("source_session_id", Arc::new(StringArray::new_null(count))),
     ]);
@@ -561,7 +554,6 @@ mod tests {
                        {"key": "cost_usd", "value": {"doubleValue": 0.012}}]}
                   ]}]}]}"#,
             ),
-            7,
             42,
         )
         .unwrap();
@@ -595,8 +587,6 @@ mod tests {
         let cache_write =
             i64_values(column(&rows, "cache_write_tokens").unwrap().as_ref()).unwrap();
         assert_eq!((input[2], cache_write[2]), (Some(10), Some(40)));
-        let batches = i64_values(column(&rows, "batch_seq").unwrap().as_ref()).unwrap();
-        assert_eq!(batches, vec![Some(7); 3]);
     }
 
     #[test]
@@ -624,7 +614,6 @@ mod tests {
                        {"key": "prompt", "value": {"stringValue": "[REDACTED]"}}]}
                   ]}]}]}"#,
             ),
-            0,
             42,
         )
         .unwrap();
@@ -661,7 +650,6 @@ mod tests {
                        {"key": "success", "value": {"boolValue": true}}]}
                   ]}]}]}"#,
             ),
-            0,
             42,
         )
         .unwrap();

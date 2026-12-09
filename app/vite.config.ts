@@ -13,7 +13,7 @@ const server = {
   host: origin.hostname,
   port: Number(origin.port),
   strictPort: true,
-  proxy: { "/api/": backend, "/oauth/": backend },
+  proxy: { "/api/": backend, "/oauth/": backend, "/v1/": backend },
 };
 
 export default defineConfig({

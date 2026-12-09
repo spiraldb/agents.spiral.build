@@ -1,8 +1,8 @@
-//! PostgreSQL: the replayer's settings, its resume state, and the lease that lets one backend
-//! replay.
+//! PostgreSQL: the replayer's settings, its rounds and the lease that lets one backend replay;
+//! connected Projects, their ingest keys and their ingest batch numbers.
 //!
-//! Each live project has one settings row, one row per batch with the replay's state after it,
-//! and the backend that holds the replay. Migrations are the SQL files in `migrations/`, applied
+//! The demo has one settings row, one row per replayer round with what it delivered (in
+//! `replayer_batches`), and the backend that holds the replay. Migrations are the SQL files in `migrations/`, applied
 //! in name order and recorded in `schema_migrations`.
 
 use std::collections::BTreeSet;
@@ -19,7 +19,6 @@ use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 use crate::config::Migrations;
-use crate::engine::ReplayState;
 
 /// The committed migrations, in name order.
 const MIGRATIONS: &[(&str, &str)] = &[
@@ -154,17 +153,16 @@ impl Settings {
     }
 }
 
-pub struct LastBatch {
-    pub batch_seq: i64,
-    pub rows: i32,
-    pub ingested_at: DateTime<Utc>,
-    /// How far folds had reached when the replay took the batch, as `FoldStatus` JSON.
-    pub fold: Option<serde_json::Value>,
+/// The replayer's latest round: the records it delivered, and when.
+pub struct LastRound {
+    pub round: i64,
+    pub records: i32,
+    pub recorded_at: DateTime<Utc>,
 }
 
 pub struct Status {
-    pub last_batch: Option<LastBatch>,
-    /// Rows ingested in the last minute and in the last 15 minutes.
+    pub last_round: Option<LastRound>,
+    /// Records the replayer delivered in the last minute and in the last 15 minutes.
     pub rows_last_minute: i64,
     pub rows_last_15_minutes: i64,
     /// Whether a backend holds the replay and has checked in within the last half minute.
@@ -261,102 +259,41 @@ impl Store {
         Ok(Settings::from_row(&row))
     }
 
-    pub async fn state(&self, project: &str, batch_seq: i64) -> Result<Option<ReplayState>> {
-        let row = self
-            .client()
-            .await?
-            .query_opt(
-                "SELECT state FROM replayer_batches WHERE project_id = $1 AND batch_seq = $2",
-                &[&project, &batch_seq],
-            )
-            .await?;
-        row.map(|row| {
-            let state: serde_json::Value = row.get(0);
-            serde_json::from_value(state).context("read a stored replay state")
-        })
-        .transpose()
-    }
-
-    /// The newest row ID a fold watcher recorded in a stored state: rows that folds appended
-    /// after it saw that row follow it.
-    pub async fn seen_row(&self, project: &str) -> Result<Option<u64>> {
-        let row = self
-            .client()
-            .await?
-            .query_opt(
-                "SELECT (state->'fold'->>'row')::bigint FROM replayer_batches \
-                 WHERE project_id = $1 AND state->'fold'->>'row' IS NOT NULL \
-                 ORDER BY batch_seq DESC LIMIT 1",
-                &[&project],
-            )
-            .await?;
-        row.map(|row| u64::try_from(row.get::<_, i64>(0)).context("read a stored row ID"))
-            .transpose()
-    }
-
-    /// Drop the states of batches after `batch_seq`, which never reached the table.
-    pub async fn forget_after(&self, project: &str, batch_seq: i64) -> Result<()> {
-        self.client()
-            .await?
-            .execute(
-                "DELETE FROM replayer_batches WHERE project_id = $1 AND batch_seq > $2",
-                &[&project, &batch_seq],
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// Record the state after a batch, before the batch is ingested.
-    pub async fn save(&self, project: &str, state: &ReplayState, rows: usize) -> Result<()> {
-        let json = serde_json::to_value(state)?;
-        let rows = i32::try_from(rows)?;
-        self.client()
-            .await?
-            .execute(
-                "INSERT INTO replayer_batches (project_id, batch_seq, state, rows, taken_at) \
-                 VALUES ($1, $2, $3, $4, to_timestamp($5::bigint / 1e9)) \
-                 ON CONFLICT (project_id, batch_seq) DO UPDATE SET state = excluded.state, \
-                 rows = excluded.rows, taken_at = excluded.taken_at, ingested_at = NULL",
-                &[&project, &state.batch_seq, &json, &rows, &state.taken_at],
-            )
-            .await?;
-        Ok(())
-    }
-
-    /// The batches ingested after `folded`, which wait for a fold: how many, and when the oldest
-    /// was ingested.
-    pub async fn unfolded(
-        &self,
-        project: &str,
-        folded: i64,
-    ) -> Result<(i64, Option<DateTime<Utc>>)> {
+    /// The number the role's next round takes: one past the newest recorded.
+    pub async fn next_round(&self, project: &str) -> Result<i64> {
         let row = self
             .client()
             .await?
             .query_one(
-                "SELECT count(*), min(ingested_at) FROM replayer_batches \
-                 WHERE project_id = $1 AND batch_seq > $2 AND ingested_at IS NOT NULL",
-                &[&project, &folded],
+                "SELECT coalesce(max(batch_seq) + 1, 0) FROM replayer_batches WHERE project_id = $1",
+                &[&project],
             )
             .await?;
-        Ok((row.get(0), row.get(1)))
+        Ok(row.get(0))
     }
 
-    pub async fn ingested(&self, project: &str, batch_seq: i64) -> Result<()> {
+    /// Record what round `round` delivered: the records the endpoint accepted, and `state`, the
+    /// rest of what the role counted. Rounds older than a day are dropped.
+    pub async fn record_round(
+        &self,
+        project: &str,
+        round: i64,
+        state: &serde_json::Value,
+        records: u64,
+    ) -> Result<()> {
+        let records = i32::try_from(records)?;
         let client = self.client().await?;
         client
             .execute(
-                "UPDATE replayer_batches SET ingested_at = now() \
-                 WHERE project_id = $1 AND batch_seq = $2",
-                &[&project, &batch_seq],
+                "INSERT INTO replayer_batches (project_id, batch_seq, state, rows, taken_at, ingested_at) \
+                 VALUES ($1, $2, $3, $4, now(), now())",
+                &[&project, &round, state, &records],
             )
             .await?;
-        // Keep a day of batches for status; restarts need only the newest.
         client
             .execute(
-                "DELETE FROM replayer_batches WHERE project_id = $1 AND batch_seq < $2::bigint - 10 \
-                 AND taken_at < now() - interval '1 day'",
-                &[&project, &batch_seq],
+                "DELETE FROM replayer_batches WHERE project_id = $1 AND taken_at < now() - interval '1 day'",
+                &[&project],
             )
             .await?;
         Ok(())
@@ -366,8 +303,7 @@ impl Store {
         let client = self.client().await?;
         let last = client
             .query_opt(
-                "SELECT batch_seq, rows, ingested_at, state->'fold' \
-                 FROM replayer_batches \
+                "SELECT batch_seq, rows, ingested_at FROM replayer_batches \
                  WHERE project_id = $1 AND ingested_at IS NOT NULL ORDER BY batch_seq DESC LIMIT 1",
                 &[&project],
             )
@@ -390,11 +326,10 @@ impl Store {
             )
             .await?;
         Ok(Status {
-            last_batch: last.map(|row| LastBatch {
-                batch_seq: row.get(0),
-                rows: row.get(1),
-                ingested_at: row.get(2),
-                fold: row.get(3),
+            last_round: last.map(|row| LastRound {
+                round: row.get(0),
+                records: row.get(1),
+                recorded_at: row.get(2),
             }),
             rows_last_minute: recent.get(0),
             rows_last_15_minutes: recent.get(1),
@@ -453,6 +388,18 @@ impl Store {
             )
             .await?;
         Ok(revoked == 1)
+    }
+
+    /// Revoke the keys of `project` that `created_by` made; how many it revoked.
+    pub async fn revoke_keys_by(&self, project: &str, created_by: &str) -> Result<u64> {
+        let client = self.client().await?;
+        Ok(client
+            .execute(
+                "UPDATE ingest_keys SET revoked_at = now() \
+                 WHERE project_id = $1 AND created_by = $2 AND revoked_at IS NULL",
+                &[&project, &created_by],
+            )
+            .await?)
     }
 
     /// The connected Project whose key's secret hashes to `hash`, unless the key is revoked;

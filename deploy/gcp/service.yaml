@@ -13,15 +13,17 @@ spec:
     metadata:
       annotations:
         # One instance stays up so a page opens without a cold start, and keeps its CPU between
-        # requests: the backend follows the rollups into the snapshot pages read.
+        # requests: the backend asks for tenant tables' maintenance on a timer.
         autoscaling.knative.dev/minScale: "1"
         run.googleapis.com/cpu-throttling: "false"
-        autoscaling.knative.dev/maxScale: "3"
+        autoscaling.knative.dev/maxScale: "6"
         run.googleapis.com/container-dependencies: '{"web":["backend"]}'
         run.googleapis.com/cloudsql-instances: <PROJECT>:<REGION>:<INSTANCE>
     spec:
       serviceAccountName: <RUNTIME_SERVICE_ACCOUNT>
-      containerConcurrency: 80
+      # An OTLP export waits up to half a second for others to its Project, then for the write:
+      # the replay's 5,000 sessions keep several hundred such requests open at once.
+      containerConcurrency: 400
       timeoutSeconds: 300
       containers:
         - name: web

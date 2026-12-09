@@ -75,8 +75,8 @@ pub enum Migrations {
     Verify,
 }
 
-/// Everything `serve` needs: the platform, the browser origin, cookies, the database and the
-/// replayer's pace.
+/// Everything `serve` needs: the platform, the browser origin, cookies, the database and where
+/// the replayer exports.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub platform: Platform,
@@ -92,8 +92,9 @@ pub struct Config {
     pub run_replayer: bool,
     /// Whether to serve the app's routes; a backend that only replays serves its readiness alone.
     pub serve_app: bool,
-    pub interval_seconds: f64,
-    pub max_batch_rows: usize,
+    /// Where the replayer's sessions export their OTLP logs, as connected agents do: the app's own
+    /// `/v1/logs` unless the stack routes them elsewhere.
+    pub otlp_endpoint: String,
 }
 
 impl Config {
@@ -126,16 +127,11 @@ impl Config {
             Some("apply") => Migrations::Apply,
             Some(_) => bail!("AGENT_TRACES_DATABASE_MIGRATIONS is apply or verify"),
         };
-        let interval_seconds: f64 = optional("AGENT_TRACES_INTERVAL_SECONDS")
-            .as_deref()
-            .unwrap_or("10")
-            .parse()
-            .context("AGENT_TRACES_INTERVAL_SECONDS")?;
-        if interval_seconds.is_nan() || interval_seconds <= 0.0 {
-            bail!("AGENT_TRACES_INTERVAL_SECONDS must be positive");
-        }
+        let origin = origin(&required("AGENT_TRACES_PUBLIC_ORIGIN")?)?;
         Ok(Self {
-            origin: origin(&required("AGENT_TRACES_PUBLIC_ORIGIN")?)?,
+            otlp_endpoint: optional("AGENT_TRACES_OTLP_ENDPOINT")
+                .unwrap_or_else(|| format!("{origin}/v1/logs")),
+            origin,
             resource: optional("AGENT_TRACES_PLATFORM_RESOURCE_URL")
                 .unwrap_or_else(|| platform.api_url.clone()),
             scandal_audience: optional("AGENT_TRACES_SCANDAL_AUDIENCE")
@@ -146,22 +142,12 @@ impl Config {
             bind: optional("AGENT_TRACES_BIND").unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
             run_replayer,
             serve_app,
-            interval_seconds,
-            max_batch_rows: optional("AGENT_TRACES_MAX_BATCH_ROWS")
-                .as_deref()
-                .unwrap_or("50000")
-                .parse()
-                .context("AGENT_TRACES_MAX_BATCH_ROWS")?,
             platform,
         })
     }
 
     pub fn secure_cookies(&self) -> bool {
         self.origin.starts_with("https://")
-    }
-
-    pub fn interval_ns(&self) -> i64 {
-        (self.interval_seconds * 1e9) as i64
     }
 }
 

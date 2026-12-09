@@ -10,48 +10,28 @@ interface Step {
 
 const STEPS: Step[] = [
   {
-    title: "Write every event",
+    title: "Receive what agents send",
     body:
-      "Coding agents' events stream into a Spiral table: prompts, model turns, tool calls and their results, one row each. " +
-      "One call writes a batch, and its events can be queried seconds later.",
-    code: `// Append a batch of agent events to the events table.
+      "Claude Code and Codex export their OpenTelemetry logs to the service: prompts, replies, model requests with their " +
+      "usage, and tool results. The service turns each record into a row of a Spiral table, and writes the exports that " +
+      "reach a Project within half a second as one batch.",
+    code: `// Append one batch of agent events to the Project's events table.
 events.ingest((schema, batches)).await?;`,
   },
   {
-    title: "Keep summaries beside them",
+    title: "Query them when you open a page",
     body:
-      "As events land, the service adds them up into two more Spiral tables, per-session totals and per-second activity, " +
-      "so the Live and Sessions pages read compact summaries instead of every event.",
-  },
-  {
-    title: "Query them live",
-    body:
-      "Every page is a query that Spiral runs next to the data. Sessions adds up the summary table by session, a session's " +
-      "page reads its events by ID, and Search filters every prompt and command for a phrase.",
-    code: `// The Sessions page: Spiral adds up each session's rows.
-let sessions = summaries.scan(ScanOptions {
-    filter: Some(active_since(window)),
+      "Every page is a query Spiral runs next to the data, with no copies or summaries to keep in step. The Overview adds " +
+      "up the events by time, agent, model and tool, and only those totals leave Spiral.",
+    code: `// The Overview: Spiral adds up the range's events by minute, agent, model and tool.
+let totals = events.scan(ScanOptions {
+    filter: Some(in_range(selection)),
     emit: Some(Emit::Aggregate(Aggregate {
-        groups: vec!["session_id".into()],
-        aggregates, // first and last event, events, tool calls, tokens…
+        groups: vec!["bucket", "agent", "kind", "model", "tool_name", "tool_failed"],
+        aggregates, // tokens, model calls, durations…
         ..
     })),
     ..ScanOptions::default()
-}).await?;`,
-  },
-  {
-    title: "Search by meaning",
-    body:
-      "Each prompt's and each session's embedding streams into Spiral tables beside the events. A Vector Index over each " +
-      "refreshes every minute with the rows that came, so Search finds what users asked in any wording or language, and " +
-      "each session lists the sessions most like it.",
-    code: `// Search by meaning: the prompts of the last hour nearest a phrase.
-let index = project.vector_index("main", "prompt_vector_index").await?;
-let nearest = index.search(embed(phrase).await?, VectorSearchOptions {
-    limit: 30,
-    filter: Some(observed_since(an_hour_ago)),
-    columns: vec!["session_id".into(), "text".into()],
-    ..Default::default()
 }).await?;`,
   },
 ];
@@ -65,7 +45,7 @@ export function BuiltOnSpiralPage() {
       description={
         <p>
           This app is a React front end and a Rust service on the Spiral SDK. Spiral stores every event, runs every query and
-          signs every viewer in; the traces need no other database or search index.
+          signs every viewer in; the traces need no other database.
         </p>
       }
     >
@@ -91,15 +71,17 @@ export function BuiltOnSpiralPage() {
 
       <Section title="Who sees what">
         <p className="at-built-prose">
-          Viewers sign in with their Spiral account, and every query runs with the viewer's own credentials, so Spiral's
-          permissions decide what each person can read. The app holds no access rules of its own.
+          Viewers sign in with their Spiral account. A Project of yours is read with your own credentials, so Spiral's
+          permissions decide what you can read there; the app holds no access rules of its own. The shared demo is read
+          by the app itself, for anyone signed in whose organization has installed it.
         </p>
       </Section>
 
       <Section title="At scale">
         <p className="at-built-prose">
-          Events from thousands of concurrent agent sessions land in these tables while you read them.{" "}
-          <Link to="/live">The Live page</Link> shows the load it is handling right now and how long each query takes.
+          The demo replays thousands of real coding sessions from the public SWE-chat dataset at once, as Claude Code and
+          Codex sending their logs to this app the way your agents do once you <Link to="/connect">connect them</Link>. The
+          demo's Overview shows how many sessions are running and how many log records arrive each second.
         </p>
       </Section>
     </Page>

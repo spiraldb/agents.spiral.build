@@ -16,9 +16,10 @@
 //!   input in theirs, so a mapping from them subtracts it.
 //!
 //! Text the agent redacts by default (prompts, responses, tool input and output) is null when it
-//! does. The replay fills the table from SWE-chat's observations (`from_observations`), and the
-//! OTLP receiver from the agents' own log records (`otlp`). The columns after `resource` are
-//! bookkeeping: the replay's, or the receiver's request number in `batch_seq`.
+//! does. The OTLP receiver fills the table from the agents' own log records (`otlp`); the replay
+//! reads SWE-chat's observations as rows (`from_observations`) to make the records its agents
+//! export. The columns after `resource` are bookkeeping: the receiver's request number in
+//! `batch_seq`, and the replay's own pass and source session, which the receiver leaves empty.
 
 use std::sync::Arc;
 
@@ -113,7 +114,7 @@ pub fn schema() -> SchemaRef {
     ]))
 }
 
-/// SWE-chat's observations, as the replay places them, as `events` rows of batch `batch_seq`.
+/// SWE-chat's observations as `events` rows, in batch 0.
 /// `subagent_titles` holds the title of each row a subagent's session starts with.
 ///
 /// SWE-chat records each agent's transcript in one shape: `type` TOOL for a tool call, an EVENT
@@ -123,7 +124,6 @@ pub fn schema() -> SchemaRef {
 /// `attributes`. It records no per-request usage, cache tokens or cost.
 pub fn from_observations(
     rows: &RecordBatch,
-    batch_seq: i64,
     subagent_titles: &[Option<String>],
 ) -> Result<RecordBatch> {
     let count = rows.num_rows();
@@ -298,7 +298,7 @@ pub fn from_observations(
         Arc::new(file_paths),
         Arc::new(attributes_text),
         as_text("resource")?,
-        Arc::new(Int64Array::from(vec![batch_seq; count])),
+        Arc::new(Int64Array::from(vec![0; count])),
         same("replay_pass")?,
         as_text("source_session_id")?,
     ];
@@ -500,7 +500,7 @@ mod tests {
 
     #[test]
     fn a_batch_of_observations_becomes_rows_of_the_events_schema() {
-        let rows = from_observations(&observations(), 9, &[None, None, None]).unwrap();
+        let rows = from_observations(&observations(), &[None, None, None]).unwrap();
         assert_eq!(rows.schema(), schema());
         let text = |name: &str, i: usize| {
             let values = strings(column(&rows, name).unwrap().as_ref()).unwrap();

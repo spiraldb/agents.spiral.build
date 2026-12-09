@@ -27,19 +27,11 @@ use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::conversations;
 use crate::db::Store;
-use crate::followed::{self, FollowedSessions};
 use crate::ingest::{self, Tenants};
-use crate::insight_counts::{self, InsightCounts};
-use crate::insights;
-use crate::live;
 use crate::log;
 use crate::new_projects;
 use crate::projects;
-use crate::reads;
 use crate::role::ReplayerRole;
-use crate::sessions;
-use crate::similar::{self, Embedder};
-use crate::snapshot::{self, Snapshot};
 
 /// An HTTP error with the `detail` the app shows.
 #[derive(Debug)]
@@ -112,10 +104,6 @@ pub struct AppState {
     pub auth: Arc<Auth>,
     pub store: Store,
     pub decisions: Arc<Decisions>,
-    pub snapshot: Arc<Snapshot>,
-    pub insight_counts: Arc<InsightCounts>,
-    pub followed: Arc<FollowedSessions>,
-    pub embedder: Arc<Embedder>,
     pub tenants: Arc<Tenants>,
 }
 
@@ -181,18 +169,6 @@ fn project_routes() -> Router<AppState> {
             get(conversations::conversation),
         )
         .route("/calls", get(calls::calls))
-        .route("/live", get(live::poll))
-        .route("/live/followed", get(followed::followed))
-        .route("/sessions", get(sessions::list))
-        .route("/sessions/{session_id}/summary", get(sessions::summary))
-        .route("/sessions/{session_id}/events", get(reads::session_events))
-        .route(
-            "/sessions/{session_id}/similar",
-            get(similar::similar_sessions),
-        )
-        .route("/insights", get(insights::insights))
-        .route("/search", get(insights::search))
-        .route("/search/similar", get(similar::similar_prompts))
         .route(
             "/replayer",
             get(control::get_replayer).put(control::put_replayer),
@@ -243,27 +219,9 @@ pub async fn serve(config: Config) -> Result<()> {
         store: store.clone(),
         decisions: Arc::new(Decisions::default()),
         config: Arc::clone(&config),
-        snapshot: Arc::default(),
-        insight_counts: Arc::default(),
-        followed: Arc::default(),
-        embedder: Arc::new(Embedder::from_env()?),
         tenants: Arc::default(),
     };
-    // Without the installation's credentials, pages read the tables themselves.
     if config.serve_app && config.platform.installation().is_ok() {
-        tokio::spawn(snapshot::keep(
-            Arc::clone(&state.snapshot),
-            Arc::clone(&config),
-        ));
-        tokio::spawn(insight_counts::keep(
-            Arc::clone(&state.insight_counts),
-            Arc::clone(&config),
-        ));
-        tokio::spawn(followed::keep(
-            Arc::clone(&state.followed),
-            Arc::clone(&state.snapshot),
-            Arc::clone(&config),
-        ));
         tokio::spawn(ingest::maintain(
             Arc::clone(&state.tenants),
             state.store.clone(),

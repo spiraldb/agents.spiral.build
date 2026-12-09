@@ -22,7 +22,7 @@ use crate::arrow_util::read_all;
 use crate::events::TOOL_RESULT;
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, json_columns, user_table};
+use crate::reads::{expression, json_columns, read_table};
 use crate::selection::{Selection, llm_call};
 use crate::server::{ApiError, AppState};
 
@@ -80,7 +80,7 @@ pub async fn calls(
         only_failed,
     ];
     let filter = expr::and_collect(filter.into_iter().flatten()).expect("a time range");
-    let table = user_table(&state, &headers, &scope.id, LIVE).await?;
+    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
     Ok(Json(
         newest(&table, filter).await.map_err(ApiError::internal)?,
     ))

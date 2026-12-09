@@ -3,8 +3,7 @@
 //!
 //! ```text
 //! agent-traces [serve]          # the HTTP server and the replayer role
-//! agent-traces setup [--reset]  # create the tables and their Automations
-//! agent-traces status           # rows, folds, and whether the folded batches are whole
+//! agent-traces setup [--reset]  # create the live table and its Automations
 //! ```
 //!
 //! Configuration is `AGENT_TRACES_*` environment variables; see `config.rs` and the README.
@@ -13,17 +12,14 @@ mod activity;
 mod arrow_util;
 mod auth;
 mod calls;
+mod clients;
 mod config;
 mod control;
 mod conversations;
 mod db;
 mod engine;
 mod events;
-mod followed;
 mod ingest;
-mod insight_counts;
-mod insights;
-mod live;
 mod new_projects;
 mod otlp;
 mod outcomes;
@@ -31,17 +27,11 @@ mod platform;
 mod projects;
 mod reads;
 mod role;
-mod rollup;
 mod selection;
 mod server;
-mod sessions;
 mod setup;
-mod similar;
 mod slices;
-mod snapshot;
-mod status;
 mod subagents;
-mod vectors;
 
 use std::process::ExitCode;
 
@@ -73,13 +63,13 @@ struct Cli {
 enum Command {
     /// Serve the app's routes on AGENT_TRACES_BIND and run the replayer role (the default).
     Serve,
-    /// Create the tables, their Automations and the Vector Indexes where they are missing.
+    /// Create the live table and its Automations where they are missing.
     ///
     /// Creating them needs a user's access token in AGENT_TRACES_SETUP_TOKEN: only a user's or a
     /// workload's own credential may create Automations, not the installation's. Without the
     /// token it checks, as the installation, that both are there.
     Setup {
-        /// Drop the table and its Automations first; the replayer then starts the replay afresh.
+        /// Drop the table and its Automations first.
         #[arg(long)]
         reset: bool,
         /// Seconds between folds.
@@ -89,9 +79,6 @@ enum Command {
         #[arg(long, default_value_t = setup::MAINTAIN_EVERY)]
         maintain_every: u32,
     },
-    /// Print the table's rows and fold Tasks; fail when the folded batches have a gap or an
-    /// observation is there twice.
-    Status,
 }
 
 /// The client operator commands act through: the setup token's holder when it is set, else the
@@ -131,16 +118,6 @@ async fn run(cli: Cli) -> Result<ExitCode> {
             };
             setup::ensure_live(&client, &platform, reset, &intervals).await?;
             Ok(ExitCode::SUCCESS)
-        }
-        Command::Status => {
-            let platform = Platform::from_env()?;
-            let client = operator_client(&platform).await?;
-            let integrity = status::status(&client, &platform.project).await?;
-            Ok(if integrity.missing == 0 && integrity.repeated == 0 {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            })
         }
     }
 }

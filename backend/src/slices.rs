@@ -8,9 +8,6 @@ use arrow_select::take::take_record_batch;
 
 use crate::arrow_util::array_bytes;
 
-/// The most a segment the roller ingests holds, in bytes, within the 128 MiB a segment takes; the
-/// byte count overstates the IPC body.
-pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 /// ScanDAL takes each Arrow record batch only within 64 MiB and 1,000,000 rows, measured by the
 /// buffers the batch holds, which for a slice are its parent's whole buffers.
 pub const RECORD_BATCH_BYTES: usize = 16 * 1024 * 1024;

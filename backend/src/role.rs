@@ -1,60 +1,64 @@
-//! The replayer: a background role of the backend that keeps `events` growing.
+//! The replayer: a background role of the backend that plays the replay's sessions as a fleet of
+//! coding agents, each exporting its OpenTelemetry logs to the app's `/v1/logs` (see `engine` and
+//! `clients`). Its sessions reach `events` the way every connected agent's do.
 //!
-//! It acts as the Application's installation, never as a signed-in user. Only one backend
-//! replays a project at a time: the role holds a PostgreSQL lease, and a second backend waits for
-//! it, because each replayer ingests through a writer of its own and two would store every batch
-//! twice.
+//! Only one backend replays the demo at a time: the role holds a PostgreSQL lease, since two would
+//! play every session twice. Holding it, the role connects the demo Project as a user connects
+//! theirs and mints an ingest key, revoking the keys of earlier runs.
 //!
-//! Every interval it reads its settings. Stopped, it ingests nothing; started again, it resumes
-//! with the schedule shifted by the stop. A new rate or pace applies from the next batch on.
-//!
-//! Resuming: the state after batch N is stored before N is ingested. On start the role folds
-//! every segment earlier runs stored, so the table holds every batch that reached it, then
-//! resumes from the state of the newest `batch_seq` in the table and forgets the states of later
-//! batches, which never reached it. It finds that batch among the rows folded since the newest
-//! row a fold watcher recorded in a state, and reads the whole table only when none has.
+//! Every tick the players send the exports they reached, each as a request of its own, retried as
+//! OTLP exporters retry. Every second the role reads its settings; stopped, it plays nothing, and
+//! started again it plays a new run. Every round it logs and records what it delivered, which the
+//! replayer controls show.
 
+use std::io::{self, Write as _};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
-use arrow_array::RecordBatch;
-use arrow_schema::SchemaRef;
-use chrono::Utc;
+use anyhow::Result;
+use axum::body::Bytes;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use parking_lot::Mutex;
+use prost::Message as _;
 use rand::Rng as _;
-use spiral::scandal::api::Segment;
-use spiral::{Client, Table};
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use reqwest_middleware::reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
+use reqwest_middleware::reqwest::{Client as Http, Response, StatusCode};
+use serde_json::json;
+use tokio::sync::{Semaphore, watch};
+use tokio::time::MissedTickBehavior;
 
-use crate::arrow_util::cast_to;
 use crate::config::Config;
-use crate::db::{Lease, Store};
-use crate::engine::{BatchTimings, FoldStatus, Replay, ReplayState, now_ns};
+use crate::db::{Lease, Store, Tenant};
+use crate::engine::{Replay, now_ns};
+use crate::ingest::mint_key;
 use crate::log;
-use crate::platform::{
-    BRANCH, LIVE, POOL, drain, embedded_installation_client, folded_since, main_head, newest_batch,
-};
-use crate::rollup::run_roller;
-use crate::slices::{RECORD_BATCH_BYTES, record_batches};
+use crate::platform::{POOL, embedded_installation_client, installation_organization};
 
 const RETRY: Duration = Duration::from_secs(30);
-const INGEST_ATTEMPTS: u32 = 30;
-/// How often the replayer looks how far folds have reached.
-const FOLD_CHECK: Duration = Duration::from_secs(15);
+/// How often the players send the exports they reached.
+const TICK: Duration = Duration::from_millis(250);
+const SETTINGS_EVERY: Duration = Duration::from_secs(1);
+/// How often the role logs and records what it delivered, and renews its lease.
+const ROUND: Duration = Duration::from_secs(10);
+/// Exports on their way at once. Past it a new export is dropped, as an exporter's queue drops
+/// records once full.
+const IN_FLIGHT: usize = 8192;
+/// How an export is retried: on a transport error, 429, 502, 503 or 504, as OTLP/HTTP says, after
+/// the `Retry-After` the server sends or a backoff that doubles from 1 s.
+const ATTEMPTS: u32 = 5;
+/// How long one attempt may take: `OTEL_EXPORTER_OTLP_TIMEOUT`'s default.
+const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest a `Retry-After` may hold an export, which holds one of the `IN_FLIGHT` places.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+/// Who the role's ingest keys name as their creator.
+const KEY_CREATOR: &str = "replayer";
 
 pub struct ReplayerRole {
     config: Arc<Config>,
     store: Store,
-}
-
-/// Where the table ends once the role has folded what earlier runs ingested: its newest batch,
-/// and a row ID that the rows later folds append follow.
-#[derive(Clone, Copy, Debug, Default)]
-struct Resumed {
-    batch: Option<i64>,
-    row: u64,
 }
 
 /// The process's resident memory in MB, where Linux reports it: what Cloud Run's limit counts.
@@ -75,76 +79,6 @@ async fn wait(stopping: &mut watch::Receiver<bool>, duration: Duration) -> bool 
     }
     let _ = tokio::time::timeout(duration, stopping.changed()).await;
     *stopping.borrow()
-}
-
-/// Looks every FOLD_CHECK how far folds have reached and how long the batches ingested after
-/// that have waited, logs it, and keeps it in `status` for the next batch's state, where the app
-/// reads it and a restart finds the row to resume from. It reads only the rows from the newest
-/// row it has seen on, starting at `resumed`'s.
-async fn watch_folds(
-    client: Client,
-    project: String,
-    store: Store,
-    status: Arc<Mutex<Option<FoldStatus>>>,
-    resumed: Resumed,
-) {
-    let mut from = resumed.row;
-    let mut folded = resumed.batch;
-    loop {
-        tokio::time::sleep(FOLD_CHECK).await;
-        let measured = async {
-            let head = main_head(&client, &project).await?;
-            let (batch, newest_row) = folded_since(&head, from).await?;
-            from = newest_row.unwrap_or(from);
-            folded = folded.max(batch);
-            let (waiting, oldest) = store.unfolded(&project, folded.unwrap_or(-1)).await?;
-            let now = Utc::now();
-            anyhow::Ok(FoldStatus {
-                batch: folded,
-                row: Some(from),
-                waiting,
-                lag_ms: oldest.map_or(0, |at| (now - at).num_milliseconds().max(0)),
-                measured_at_ms: now.timestamp_millis(),
-            })
-        }
-        .await;
-        match measured {
-            Ok(fold) => {
-                log!(
-                    "replayer: folds reached batch {}; {} batches wait, the oldest for {:.1}s",
-                    fold.batch.map_or("none".to_owned(), |b| b.to_string()),
-                    fold.waiting,
-                    fold.lag_ms as f64 / 1e3,
-                );
-                *status.lock() = Some(fold);
-            }
-            Err(error) => log!("replayer: looking at folds failed: {error:#}"),
-        }
-    }
-}
-
-/// Ingest `batches` as one segment, retrying with the same rows after an error: the handle's
-/// writer then stores them once.
-pub(crate) async fn ingest(table: &Table, batches: &[RecordBatch]) -> Result<Segment> {
-    let schema = batches
-        .first()
-        .ok_or_else(|| anyhow!("an empty batch"))?
-        .schema();
-    let mut attempt = 0;
-    loop {
-        match table.ingest((Arc::clone(&schema), batches.to_vec())).await {
-            Ok(segment) => return Ok(segment),
-            Err(error) if attempt + 1 < INGEST_ATTEMPTS => {
-                attempt += 1;
-                let message: String = error.to_string().chars().take(200).collect();
-                log!("ingest failed, retrying ({attempt}/{INGEST_ATTEMPTS}): {message}");
-                let backoff = (0.5 * 2f64.powi(attempt.min(6) as i32 - 1)).min(10.0);
-                let jitter = 0.5 + rand::rng().random::<f64>();
-                tokio::time::sleep(Duration::from_secs_f64(backoff * jitter)).await;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
 }
 
 impl ReplayerRole {
@@ -177,205 +111,263 @@ impl ReplayerRole {
         }
     }
 
-    async fn recover(&self, client: &spiral::Client) -> Result<(Option<ReplayState>, Resumed)> {
-        let project = &self.config.platform.project;
-        log!("replayer: folding what earlier runs ingested");
-        drain(client, project, LIVE).await?;
-        let head = main_head(client, project).await?;
-        // A row a watcher saw stays in the table, so the rows from it on hold the newest batch.
-        let mut newest = (None, None);
-        if let Some(seen) = self.store.seen_row(project).await? {
-            newest = folded_since(&head, seen).await?;
-        }
-        if newest.0.is_none() {
-            newest = newest_batch(&head, LIVE).await?;
-        }
-        let (Some(batch), row) = newest else {
-            self.store.forget_after(project, -1).await?;
-            return Ok((None, Resumed::default()));
-        };
-        let state = self.store.state(project, batch).await?.ok_or_else(|| {
-            anyhow!(
-                "{LIVE} ends at batch {batch}, but the database has no state for it; \
-                 run `agent-traces setup --reset` to start the replay again"
-            )
-        })?;
-        self.store.forget_after(project, batch).await?;
-        let resumed = Resumed {
-            batch: Some(batch),
-            row: row.unwrap_or(0),
-        };
-        Ok((Some(state), resumed))
-    }
-
     async fn serve(&self, lease: &Lease, stopping: &mut watch::Receiver<bool>) -> Result<()> {
         let config = &self.config;
         let project = &config.platform.project;
         let client = embedded_installation_client(&config.platform).await?;
-        let mut replay = Replay::open(&client, project, config.interval_ns()).await?;
-        let (sessions, rows) = replay.pool_size();
+        let mut replay = Replay::open(&client, project).await?;
+        let pool = replay.pool_size();
         log!(
-            "replayer: read {POOL}: {sessions} sessions, {rows} rows; {} MB resident",
+            "replayer: read {POOL}: {} sessions as {} exports of {} records, {:.3} exports per \
+             session-second; {} MB resident",
+            pool.sessions,
+            pool.exports,
+            pool.records,
+            pool.exports_per_session_second,
             resident_mb()
         );
-        // One handle for the whole run, so its segments come from one writer, numbered in order.
-        let table = client.project(project)?.table(BRANCH, LIVE).await?;
-        let schema = table.schema().await?;
-        let (mut state, resumed) = self.recover(&client).await?;
-        match &state {
-            Some(state) => log!("replayer: resuming after batch {}", state.batch_seq),
-            None => log!("replayer: starting afresh"),
-        }
-        let fold = Arc::new(Mutex::new(None));
-        let watcher = tokio::spawn(watch_folds(
-            client.clone(),
-            project.clone(),
-            self.store.clone(),
-            Arc::clone(&fold),
-            resumed,
-        ));
-        let roller = tokio::spawn(run_roller(
-            client.clone(),
-            project.clone(),
-            Arc::clone(&fold),
-        ));
-        let served = self
-            .replay(
-                lease,
-                &mut replay,
-                &table,
-                &schema,
-                &mut state,
-                &fold,
-                stopping,
-            )
-            .await;
-        watcher.abort();
-        roller.abort();
-        served
+        let key = self.connect().await?;
+        let exporter = Exporter::new(config.otlp_endpoint.clone(), key)?;
+        log!("replayer: exporting to {}", config.otlp_endpoint);
+        self.replay(lease, &mut replay, &exporter, stopping).await
     }
 
-    /// Takes and ingests due batches until the role stops, following the settings each interval.
-    #[expect(clippy::too_many_arguments)]
+    /// Connects the demo Project as a user connects theirs, and mints the run's ingest key in
+    /// place of earlier runs'.
+    async fn connect(&self) -> Result<String> {
+        let project = &self.config.platform.project;
+        let tenant = Tenant {
+            project: project.clone(),
+            organization: installation_organization(&self.config.platform).await?,
+        };
+        self.store.connect_tenant(&tenant, KEY_CREATOR).await?;
+        let revoked = self.store.revoke_keys_by(project, KEY_CREATOR).await?;
+        let key = mint_key(&self.store, project, KEY_CREATOR).await?;
+        log!(
+            "replayer: minted ingest key {}, revoked {revoked} earlier",
+            key.prefix
+        );
+        Ok(key.secret)
+    }
+
+    /// Plays the replay until the role stops, following the settings every second.
     async fn replay(
         &self,
         lease: &Lease,
         replay: &mut Replay,
-        table: &Table,
-        schema: &SchemaRef,
-        state: &mut Option<ReplayState>,
-        fold: &Mutex<Option<FoldStatus>>,
+        exporter: &Exporter,
         stopping: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let config = &self.config;
-        let project = &config.platform.project;
-        let interval = Duration::from_secs_f64(config.interval_seconds);
-        // The sessions the replay plays at once; None until it (re)starts.
-        let mut applied: Option<u32> = None;
+        let project = &self.config.platform.project;
+        let mut round = self.store.next_round(project).await?;
+        let mut ticks = tokio::time::interval(TICK);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let (mut read_at, mut round_at) = (Instant::now() - SETTINGS_EVERY, Instant::now());
         while !*stopping.borrow() {
-            let tick = Instant::now();
-            lease.check().await?;
-            let settings = self.store.settings(project).await?;
-            if !settings.running {
-                applied = None;
-                wait(stopping, interval).await;
-                continue;
+            tokio::select! {
+                _ = ticks.tick() => {}
+                _ = stopping.changed() => continue,
             }
-            if applied != Some(settings.active_sessions) {
-                replay.start(
-                    state.as_ref(),
-                    settings.active_sessions,
-                    now_ns(),
-                    applied.is_none(),
-                );
-                applied = Some(settings.active_sessions);
-            }
-            // Each batch is shaped while the one before it uploads. The writer stores one segment
-            // at a time, so batches reach the table, and their states the database, in order.
-            let mut uploading: Option<Upload> = None;
-            loop {
-                let taken = if *stopping.borrow() {
-                    None
-                } else {
-                    replay
-                        .take(now_ns(), config.max_batch_rows)?
-                        .map(|(rows, next)| (rows, next, replay.timings()))
-                };
-                if let Some(upload) = uploading.take() {
-                    *state = Some(self.finish(project, upload).await?);
+            if read_at.elapsed() >= SETTINGS_EVERY {
+                read_at = Instant::now();
+                let settings = self.store.settings(project).await?;
+                match (settings.running, replay.players()) {
+                    (false, Some(_)) => replay.stop(),
+                    (true, players) if players != Some(settings.active_sessions) => {
+                        replay.play(settings.active_sessions, now_ns());
+                    }
+                    _ => {}
                 }
-                let Some((rows, mut next, took)) = taken else {
-                    break;
-                };
-                next.fold = *fold.lock();
-                self.store.save(project, &next, rows.num_rows()).await?;
-                uploading = Some(Upload::start(table, schema, rows, next, took));
             }
-            wait(stopping, interval.saturating_sub(tick.elapsed())).await;
+            for due in replay.take(now_ns()) {
+                let (request, records) = replay.request(&due);
+                exporter.send(request, records);
+            }
+            if round_at.elapsed() >= ROUND {
+                round_at = Instant::now();
+                lease.check().await?;
+                let delivered = exporter.tally.take();
+                let players = replay.players().unwrap_or(0);
+                log!(
+                    "replayer: round {round}: {players} sessions delivered {} exports of {} \
+                     records; {} retried, {} failed{}, {} dropped; {} in flight; {} MB resident",
+                    delivered.exports,
+                    delivered.records,
+                    delivered.retried,
+                    delivered.failed,
+                    exporter
+                        .last_failure
+                        .lock()
+                        .take()
+                        .map_or_else(String::new, |why| format!(" ({why})")),
+                    delivered.dropped,
+                    IN_FLIGHT - exporter.in_flight.available_permits(),
+                    resident_mb(),
+                );
+                let state = json!({
+                    "sessions": players,
+                    "exports": delivered.exports,
+                    "retried": delivered.retried,
+                    "failed": delivered.failed,
+                    "dropped": delivered.dropped,
+                });
+                self.store
+                    .record_round(project, round, &state, delivered.records)
+                    .await?;
+                round += 1;
+            }
         }
         Ok(())
     }
-
-    /// Waits for `upload` to store its batch, records it as ingested, and returns its state.
-    async fn finish(&self, project: &str, upload: Upload) -> Result<ReplayState> {
-        let Upload {
-            next,
-            rows,
-            took,
-            started,
-            task,
-        } = upload;
-        let segment = task.await??;
-        self.store.ingested(project, next.batch_seq).await?;
-        let writer: String = segment.writer.to_string().chars().take(13).collect();
-        log!(
-            "replayer: batch {}: {rows} rows ({:.1} MB) from {} sessions, ingested in {:.2}s \
-             (segment {} of writer {writer}); gather {:.2}s, shape {:.2}s; {:.1}s behind; \
-             {} MB resident",
-            next.batch_seq,
-            took.bytes as f64 / 1e6,
-            took.players,
-            started.elapsed().as_secs_f64(),
-            segment.sequence.0,
-            took.gather.as_secs_f64(),
-            took.shape.as_secs_f64(),
-            took.behind.as_secs_f64(),
-            resident_mb(),
-        );
-        Ok(next)
-    }
 }
 
-/// A batch on its way into the table: its rows convert and upload on a task of their own, while
-/// the replay shapes the next batch.
-struct Upload {
-    next: ReplayState,
-    rows: usize,
-    took: BatchTimings,
-    started: Instant,
-    task: JoinHandle<Result<Segment>>,
+/// What the exporter did since the last round.
+#[derive(Default)]
+struct Tally {
+    exports: AtomicU64,
+    records: AtomicU64,
+    retried: AtomicU64,
+    failed: AtomicU64,
+    dropped: AtomicU64,
 }
 
-impl Upload {
-    fn start(
-        table: &Table,
-        schema: &SchemaRef,
-        rows: RecordBatch,
-        next: ReplayState,
-        took: BatchTimings,
-    ) -> Self {
-        let (table, schema) = (table.clone(), Arc::clone(schema));
-        let count = rows.num_rows();
-        let task = tokio::spawn(async move {
-            let batches = record_batches(&cast_to(&rows, &schema)?, RECORD_BATCH_BYTES)?;
-            ingest(&table, &batches).await
-        });
-        Self {
-            next,
-            rows: count,
-            took,
-            started: Instant::now(),
-            task,
+struct Delivered {
+    exports: u64,
+    records: u64,
+    retried: u64,
+    failed: u64,
+    dropped: u64,
+}
+
+impl Tally {
+    fn take(&self) -> Delivered {
+        let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
+        Delivered {
+            exports: take(&self.exports),
+            records: take(&self.records),
+            retried: take(&self.retried),
+            failed: take(&self.failed),
+            dropped: take(&self.dropped),
         }
     }
+}
+
+/// Sends exports to the OTLP endpoint as agents' exporters do: protobuf, gzip, the ingest key in
+/// `x-agents-key`.
+struct Exporter {
+    http: Http,
+    endpoint: Arc<str>,
+    key: Arc<str>,
+    in_flight: Arc<Semaphore>,
+    tally: Arc<Tally>,
+    /// Why the latest export that failed did, for the round's log.
+    last_failure: Arc<Mutex<Option<String>>>,
+}
+
+impl Exporter {
+    fn new(endpoint: String, key: String) -> Result<Self> {
+        Ok(Self {
+            http: Http::builder().timeout(ATTEMPT_TIMEOUT).build()?,
+            endpoint: endpoint.into(),
+            key: key.into(),
+            in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),
+            tally: Arc::default(),
+            last_failure: Arc::default(),
+        })
+    }
+
+    /// Sends `request` on a task of its own, or drops it when too many exports are on their way.
+    fn send(&self, request: ExportLogsServiceRequest, records: usize) {
+        let Ok(permit) = Arc::clone(&self.in_flight).try_acquire_owned() else {
+            self.tally.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let (http, endpoint, key) = (
+            self.http.clone(),
+            Arc::clone(&self.endpoint),
+            Arc::clone(&self.key),
+        );
+        let (tally, last_failure) = (Arc::clone(&self.tally), Arc::clone(&self.last_failure));
+        tokio::spawn(async move {
+            let _permit = permit;
+            let body = gzip(&request.encode_to_vec());
+            drop(request);
+            let delivered = match body {
+                Ok(body) => deliver(&http, &endpoint, &key, body.into(), &tally).await,
+                Err(error) => Err(format!("compressing: {error}")),
+            };
+            match delivered {
+                Ok(()) => {
+                    tally.exports.fetch_add(1, Ordering::Relaxed);
+                    tally.records.fetch_add(records as u64, Ordering::Relaxed);
+                }
+                Err(why) => {
+                    tally.failed.fetch_add(1, Ordering::Relaxed);
+                    *last_failure.lock() = Some(why);
+                }
+            }
+        });
+    }
+}
+
+/// Posts `body` until the endpoint accepts it, retrying what OTLP/HTTP says to retry; why it
+/// failed otherwise.
+async fn deliver(
+    http: &Http,
+    endpoint: &str,
+    key: &str,
+    body: Bytes,
+    tally: &Tally,
+) -> Result<(), String> {
+    let mut attempt = 1;
+    loop {
+        let sent = http
+            .post(endpoint)
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .header(CONTENT_ENCODING, "gzip")
+            .header("x-agents-key", key)
+            .body(body.clone())
+            .send()
+            .await;
+        let (why, retry_after) = match sent {
+            Ok(response) if response.status().is_success() => return Ok(()),
+            Ok(response) if is_retryable(response.status()) => (
+                format!("HTTP {}", response.status()),
+                retry_after(&response),
+            ),
+            Ok(response) => return Err(format!("HTTP {}", response.status())),
+            Err(error) => (error.without_url().to_string(), None),
+        };
+        if attempt == ATTEMPTS {
+            return Err(why);
+        }
+        tally.retried.fetch_add(1, Ordering::Relaxed);
+        let backoff =
+            Duration::from_secs(1 << (attempt - 1)).mul_f64(rand::rng().random_range(0.8..1.2));
+        tokio::time::sleep(retry_after.unwrap_or(backoff)).await;
+        attempt += 1;
+    }
+}
+
+fn is_retryable(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+/// The delay a `Retry-After` of seconds asks for, up to `MAX_RETRY_AFTER`.
+fn retry_after(response: &Response) -> Option<Duration> {
+    let seconds = response
+        .headers()
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+}
+
+fn gzip(bytes: &[u8]) -> io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(bytes.len() / 4), Compression::fast());
+    encoder.write_all(bytes)?;
+    encoder.finish()
 }

@@ -55,15 +55,6 @@ fn list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// The few numbers the live view shows per session.
-pub(crate) fn brief(attributes: &Map<String, Value>) -> [Value; 3] {
-    [
-        json!(number(attributes.get("session_success"))),
-        json!(text(attributes.get("user_persona"))),
-        json!(number(attributes.get("agent_percentage"))),
-    ]
-}
-
 /// A session's whole outcome, for its page.
 pub fn outcome(attributes: &Map<String, Value>, ended_at_ms: Option<i64>) -> Value {
     let get = |name: &str| attributes.get(name);
@@ -132,9 +123,5 @@ mod tests {
         assert_eq!(outcome["intent"], Value::Null);
         assert_eq!(outcome["prompts"], json!(15.0));
         assert_eq!(outcome["endedAt"], json!(42));
-        assert_eq!(
-            brief(&attributes),
-            [json!(88.0), json!("Expert Nitpicker"), json!(16.5)]
-        );
     }
 }

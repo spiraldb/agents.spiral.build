@@ -1,6 +1,6 @@
 import { useNavigate } from "react-router-dom";
 
-import { useNow } from "../data/live.tsx";
+import { useNow } from "../data/now.ts";
 import { conversationTitle, lasted, type ConversationSummary } from "../data/conversations.ts";
 import { shortId } from "../pages/CallsPage.tsx";
 import { agentName, ago, compact, duration, harnessKey, usd } from "../format.ts";

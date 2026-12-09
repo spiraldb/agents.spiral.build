@@ -186,24 +186,11 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
         .status(project)
         .await
         .map_err(ApiError::internal)?;
-    // How far folds had reached when the replay took its last batch.
-    let fold = status
-        .last_batch
-        .as_ref()
-        .and_then(|last| last.fold.as_ref())
-        .map(|fold| {
-            json!({
-                "batch": fold.get("batch"),
-                "waitingBatches": fold.get("waiting"),
-                "lagMs": fold.get("lag_ms"),
-                "measuredAt": fold.get("measured_at_ms"),
-            })
-        });
-    let last_batch = status.last_batch.map(|last| {
+    let last_round = status.last_round.map(|last| {
         json!({
-            "batchSeq": last.batch_seq,
-            "rows": last.rows,
-            "ingestedAt": last.ingested_at.timestamp_millis(),
+            "round": last.round,
+            "records": last.records,
+            "recordedAt": last.recorded_at.timestamp_millis(),
         })
     });
     Ok(json!({
@@ -211,13 +198,12 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
         "activeSessions": settings.active_sessions,
         "revision": settings.revision,
         "active": status.holder_active,
-        "lastBatch": last_batch,
-        // Rows ingested per second, over the last minute and the last 15 minutes.
-        "rowsPerSecond": {
+        "lastRound": last_round,
+        // Records the endpoint accepted per second, over the last minute and the last 15 minutes.
+        "recordsPerSecond": {
             "lastMinute": status.rows_last_minute as f64 / 60.0,
             "last15Minutes": status.rows_last_15_minutes as f64 / 900.0,
         },
-        "fold": fold,
         "canChange": can_change(state, caller, false).await,
     }))
 }
