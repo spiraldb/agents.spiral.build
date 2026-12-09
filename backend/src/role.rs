@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Error, Result};
 use axum::body::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -267,7 +267,13 @@ struct Exporter {
 impl Exporter {
     fn new(endpoint: String, key: String) -> Result<Self> {
         Ok(Self {
-            http: Http::builder().timeout(ATTEMPT_TIMEOUT).build()?,
+            // HTTP/1.1, as Claude Code's exporter sends: a connection for each export on its way.
+            // One HTTP/2 connection carries every export to a host, and Cloud Run's frontend lets
+            // it have 100 requests open, which caps the replay at 100 exports per server round trip.
+            http: Http::builder()
+                .http1_only()
+                .timeout(ATTEMPT_TIMEOUT)
+                .build()?,
             endpoint: endpoint.into(),
             key: key.into(),
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),
@@ -336,7 +342,7 @@ async fn deliver(
                 retry_after(&response),
             ),
             Ok(response) => return Err(format!("HTTP {}", response.status())),
-            Err(error) => (error.without_url().to_string(), None),
+            Err(error) => (format!("{:#}", Error::new(error.without_url())), None),
         };
         if attempt == ATTEMPTS {
             return Err(why);
