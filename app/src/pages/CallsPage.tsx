@@ -33,7 +33,7 @@ export function CallsPage() {
   const tools = ranked(groups, (g) => (g.kind === "tool_result" ? g.tool : undefined), measures.toolCalls);
 
   return (
-    <Page layout="data" title="Calls" description="The newest model requests and tool calls in the range, each linked to its conversation.">
+    <Page layout="workspace" title="Calls" description="The newest model requests and tool calls in the range, each linked to its conversation.">
       <Tabs.Root
         value={type}
         onValueChange={(value) =>

@@ -48,7 +48,7 @@ function add(sum: ModelTotals, g: ActivityGroup): ModelTotals {
 export function ModelsPage() {
   const { selection, loaded, activity } = useActivity();
   return (
-    <Page layout="data" title="Models" description="The models your agents called in the range, and the tokens each one read and wrote.">
+    <Page layout="workspace" title="Models" description="The models your agents called in the range, and the tokens each one read and wrote.">
       <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])}>
         <ReadTime loaded={loaded} />
       </SelectionBar>

@@ -20,7 +20,7 @@ const LATEST = 10;
 export function OverviewPage() {
   const { selection, loaded, activity } = useActivity();
   return (
-    <Page layout="data" title="Overview" description="What your agents did in the range, added up from their events when you open the page.">
+    <Page layout="workspace" title="Overview" description="What your agents did in the range, added up from their events when you open the page.">
       <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])}>
         <ReadTime loaded={loaded} />
       </SelectionBar>

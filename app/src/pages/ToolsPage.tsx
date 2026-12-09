@@ -33,7 +33,7 @@ function add(sum: ToolTotals, g: ActivityGroup): ToolTotals {
 export function ToolsPage() {
   const { selection, loaded, activity } = useActivity();
   return (
-    <Page layout="data" title="Tools" description="The tools your agents called in the range, counted by the results they returned.">
+    <Page layout="workspace" title="Tools" description="The tools your agents called in the range, counted by the results they returned.">
       <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])}>
         <ReadTime loaded={loaded} />
       </SelectionBar>

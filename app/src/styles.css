@@ -200,7 +200,7 @@
 /* ---------- Dashboards: Overview, Models, Tools, Calls ---------- */
 .sp-theme { --at-run: color-mix(in srgb, var(--sp-ink) 22%, transparent); }
 .at-selection .at-read-time { margin-left: auto; }
-.at-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.at-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
 .at-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 16px; }
 .at-chart .sp-card-body { height: 232px; padding: 12px 16px 8px; }
 .at-chart-figure { font: 500 var(--sp-text-body) / 1 var(--sp-font-display); font-variant-numeric: tabular-nums; color: var(--sp-ink); }

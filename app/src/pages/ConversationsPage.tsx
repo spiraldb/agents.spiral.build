@@ -36,7 +36,7 @@ export function ConversationsPage() {
 
   return (
     <Page
-      layout="data"
+      layout="workspace"
       title="Conversations"
       description="Each conversation is a top-level agent session and the subagents it started. Figures count its events in the range."
     >
