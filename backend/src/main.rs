@@ -25,6 +25,7 @@ mod new_projects;
 mod otlp;
 mod outcomes;
 mod platform;
+mod prices;
 mod projects;
 mod reads;
 mod role;

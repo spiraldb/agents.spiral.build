@@ -174,7 +174,7 @@ function SpanDetails({ span, origin }: { span: Span; origin: number }) {
         {span.kind === "llm" && <div><dt>Input</dt><dd>{compact(e?.inputTokens ?? 0)}</dd></div>}
         {span.kind === "llm" && <div><dt>Output</dt><dd>{compact(e?.outputTokens ?? 0)}</dd></div>}
         {span.kind === "llm" && e?.cacheReadTokens ? <div><dt>Cache read</dt><dd>{compact(e.cacheReadTokens)}</dd></div> : null}
-        {span.kind === "llm" && e?.costUsd ? <div><dt>Cost</dt><dd>{usd(e.costUsd)}</dd></div> : null}
+        {span.kind === "llm" && e?.costUsd ? <div><dt>Reported cost</dt><dd>{usd(e.costUsd)}</dd></div> : null}
         {span.kind === "tool" && <div><dt>Result</dt><dd>{span.result ? (span.isFailed ? <span className="at-failed">Failed</span> : "Returned") : "None yet"}</dd></div>}
       </dl>
       {text && (

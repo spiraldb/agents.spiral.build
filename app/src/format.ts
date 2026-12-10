@@ -41,6 +41,15 @@ export function modelName(model: string | undefined): string | undefined {
   return model.replace(/^.*\//, "").replace(/^claude-/, "").replace(/-\d{8}$/, "");
 }
 
+/**
+ * A person as agents report them: an email or account name as it is, an opaque ID (Claude Code's
+ * hashed `user.id`, an account UUID) by its first characters.
+ */
+export function personName(user: string | undefined): string {
+  if (!user) return "Not reported";
+  return /^[0-9a-f-]{20,}$/i.test(user) ? `Person ${user.slice(0, 8)}` : user;
+}
+
 export function repoName(repo: string | undefined): string | undefined {
   return repo?.replace(/^https?:\/\/github\.com\//, "");
 }

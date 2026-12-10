@@ -6,20 +6,30 @@ import type { ReactNode } from "react";
 import type { NamedSeries } from "../data/activity.ts";
 import type { Loaded } from "../data/load.ts";
 import { PRESETS, type PresetId, type useSelection } from "../data/selection.ts";
-import { agentName } from "../format.ts";
+import { agentName, personName, repoName } from "../format.ts";
 
 type SelectionControls = ReturnType<typeof useSelection>;
 
+/** The values a filter offers: those in the range, and the one picked even when it has none. */
+function offer(values: readonly string[], picked: string | undefined): readonly string[] {
+  return picked && !values.includes(picked) ? [picked, ...values] : values;
+}
+
 /**
- * The range and agent a page reads, and a way to read it again. `agents` are the ones to offer;
- * the one picked is always offered.
+ * The range, agent, person and repository a page reads, and a way to read it again. `agents`,
+ * `people` and `repos` are the ones to offer; the one picked is always offered. A filter with
+ * nothing to offer is not drawn.
  */
-export function SelectionBar({ selection, agents, children }: {
+export function SelectionBar({ selection, agents, people = [], repos = [], children }: {
   selection: SelectionControls;
   agents: readonly string[];
+  people?: readonly string[];
+  repos?: readonly string[];
   children?: ReactNode;
 }) {
-  const offered = selection.agent && !agents.includes(selection.agent) ? [selection.agent, ...agents] : agents;
+  const offered = offer(agents, selection.agent);
+  const offeredPeople = offer(people, selection.user);
+  const offeredRepos = offer(repos, selection.repo);
   return (
     <div className="at-toolbar at-selection">
       <NativeSelect
@@ -39,6 +49,22 @@ export function SelectionBar({ selection, agents, children }: {
           <option key={agent} value={agent}>{agentName(agent)}</option>
         ))}
       </NativeSelect>
+      {offeredPeople.length > 0 && (
+        <NativeSelect aria-label="Person" className="at-select" value={selection.user ?? ""} onChange={(e) => selection.setUser(e.target.value || undefined)}>
+          <option value="">Everyone</option>
+          {offeredPeople.map((user) => (
+            <option key={user} value={user}>{personName(user)}</option>
+          ))}
+        </NativeSelect>
+      )}
+      {offeredRepos.length > 0 && (
+        <NativeSelect aria-label="Repository" className="at-select" value={selection.repo ?? ""} onChange={(e) => selection.setRepo(e.target.value || undefined)}>
+          <option value="">All repositories</option>
+          {offeredRepos.map((repo) => (
+            <option key={repo} value={repo}>{repoName(repo)}</option>
+          ))}
+        </NativeSelect>
+      )}
       {children}
       <IconButton size="sm" label="Read again" icon={<Icon name="refresh" size={14} />} onClick={selection.refresh} />
     </div>
@@ -68,7 +94,7 @@ export const staleClass = (loaded: Loaded<unknown>) => (loaded.status === "ready
 
 /** An empty range: nothing to draw, and what to try. */
 export function EmptyRange({ what }: { what: string }) {
-  return <EmptyState compact title={`No ${what} in this range`} description="Pick a longer range, or another agent." />;
+  return <EmptyState compact title={`No ${what} in this range`} description="Pick a longer range, or another agent, person or repository." />;
 }
 
 /** A chart's key: each series by its name, color and total, and opens it when it can be opened. */

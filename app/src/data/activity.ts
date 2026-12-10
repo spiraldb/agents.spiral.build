@@ -5,7 +5,7 @@ import { projectApi } from "./projects.ts";
 import { useSelection } from "./selection.ts";
 
 /** The rows of one bucket, agent, kind, failure and breakdown, added up: model and tool by
- * default, or the person or repository the read was asked for. */
+ * default, or the person or repository the read was asked for, with the model. */
 export interface ActivityGroup {
   bucket: number;
   agent?: string;
@@ -25,8 +25,9 @@ export interface ActivityGroup {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
-  /** Null when no row of the group reported a cost. */
-  costUsd?: number;
+  /** The group's tokens at its model's list prices; undefined when the model has none, so its
+   * tokens are unpriced. */
+  estimatedCostUsd?: number;
   durationMs: number;
   /** Rows that reported a duration. */
   timed: number;
@@ -35,11 +36,16 @@ export interface ActivityGroup {
 
 export interface Activity {
   bucketMs: number;
+  /** The day the list prices behind the estimated costs were checked. */
+  pricesChecked: string;
   /** Whether the range had more groups than one read keeps apart. */
   isTruncated: boolean;
   groups: ActivityGroup[];
   /** Every bucket start in the range, oldest first. */
   buckets: number[];
+  /** In a read by person or repository: the sessions of each, by its value; rows that report none
+   * count under undefined. */
+  sessions?: Map<string | undefined, number>;
 }
 
 /** What a read groups by besides bucket, agent, kind and failure: model and tool when undefined. */
@@ -52,7 +58,13 @@ export function activityUrl(query: URLSearchParams, by?: ActivityBy): string {
 }
 
 export async function loadActivity(url: string, query: URLSearchParams): Promise<Activity> {
-  const got = await api<{ bucketMs: number; isTruncated: boolean; groups: Record<string, unknown[]> }>(url);
+  const got = await api<{
+    bucketMs: number;
+    pricesChecked: string;
+    isTruncated: boolean;
+    groups: Record<string, unknown[]>;
+    sessions?: Record<string, unknown[]>;
+  }>(url);
   const groups = rowsOf(got.groups).map(
     (g): ActivityGroup => ({
       bucket: num(g.bucket) ?? 0,
@@ -69,7 +81,7 @@ export async function loadActivity(url: string, query: URLSearchParams): Promise
       outputTokens: num(g.output_tokens) ?? 0,
       cacheReadTokens: num(g.cache_read_tokens) ?? 0,
       cacheWriteTokens: num(g.cache_write_tokens) ?? 0,
-      costUsd: num(g.cost_usd),
+      estimatedCostUsd: num(g.estimated_cost_usd),
       durationMs: num(g.duration_ms) ?? 0,
       timed: num(g.timed) ?? 0,
       maxDurationMs: num(g.max_duration_ms),
@@ -79,17 +91,21 @@ export async function loadActivity(url: string, query: URLSearchParams): Promise
   const toMs = Number(query.get("to_ms"));
   const buckets: number[] = [];
   for (let at = Math.floor(fromMs / got.bucketMs) * got.bucketMs; at < toMs; at += got.bucketMs) buckets.push(at);
-  return { bucketMs: got.bucketMs, isTruncated: got.isTruncated, groups, buckets };
+  const sessions = got.sessions && new Map(rowsOf(got.sessions).map((r) => [str(r.user_id ?? r.repo), num(r.sessions) ?? 0]));
+  return { bucketMs: got.bucketMs, pricesChecked: got.pricesChecked, isTruncated: got.isTruncated, groups, buckets, sessions };
+}
+
+function allTokens(g: ActivityGroup): number {
+  return g.inputTokens + g.outputTokens + g.cacheReadTokens + g.cacheWriteTokens;
 }
 
 /** What the pages count, the same way on every page and in every read. */
 export const measures = {
-  /** An agent run starts with a prompt, the user's or a subagent's. */
+  /** An agent run starts with a prompt, the developer's or a subagent's. */
   agentRuns: (g: ActivityGroup) => (g.kind === "prompt" ? g.rows : 0),
   /** A request to a model: agents report each one's usage once, on the request or on the first row
    * of the message the model returned. */
   llmCalls: (g: ActivityGroup) => g.llmCalls,
-  /** A model's answer to the user. */
   toolCalls: (g: ActivityGroup) => (g.kind === "tool_result" ? g.rows : 0),
   toolFailures: (g: ActivityGroup) => (g.kind === "tool_result" && g.failed ? g.rows : 0),
   /** Failed tools and failed model requests. */
@@ -100,7 +116,14 @@ export const measures = {
   outputTokens: (g: ActivityGroup) => g.outputTokens,
   cacheReadTokens: (g: ActivityGroup) => g.cacheReadTokens,
   cacheWriteTokens: (g: ActivityGroup) => g.cacheWriteTokens,
-  cost: (g: ActivityGroup) => g.costUsd ?? 0,
+  /** Estimated: each model's tokens at its list prices. */
+  cost: (g: ActivityGroup) => g.estimatedCostUsd ?? 0,
+  /** Tokens of every type, cached included: what a cost is estimated from. */
+  allTokens,
+  /** Tokens of a model without list prices, which no estimate includes. */
+  unpricedTokens: (g: ActivityGroup) => (g.estimatedCostUsd === undefined ? allTokens(g) : 0),
+  /** Failed model requests: they report no usage, so they are not LLM calls. */
+  failedRequests: (g: ActivityGroup) => (g.kind === "api_error" ? g.rows : 0),
 } satisfies Record<string, (g: ActivityGroup) => number>;
 
 export type Measure = (g: ActivityGroup) => number;
@@ -111,8 +134,11 @@ export function total(groups: readonly ActivityGroup[], measure: Measure): numbe
   return sum;
 }
 
-/** Whether any group reported a cost: agents that report none leave the cost columns empty. */
-export const hasCost = (groups: readonly ActivityGroup[]) => groups.some((g) => (g.costUsd ?? 0) > 0);
+/** The share of the groups' tokens whose model has no list price, 0 when they used none. */
+export function unpricedShare(groups: readonly ActivityGroup[]): number {
+  const tokens = total(groups, measures.allTokens);
+  return tokens ? total(groups, measures.unpricedTokens) / tokens : 0;
+}
 
 /** A measure per bucket for one name. */
 export interface NamedSeries {
@@ -252,3 +278,19 @@ export function useActivity() {
 export const modelOf = (g: ActivityGroup) => (g.model && g.model !== "<synthetic>" ? g.model : undefined);
 /** A group's agent by its name. */
 export const agentOf = (g: ActivityGroup) => agentName(g.agent);
+
+/** The URL's selection read by person or repository, shared by the pages that use it. */
+export function useBreakdown(by: ActivityBy | undefined) {
+  const selection = useSelection();
+  const url = by ? activityUrl(selection.query, by) : undefined;
+  return useLoad(url, () => loadActivity(url!, selection.query), { keepPrevious: true });
+}
+
+/** The people or repositories with rows in the URL's selection, most rows first. */
+export function useBreakdownValues(by: ActivityBy): string[] {
+  const loaded = useBreakdown(by);
+  if (loaded.status !== "ready") return [];
+  const valueOf = (g: ActivityGroup) => (by === "user" ? g.user : g.repo);
+  const rows = totalsBy(loaded.value.groups, valueOf, (sum: number, g) => sum + g.rows, () => 0);
+  return [...rows].sort((a, b) => b[1] - a[1]).map(([value]) => value);
+}

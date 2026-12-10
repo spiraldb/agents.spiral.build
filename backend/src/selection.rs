@@ -28,16 +28,20 @@ const BUCKET_SECONDS: [u64; 12] = [
     10, 30, 60, 300, 900, 1_800, 3_600, 10_800, 21_600, 43_200, 86_400, 604_800,
 ];
 
-/// Rows observed from `from_ms` up to, not including, `to_ms`, and of `agent` when it is given.
-#[derive(Clone, Debug)]
+/// Rows observed from `from_ms` up to, not including, `to_ms`, and of `agent`, the person `user`
+/// and the repository `repo` when they are given. Agents put the person and the repository on
+/// every row of a session, so their rows are the whole of that person's or repository's sessions.
+#[derive(Clone, Debug, Default)]
 pub struct Selection {
     pub from_ms: i64,
     pub to_ms: i64,
     pub agent: Option<String>,
+    pub user: Option<String>,
+    pub repo: Option<String>,
 }
 
 impl Selection {
-    /// `from_ms`, `to_ms` and `agent` from a query. The range ends now and spans `default_span_ms`
+    /// `from_ms`, `to_ms`, `agent`, `user` and `repo` from a query. The range ends now and spans `default_span_ms`
     /// unless the query says otherwise.
     pub fn from_query(
         query: &HashMap<String, String>,
@@ -52,11 +56,13 @@ impl Selection {
         if from_ms >= to_ms {
             return Err(ApiError::new(422, "from_ms must be before to_ms"));
         }
-        let agent = query.get("agent").filter(|a| !a.is_empty()).cloned();
+        let named = |name: &str| query.get(name).filter(|value| !value.is_empty()).cloned();
         Ok(Self {
             from_ms,
             to_ms,
-            agent,
+            agent: named("agent"),
+            user: named("user"),
+            repo: named("repo"),
         })
     }
 
@@ -72,13 +78,18 @@ impl Selection {
                 timestamp_literal(self.to_ms.saturating_mul(NS_PER_MS))?,
             ),
         );
-        Ok(match &self.agent {
-            Some(agent) => expr::and(
-                observed,
-                expr::eq(expr::col("agent"), expr::lit(agent.as_str())),
-            ),
-            None => observed,
-        })
+        let equal = |column: &str, value: &Option<String>| {
+            value
+                .as_deref()
+                .map(|value| expr::eq(expr::col(column), expr::lit(value)))
+        };
+        let terms = [
+            Some(observed),
+            equal("agent", &self.agent),
+            equal("user_id", &self.user),
+            equal("repo", &self.repo),
+        ];
+        Ok(expr::and_collect(terms.into_iter().flatten()).expect("a time range"))
     }
 
     /// The narrowest bucket, in seconds, that cuts the range into at most `MAX_BUCKETS`.
@@ -201,7 +212,7 @@ mod tests {
         Selection {
             from_ms: 0,
             to_ms: span_ms,
-            agent: None,
+            ..Selection::default()
         }
     }
 

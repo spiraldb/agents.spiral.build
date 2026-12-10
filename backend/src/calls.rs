@@ -49,8 +49,8 @@ const COLUMNS: [&str; 17] = [
 ];
 
 /// `GET /calls?type=llm|tool|prompt|error|api_error&from_ms=&to_ms=&agent=&model=&tool=&user=&repo=&failed=`:
-/// the range's newest rows of a type, of one model, tool, person or repository, or only failed
-/// tool calls, when the query says so.
+/// the range's newest rows of a type, of one model, tool, person or repository (which the
+/// selection filters), or only failed tool calls, when the query says so.
 pub async fn calls(
     State(state): State<AppState>,
     scope: ProjectScope,
@@ -92,8 +92,6 @@ pub async fn calls(
         Some(of_type),
         equal("model", "model"),
         equal("tool_name", "tool"),
-        equal("user_id", "user"),
-        equal("repo", "repo"),
         only_failed,
     ];
     let filter = expr::and_collect(filter.into_iter().flatten()).expect("a time range");

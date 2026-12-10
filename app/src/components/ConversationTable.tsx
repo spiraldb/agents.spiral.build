@@ -38,17 +38,17 @@ export interface ConversationLinkState {
   back?: string;
 }
 
-/** The columns' bars while the sessions are read: the cost column waits for the answer. */
+/** The columns' bars while the sessions are read. */
 const SKELETON_COLUMNS: SkeletonColumn[] = [
   { label: "Session", width: "80%" },
   { label: "Agent", width: "88px" },
   { label: "Tools", width: "110px" },
   { label: "Last activity", isNum: true, width: "56px" },
   { label: "Duration", isNum: true, width: "44px" },
-  { label: "LLM calls", isNum: true, width: "32px" },
   { label: "Tool calls", isNum: true, width: "32px" },
-  { label: "Errors", isNum: true, width: "20px" },
+  { label: "Failures", isNum: true, width: "20px" },
   { label: "Tokens", isNum: true, width: "40px" },
+  { label: "Cost", isNum: true, width: "44px" },
 ];
 /** Skeleton rows the table draws while its first read runs: about one page. */
 const SKELETON_ROWS = 12;
@@ -63,7 +63,6 @@ export function ConversationTable({ conversations, search, emptyText }: {
 }) {
   const now = useNow(5_000);
   const navigate = useNavigate();
-  const withCost = conversations?.some((c) => (c.costUsd ?? 0) > 0) ?? false;
   const open = (c: ConversationSummary) =>
     navigate(conversationPath(c), { state: { title: conversationTitle(c), back: search } satisfies ConversationLinkState });
   return (
@@ -76,11 +75,10 @@ export function ConversationTable({ conversations, search, emptyText }: {
             <th>Tools</th>
             <th className="is-num">Last activity</th>
             <th className="is-num">Duration</th>
-            <th className="is-num">LLM calls</th>
             <th className="is-num">Tool calls</th>
-            <th className="is-num">Errors</th>
+            <th className="is-num">Failures</th>
             <th className="is-num">Tokens</th>
-            {withCost && <th className="is-num">Cost</th>}
+            <th className="is-num">Cost</th>
           </tr>
         </thead>
         <tbody>
@@ -106,18 +104,17 @@ export function ConversationTable({ conversations, search, emptyText }: {
               </td>
               <td className="is-num at-muted">{ago(c.lastSeen, now)}</td>
               <td className="is-num">{duration(lasted(c))}</td>
-              <td className="is-num">{compact(c.llmCalls)}</td>
               <td className="is-num">{compact(c.toolCalls)}</td>
               <td className={`is-num${c.errors ? " at-error-count" : ""}`}>{compact(c.errors)}</td>
               <td className="is-num">{compact(c.inputTokens + c.outputTokens)}</td>
-              {withCost && <td className="is-num">{c.costUsd ? usd(c.costUsd) : <span className="at-empty">—</span>}</td>}
+              <td className="is-num"><EstimatedCost conversation={c} /></td>
             </tr>
           ))}
           {conversations?.length === 0 && (
             <tr>
-              <td className="at-table-empty" colSpan={withCost ? 10 : 9}>
+              <td className="at-table-empty" colSpan={9}>
                 <strong>No sessions.</strong>
-                {emptyText ?? "Pick a longer range, or another agent."}
+                {emptyText ?? "Pick a longer range, or another agent, person or repository."}
               </td>
             </tr>
           )}
@@ -125,6 +122,14 @@ export function ConversationTable({ conversations, search, emptyText }: {
       </table>
     </div>
   );
+}
+
+/** A conversation's estimated cost, and what it leaves out: the tokens of models without list
+ * prices. */
+function EstimatedCost({ conversation: c }: { conversation: ConversationSummary }) {
+  const unpriced = c.unpricedTokens > 0 ? `Leaves out ${compact(c.unpricedTokens)} tokens of models without list prices` : undefined;
+  if (c.estimatedCostUsd === undefined) return <span className="at-muted" title={unpriced}>{unpriced ? "Unpriced" : "—"}</span>;
+  return <span title={unpriced}>{usd(c.estimatedCostUsd)}{unpriced && <span className="at-muted">+</span>}</span>;
 }
 
 /** A conversation's title, or its short ID when nothing in the range names it. */
