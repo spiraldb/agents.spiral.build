@@ -527,7 +527,8 @@ function RowsPanel({ spec, by, name, activity, selection, rows }: {
   );
 }
 
-function CallRow({ call }: { call: Call }) {
+/** One call behind a figure, linked to its session's timeline. */
+export function CallRow({ call }: { call: Call }) {
   const at = call.at ?? call.observedAt;
   const kind = call.kind === "tool_result" ? "tool" : call.kind === "prompt" || call.kind === "api_error" ? undefined : "llm";
   const what = call.kind === "prompt" ? "Prompt" : call.kind === "api_error" ? `Failed request${call.model ? ` to ${call.model}` : ""}` : (call.tool ?? call.model ?? "Call");

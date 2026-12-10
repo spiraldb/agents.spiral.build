@@ -19,6 +19,7 @@ import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useP
 import { homePath, loadProjects, projectName, selectProject, useProjects } from "./data/projects.ts";
 import { ConversationPage } from "./pages/ConversationPage.tsx";
 import { ConversationsPage } from "./pages/ConversationsPage.tsx";
+import { ExposurePage } from "./pages/ExposurePage.tsx";
 import { LoadGeneratorPage } from "./pages/LoadGeneratorPage.tsx";
 import { SetupPage } from "./pages/SetupPage.tsx";
 import { UsagePage } from "./pages/UsagePage.tsx";
@@ -91,6 +92,7 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
           <NavList aria-label="Main">
             <NavRow to="/sessions" icon="list-ordered">Sessions</NavRow>
             <NavRow to="/usage" icon="chart-column">Usage</NavRow>
+            <NavRow to="/exposure" icon="access">Exposure</NavRow>
             <NavRow to="/setup" icon="settings">Setup</NavRow>
           </NavList>
           {isAdmin && (
@@ -110,6 +112,7 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
         <Route path="/sessions" element={<ConversationsPage />} />
         <Route path="/sessions/:id" element={<ConversationPage />} />
         <Route path="/usage" element={<UsagePage />} />
+        <Route path="/exposure" element={<ExposurePage />} />
         <Route path="/setup" element={<SetupPage />} />
         {isAdmin && <Route path="/admin/load-generator" element={<LoadGeneratorPage />} />}
         {/* Earlier pages' addresses, which links and bookmarks still hold, and where Studio returns

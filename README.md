@@ -30,7 +30,7 @@ as a fleet of agents exporting their logs to the app, exactly as connected agent
 
 ## The pages
 
-The app has three pages, each for the Project picked in the top bar:
+The app has four pages, each for the Project picked in the top bar:
 
 - **Sessions** (`/sessions`): the sessions with events in the range, of one agent, person
   (`?user=`) or repository (`?repo=`) when the reader picks one, a page at a time, newest first or
@@ -49,6 +49,14 @@ The app has three pages, each for the Project picked in the top bar:
   repository, a table lists each one's sessions, cost, tokens and tool failure rate; below the
   chart, failure rates by tool and by model. The page opens on cost while list prices cover at
   least half the range's tokens, and on tokens otherwise.
+- **Exposure** (`/exposure`): what the agents' tools reached across the team in the range: the
+  paths they read, searched and edited, by repository, with sensitive paths (environment files,
+  keys, cloud and registry credentials, kube configs, shell history) first; shell commands by the
+  program they start, with those that match a destructive or network pattern first; and the MCP
+  servers and tools they called. Each row counts its calls, sessions and people, and opens the
+  newest calls behind it. The patterns are one list each in `backend/src/exposure.rs`. Claude Code
+  reports paths, commands and MCP servers only with `OTEL_LOG_TOOL_DETAILS=1`; Codex reports
+  commands and MCP servers but no paths, since it reads and edits through the shell and patches.
 
 **Cost** is an estimate: each model's input, output, cache-read and cache-write tokens at its list
 prices (`backend/src/prices.rs`, which names its sources and the day they were checked). A model
@@ -135,6 +143,11 @@ keep in step. The routes, under `/api/projects/{project}`, are:
 - `GET /calls`: the newest rows behind one of the Usage page's figures, without their text: LLM
   calls, tool calls, prompts, errors or failed model requests (`type`), of one agent, model, tool,
   person or repository when the query names one;
+- `GET /exposure`: three aggregates of the range's tool results, by path, by command program and
+  pattern, and by MCP server and tool, each per session and person so the backend counts the
+  sessions and people behind each; sensitive paths are read apart so that a range past the group
+  limit never folds them away. `/calls` takes the same keys (`file`, `program`, `flag`,
+  `mcp_server`, `mcp_tool`) for the rows behind each;
 - `GET /fleet`: the prompts, responses, model requests and tool results of the range's 15 most
   recently active conversations, with their titles and no other text, for the timeline above the
   session list. It returns at most 10,000 rows, the newest, the most a ScanDAL top-k keeps.
