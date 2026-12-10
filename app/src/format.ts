@@ -94,3 +94,8 @@ export function took(ms: number): string {
   if (ms < 10_000) return `${(ms / 1_000).toFixed(1)} s`;
   return duration(ms);
 }
+
+/** A session ID short enough for a table: its first eight characters. */
+export function shortId(id: string): string {
+  return id.length > 12 ? `${id.slice(0, 8)}…` : id;
+}

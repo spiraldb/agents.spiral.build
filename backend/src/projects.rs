@@ -51,10 +51,12 @@ fn is_project_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// `GET /api/projects`: the demo, then the viewer's Projects that this app's installation in
-/// their Organization reaches, as `{projects: [{id, isDemo}], demo, access}`. `access` says
-/// whether the installation reaches every Project, including ones created later, and links to
-/// the Spiral page where the Organization changes which Projects it reaches.
+/// `GET /api/projects`: the viewer's Projects that this app's installation in their Organization
+/// reaches, then the demo, as `{projects: [{id, isDemo, lastExportAt}], demo, access}`.
+/// `lastExportAt` is when the Project's keys last delivered an export, in milliseconds, or null:
+/// one PostgreSQL read tells the pages whether a Project has had events without scanning it.
+/// `access` says whether the installation reaches every Project, including ones created later,
+/// and links to the Spiral page where the Organization changes which Projects it reaches.
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -84,8 +86,21 @@ pub async fn list(
     };
     ids.retain(|id| *id != demo);
     ids.sort();
-    let projects: Vec<Value> = once(json!({ "id": demo, "isDemo": true }))
-        .chain(ids.iter().map(|id| json!({ "id": id, "isDemo": false })))
+    let listed: Vec<String> = ids.iter().cloned().chain(once(demo.clone())).collect();
+    let last_exports = state
+        .store
+        .last_exports(&listed)
+        .await
+        .map_err(ApiError::internal)?;
+    let projects: Vec<Value> = listed
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "isDemo": *id == demo,
+                "lastExportAt": last_exports.get(id).map(|at| at.timestamp_millis()),
+            })
+        })
         .collect();
     Ok(Json(json!({
         "projects": projects,

@@ -1,10 +1,10 @@
-//! `GET /calls`: the newest LLM calls or tool calls in a time range, for the Calls page and the
-//! Models and Tools pages' drill-downs.
+//! `GET /calls`: the newest rows behind one of the Usage page's figures, for its side panel.
 //!
 //! An LLM call is a row that reports a model request's usage: an `api_request` row, or the first
 //! row of the message the model returned. A tool call is a `tool_result` row: every agent reports
-//! a tool once it returned, with whether it failed. Only the newest rows leave ScanDAL, and no text: a row links to its
-//! conversation, whose page reads the rest.
+//! a tool once it returned, with whether it failed. An agent run starts with a `prompt` row. An
+//! error is a failed tool call or a failed model request (`api_error`). Only the newest rows leave
+//! ScanDAL, and no text: a row links to its conversation, whose page reads the rest.
 
 use std::collections::HashMap;
 
@@ -19,7 +19,7 @@ use spiral::expr::{self, Expr};
 use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::read_all;
-use crate::events::TOOL_RESULT;
+use crate::events::{API_ERROR, PROMPT, TOOL_RESULT};
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
 use crate::reads::{expression, json_columns, read_table};
@@ -48,8 +48,9 @@ const COLUMNS: [&str; 17] = [
     "cost_usd",
 ];
 
-/// `GET /calls?type=llm|tool&from_ms=&to_ms=&agent=&model=&tool=&failed=`: the range's newest
-/// calls of a type, of one model or tool, or only failed ones, when the query says so.
+/// `GET /calls?type=llm|tool|prompt|error|api_error&from_ms=&to_ms=&agent=&model=&tool=&user=&repo=&failed=`:
+/// the range's newest rows of a type, of one model, tool, person or repository, or only failed
+/// tool calls, when the query says so.
 pub async fn calls(
     State(state): State<AppState>,
     scope: ProjectScope,
@@ -59,8 +60,22 @@ pub async fn calls(
     let selection = Selection::from_query(&query, None)?;
     let of_type = match query.get("type").map(String::as_str) {
         Some("llm") => llm_call(),
-        Some("tool") => expr::eq(expr::col("kind"), expr::lit(TOOL_RESULT)),
-        _ => return Err(ApiError::new(422, "type must be llm or tool")),
+        Some("tool") => is_kind(TOOL_RESULT),
+        Some("prompt") => is_kind(PROMPT),
+        Some("error") => expr::or(
+            expr::and(
+                is_kind(TOOL_RESULT),
+                expr::eq(expr::col("tool_failed"), expr::lit(true)),
+            ),
+            is_kind(API_ERROR),
+        ),
+        Some("api_error") => is_kind(API_ERROR),
+        _ => {
+            return Err(ApiError::new(
+                422,
+                "type must be llm, tool, prompt, error or api_error",
+            ));
+        }
     };
     let equal = |column: &str, name: &str| {
         query
@@ -77,6 +92,8 @@ pub async fn calls(
         Some(of_type),
         equal("model", "model"),
         equal("tool_name", "tool"),
+        equal("user_id", "user"),
+        equal("repo", "repo"),
         only_failed,
     ];
     let filter = expr::and_collect(filter.into_iter().flatten()).expect("a time range");
@@ -84,6 +101,10 @@ pub async fn calls(
     Ok(Json(
         newest(&table, filter).await.map_err(ApiError::internal)?,
     ))
+}
+
+fn is_kind(kind: &str) -> Expr {
+    expr::eq(expr::col("kind"), expr::lit(kind))
 }
 
 /// The newest rows `filter` keeps, as `/calls` answers.

@@ -107,7 +107,11 @@ def install(spiral_client: spiral.Client, project: str, application: str) -> str
         AppsInstallationRequest(application_id=application, projects=projects, scopes=SCOPES)
     )
     approved = installation.approved
-    if installation.status != "active" or approved is None or set(approved.scopes) != set(SCOPES):
+    if installation.status == "requested":
+        # A request for exactly this grant needs only the owner's approval; a review that restates
+        # it conflicts.
+        installation = spiral_client.apps.approve_installation(installation.id)
+    elif installation.status != "active" or approved is None or set(approved.scopes) != set(SCOPES):
         installation = spiral_client.apps.review_installation(
             installation.id,
             AppsInstallationReview(approve=True, requested=AppsInstallationGrant(projects=projects, scopes=SCOPES)),

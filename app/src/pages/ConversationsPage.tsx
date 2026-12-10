@@ -3,14 +3,13 @@ import { Button, NativeSelect } from "@spiraldb/react/controls";
 import { useSearchParams } from "react-router-dom";
 
 import { ConversationTable } from "../components/ConversationTable.tsx";
-import { LoadState, ReadTime, SelectionBar } from "../components/Dashboard.tsx";
+import { LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
 import { agentsIn, hasCost, useActivity } from "../data/activity.ts";
 import { ORDERS, conversationsUrl, loadConversations, type Order } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
 import { compact } from "../format.ts";
-import { TruncatedNote } from "./OverviewPage.tsx";
 
-/** Every conversation with events in the range, a page at a time, in the order the reader picks. */
+/** Every session with events in the range, a page at a time, in the order the reader picks. */
 export function ConversationsPage() {
   // The activity read names the range's agents and whether any reported a cost.
   const { selection, activity } = useActivity();
@@ -18,7 +17,7 @@ export function ConversationsPage() {
   const order: Order = ORDERS.find((o) => o.id === params.get("order"))?.id ?? "recent";
   const offset = Math.max(0, Number(params.get("offset")) || 0);
   const url = conversationsUrl(selection.query, order, offset);
-  const loaded = useLoad(url, () => loadConversations(url));
+  const loaded = useLoad(url, () => loadConversations(url), { keepPrevious: true });
   const page = loaded.status === "ready" ? loaded.value : undefined;
   const setParam = (name: string, value: string | undefined) =>
     setParams(
@@ -37,8 +36,8 @@ export function ConversationsPage() {
   return (
     <Page
       layout="workspace"
-      title="Conversations"
-      description="Each conversation is a top-level agent session and the subagents it started. Figures count its events in the range."
+      title="Sessions"
+      description="Each session is a top-level agent session and the subagents it started. Figures count its events in the range."
     >
       <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])}>
         <NativeSelect aria-label="Order" className="at-select" value={order} onChange={(e) => setParam("order", e.target.value === "recent" ? undefined : e.target.value)}>
@@ -48,9 +47,10 @@ export function ConversationsPage() {
         </NativeSelect>
         <ReadTime loaded={loaded} />
       </SelectionBar>
-      <LoadState loaded={loaded} what="conversations" />
+      <LoadState loaded={loaded} what="sessions" />
+      {loaded.status === "loading" && <ConversationTable conversations={undefined} search={search} />}
       {page && (
-        <>
+        <div className={["at-sessions", staleClass(loaded)].filter(Boolean).join(" ")}>
           {page.isTruncated && <TruncatedNote />}
           <ConversationTable
             conversations={page.conversations}
@@ -71,7 +71,7 @@ export function ConversationsPage() {
               </Button>
             </div>
           )}
-        </>
+        </div>
       )}
     </Page>
   );

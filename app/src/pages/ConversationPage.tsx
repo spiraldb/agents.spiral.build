@@ -6,14 +6,14 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 import { callOf, type CallRef, type ConversationLinkState } from "../components/ConversationTable.tsx";
 import { LoadState, ReadTime } from "../components/Dashboard.tsx";
 import { OutcomeCard } from "../components/Outcome.tsx";
+import { ListSkeleton } from "../components/Skeletons.tsx";
 import { Timeline } from "../components/Timeline.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
 import { isFailure } from "../data/sessionEvents.ts";
-import { agentName, clock, compact, duration, harnessKey, repoName } from "../format.ts";
+import { agentName, clock, compact, duration, harnessKey, repoName, shortId } from "../format.ts";
 import { promptTitle } from "../sessionTitle.ts";
-import { shortId } from "./CallsPage.tsx";
 
 /** How far before the time the link names the conversation's read begins: the link knows when the
  * conversation's first row in its range arrived, not when the conversation began. */
@@ -32,7 +32,7 @@ export function ConversationPage() {
   const url = conversationUrl(id, fromMs);
   const loaded = useLoad(url, () => loadConversation(id, url));
   const conversation = loaded.status === "ready" ? loaded.value : undefined;
-  const title = link.title ?? firstTitle(conversation) ?? `Conversation ${shortId(id)}`;
+  const title = link.title ?? firstTitle(conversation) ?? `Session ${shortId(id)}`;
   const call = callOf(params.get("call"));
   const view = params.get("view") ?? (call ? "timeline" : "transcript");
   const setParam = (name: string, value: string) =>
@@ -50,11 +50,12 @@ export function ConversationPage() {
     <Page
       layout="workspace"
       title={clipTitle(title)}
-      back={{ label: "Conversations", onClick: () => navigate(`/conversations${link.back ?? ""}`) }}
+      back={{ label: "Sessions", onClick: () => navigate(`/sessions${link.back ?? ""}`) }}
       actions={conversation && <CopyButton label="Copy the transcript as Markdown" value={transcriptMarkdown(title, sessionsOf(conversation)[0]?.events ?? [])} />}
     >
-      <LoadState loaded={loaded} what="the conversation" />
-      {conversation && (conversation.events.length === 0 ? <p className="at-note">This conversation has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
+      <LoadState loaded={loaded} what="the session" />
+      {loaded.status === "loading" && <ListSkeleton rows={6} />}
+      {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
       <ReadTime loaded={loaded} />
     </Page>
   );
@@ -103,13 +104,13 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
       </dl>
       {!startsWithPrompt && readEarlier && (
         <p className="at-note at-read-earlier">
-          The read starts after this conversation's first prompt.
+          The read starts after this session's first prompt.
           <Button variant="ghost" size="sm" onClick={readEarlier}>Read a day earlier</Button>
         </p>
       )}
       {conversation.outcome && <OutcomeCard outcome={conversation.outcome} />}
       <Tabs.Root value={view} onValueChange={onView}>
-        <Tabs.List aria-label="Conversation views">
+        <Tabs.List aria-label="Session views">
           <Tabs.Trigger value="transcript">Transcript</Tabs.Trigger>
           <Tabs.Trigger value="timeline">Timeline</Tabs.Trigger>
         </Tabs.List>

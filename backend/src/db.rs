@@ -5,7 +5,7 @@
 //! `replayer_batches`), and the backend that holds the replay. Migrations are the SQL files in `migrations/`, applied
 //! in name order and recorded in `schema_migrations`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -393,6 +393,23 @@ impl Store {
                 last_used_at: row.get(4),
             })
             .collect())
+    }
+
+    /// When each of `projects` last took an export, by any of its keys, revoked ones included;
+    /// Projects whose keys never delivered one are left out.
+    pub async fn last_exports(
+        &self,
+        projects: &[String],
+    ) -> Result<HashMap<String, DateTime<Utc>>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT project_id, max(last_used_at) FROM ingest_keys \
+                 WHERE project_id = ANY($1) AND last_used_at IS NOT NULL GROUP BY project_id",
+                &[&projects],
+            )
+            .await?;
+        Ok(rows.iter().map(|row| (row.get(0), row.get(1))).collect())
     }
 
     /// Revoke key `id` of `project`; whether there was such a key to revoke.

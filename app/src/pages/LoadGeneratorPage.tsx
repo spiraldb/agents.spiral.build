@@ -1,5 +1,5 @@
 import { Page } from "@spiraldb/appkit";
-import { Button, Field, Slider, Status } from "@spiraldb/react/controls";
+import { Button, Callout, Field, Skeleton, Slider, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useState } from "react";
 
 import { pollLoop } from "../data/poll.ts";
@@ -104,7 +104,18 @@ export function LoadGeneratorPage() {
   if (!replayer) {
     return (
       <Page layout="document" title="Load generator" description={description}>
-        <p className="at-note">{error ? `The load generator is unavailable: ${error}` : "Reading the load generator…"}</p>
+        {error ? (
+          <Callout tone="error" title="The load generator is unavailable">{error}</Callout>
+        ) : (
+          <dl className="at-scoreboard" aria-busy="true">
+            {["Concurrent sessions", "Log records, last minute", "Log records, 15 minutes"].map((term) => (
+              <div key={term}>
+                <dt>{term}</dt>
+                <dd><Skeleton width="64px" className="at-skeleton-figure" /></dd>
+              </div>
+            ))}
+          </dl>
+        )}
       </Page>
     );
   }

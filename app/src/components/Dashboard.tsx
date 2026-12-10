@@ -1,6 +1,6 @@
 import { Icon } from "@spiraldb/appkit";
 import { BucketView, plotColumn, type BucketSeries, type NumberUnit } from "@spiraldb/react/charts";
-import { Card, EmptyState, IconButton, NativeSelect, Spinner } from "@spiraldb/react/controls";
+import { Card, EmptyState, IconButton, NativeSelect } from "@spiraldb/react/controls";
 import type { ReactNode } from "react";
 
 import type { NamedSeries } from "../data/activity.ts";
@@ -52,50 +52,117 @@ function rangeLabel(fromMs: number, toMs: number): string {
 
 /** How long a read took, for the reader to see what a page costs. */
 export function ReadTime({ loaded }: { loaded: Loaded<unknown> }) {
-  if (loaded.status !== "ready") return null;
+  if (loaded.status !== "ready" || loaded.isStale) return null;
   return <span className="at-note at-read-time">Read in {(loaded.ms / 1000).toFixed(1)} s</span>;
 }
 
-/** What a page shows while its read runs or after it failed; nothing once it is ready. */
+/** A failed read, where its content would be. A read under way shows its skeleton instead
+ * (`Skeletons.tsx`), and a ready one its content. */
 export function LoadState({ loaded, what }: { loaded: Loaded<unknown>; what: string }) {
-  if (loaded.status === "loading") {
-    return (
-      <p className="at-note at-loading">
-        <Spinner size="sm" />
-        Reading {what} from Spiral…
-      </p>
-    );
-  }
-  if (loaded.status === "error") return <p className="at-error">Cannot read {what}: {loaded.error}</p>;
-  return null;
+  if (loaded.status !== "error") return null;
+  return <p className="at-error">Cannot read {what}: {loaded.error}</p>;
 }
+
+/** Whether a page shows the previous read's content while the next one runs, dimmed. */
+export const staleClass = (loaded: Loaded<unknown>) => (loaded.status === "ready" && loaded.isStale ? "at-stale" : undefined);
 
 /** An empty range: nothing to draw, and what to try. */
 export function EmptyRange({ what }: { what: string }) {
   return <EmptyState compact title={`No ${what} in this range`} description="Pick a longer range, or another agent." />;
 }
 
+/** A chart's key: each series by its name, color and total, and opens it when it can be opened. */
+export interface ChartLegend {
+  /** The series' name as the reader sees it. */
+  label: (name: string) => string;
+  /** How a series' total reads. */
+  format: (value: number) => string;
+  /** Opens a series; undefined for a series that names no one thing, such as Other. */
+  onPick: (name: string) => (() => void) | undefined;
+  /** The series open now. */
+  picked?: string;
+}
+
 /**
  * A chart of one measure per bucket: its name, the range's total beside it, and one bar or line
- * per series.
+ * per series. With a `legend`, the chart draws its key below the plot, and each entry and each
+ * of the series' marks opens it.
  */
-export function ChartCard({ title, figure, buckets, series, stacked = false, mark = "bar", unit = "number", note }: {
+export function ChartCard({ title, figure, actions, buckets, series, stacked = false, mark = "bar", unit = "number", note, legend, className }: {
   title: string;
   figure?: ReactNode;
+  /** Controls in the card's header, after the figure. */
+  actions?: ReactNode;
   buckets: readonly number[];
   series: readonly NamedSeries[];
   stacked?: boolean;
   mark?: "bar" | "line";
   unit?: NumberUnit;
   note?: ReactNode;
+  legend?: ChartLegend;
+  className?: string;
 }) {
   // The chart labels each start as UTC; local clock readings label the reader's own clock.
   const x = plotColumn(buckets.map((at) => at - new Date(at).getTimezoneOffset() * 60_000))!;
-  const drawn: BucketSeries[] = series.map((s) => ({ id: s.name, name: s.name, x, value: plotColumn(s.values)!, color: s.color, unit }));
+  const drawn: BucketSeries[] = series.map((s) => ({ id: s.name, name: legend?.label(s.name) ?? s.name, x, value: plotColumn(s.values)!, color: s.color, unit }));
   const isEmpty = series.every((s) => s.total === 0);
+  const header = (figure !== undefined || actions) && (
+    <>
+      {figure !== undefined && <span className="at-chart-figure">{figure}</span>}
+      {actions}
+    </>
+  );
   return (
-    <Card className="at-chart" title={title} actions={figure !== undefined ? <span className="at-chart-figure">{figure}</span> : undefined}>
-      {isEmpty ? <p className="at-chart-empty">{note ?? "None in this range."}</p> : <BucketView label={title} series={drawn} scale="time" mark={mark} stacked={stacked} legend={series.length > 1} />}
+    <Card className={["at-chart", className].filter(Boolean).join(" ")} title={title} actions={header || undefined}>
+      {isEmpty ? (
+        <p className="at-chart-empty">{note ?? "None in this range."}</p>
+      ) : (
+        <>
+          <div className="at-chart-plot">
+            <BucketView
+              label={title}
+              series={drawn}
+              scale="time"
+              mark={mark}
+              stacked={stacked}
+              legend={!legend && series.length > 1}
+              onSelectBucket={legend && ((name) => legend.onPick(name)?.())}
+            />
+          </div>
+          {legend && <Legend series={series} legend={legend} />}
+        </>
+      )}
     </Card>
   );
+}
+
+function Legend({ series, legend }: { series: readonly NamedSeries[]; legend: ChartLegend }) {
+  return (
+    <ul className="at-legend" aria-label="Series">
+      {series.map((s) => {
+        const open = legend.onPick(s.name);
+        const body = (
+          <>
+            <span className="at-swatch" style={{ background: s.color }} aria-hidden="true" />
+            <span className="at-legend-name">{legend.label(s.name)}</span>
+            <span className="at-legend-total">{legend.format(s.total)}</span>
+          </>
+        );
+        return (
+          <li key={s.name}>
+            {open ? (
+              <button type="button" aria-pressed={legend.picked === s.name} onClick={open}>{body}</button>
+            ) : (
+              <span>{body}</span>
+            )}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** Shown when the range had more groups than one read keeps apart. */
+export function TruncatedNote() {
+  return <p className="at-note">This range holds more groups than one read keeps apart, so the smallest are left out. Pick a shorter range for exact figures.</p>;
 }
