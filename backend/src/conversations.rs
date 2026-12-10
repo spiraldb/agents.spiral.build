@@ -204,13 +204,13 @@ pub async fn list(
 }
 
 /// The conversations of one page, in order, and what the list knows of the rest.
-struct Pick {
-    ids: Vec<String>,
+pub(crate) struct Pick {
+    pub(crate) ids: Vec<String>,
     /// How many conversations the order ranks, when the read that picked the page counted them.
-    total: Option<usize>,
-    has_more: bool,
+    pub(crate) total: Option<usize>,
+    pub(crate) has_more: bool,
     /// Whether the ranking folded conversations past its limit into one row.
-    is_truncated: bool,
+    pub(crate) is_truncated: bool,
 }
 
 /// The page of conversations at `offset` in `order`, as `/conversations` answers.
@@ -270,7 +270,7 @@ async fn read_page(
 /// The page at `offset` of the conversations whose rows arrived last: those of the range's newest
 /// rows, in the order their newest rows arrived. A conversation that wrote most of those rows
 /// leaves too few others among them; the page is then ranked by every conversation's last row.
-async fn latest(table: &Table, selection: &Selection, offset: usize) -> Result<Pick> {
+pub(crate) async fn latest(table: &Table, selection: &Selection, offset: usize) -> Result<Pick> {
     let wanted = offset + PAGE + 1;
     let k = (wanted * ROWS_PER_CONVERSATION).min(MOST_LATEST_ROWS);
     let scan = table
@@ -426,15 +426,15 @@ async fn summaries(table: &Table, selection: &Selection, ids: &[String]) -> Resu
 
 /// What a conversation is called: its newest AI title and its first top-level prompt.
 #[derive(Default)]
-struct Title {
-    title: Option<String>,
-    title_at: i64,
-    first_prompt: Option<String>,
-    prompt_at: i64,
+pub(crate) struct Title {
+    pub(crate) title: Option<String>,
+    pub(crate) title_at: i64,
+    pub(crate) first_prompt: Option<String>,
+    pub(crate) prompt_at: i64,
 }
 
 /// The titles of conversations `ids`, from their rows in the selection.
-async fn titles(
+pub(crate) async fn titles(
     table: &Table,
     selection: &Selection,
     ids: &[String],

@@ -4,6 +4,7 @@ import { useSearchParams } from "react-router-dom";
 
 import { ConversationTable } from "../components/ConversationTable.tsx";
 import { LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
+import { FleetTimeline } from "../components/FleetTimeline.tsx";
 import { agentsIn, hasCost, useActivity } from "../data/activity.ts";
 import { ORDERS, conversationsUrl, loadConversations, type Order } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
@@ -47,6 +48,7 @@ export function ConversationsPage() {
         </NativeSelect>
         <ReadTime loaded={loaded} />
       </SelectionBar>
+      <FleetTimeline selection={selection} search={search} />
       <LoadState loaded={loaded} what="sessions" />
       {loaded.status === "loading" && <ConversationTable conversations={undefined} search={search} />}
       {page && (

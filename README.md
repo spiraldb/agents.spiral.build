@@ -31,7 +31,8 @@ as a fleet of agents exporting their logs to the app, exactly as connected agent
 The app has three pages, each for the Project picked in the top bar:
 
 - **Sessions** (`/sessions`): the sessions with events in the range, a page at a time, in the
-  order the reader picks. A session is a top-level agent session and the subagents it started.
+  order the reader picks, under a timeline of the most recently active ones that shows when each
+  waited on a model, ran a tool or waited for its user. A session is a top-level agent session and the subagents it started.
   `/sessions/:id` shows one: its facts and outcome, its transcript, and its runs on a timeline;
   `?call=llm:<ms>` or `?call=tool:<ms>` opens the timeline on that call.
 - **Usage** (`/usage`): the range's totals (agent runs, LLM calls, tokens, tool calls, errors, and
@@ -114,7 +115,10 @@ keep in step. The routes, under `/api/projects/{project}`, are:
 - `GET /conversations/{id}`: one conversation's rows, for its transcript and timeline;
 - `GET /calls`: the newest rows behind one of the Usage page's figures, without their text: LLM
   calls, tool calls, prompts, errors or failed model requests (`type`), of one agent, model, tool,
-  person or repository when the query names one.
+  person or repository when the query names one;
+- `GET /fleet`: the prompts, responses, model requests and tool results of the range's 30 most
+  recently active conversations, with their titles and no other text, for the timeline above the
+  session list. It returns at most 20,000 rows, the newest.
 
 Every read is bounded by `observed_time`: the table is sorted by session and every fold's file
 holds most live sessions, so the time bound is what skips older files.

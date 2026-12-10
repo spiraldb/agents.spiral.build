@@ -288,3 +288,22 @@
 /* A re-read shows the last answer, faded, until the new one arrives. */
 .at-usage, .at-sessions { display: contents; }
 .at-stale > * { opacity: 0.55; transition: opacity 150ms ease; }
+/* ---------- Fleet timeline ---------- */
+/* The range's sessions on one axis, each drawn by what it was doing. It sits on the page like a
+   conversation's timeline, under a title that states what the rows show and a legend. */
+.at-fleet { display: grid; gap: 8px; }
+.at-fleet-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 24px; }
+.at-fleet-title { font: 500 var(--sp-text-body) / 1.3 var(--sp-font-sans); color: var(--sp-ink); }
+.at-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 0; padding: 0; list-style: none; font-size: var(--sp-text-small); color: var(--sp-ink-body); }
+.at-legend li { display: inline-flex; align-items: center; gap: 6px; }
+.at-legend-key { display: inline-block; width: 12px; height: 8px; border-radius: 2px; }
+.at-legend-key.is-model, .at-fleet-model { background: var(--sp-chart-1); fill: var(--sp-chart-1); }
+.at-legend-key.is-tool, .at-fleet-tool { background: var(--harness, var(--at-other)); fill: var(--harness, var(--at-other)); }
+.at-legend-key.is-failed, .at-fleet-failed { background: var(--sp-error-ink); fill: var(--sp-error-ink); }
+.at-legend-key.is-waiting { height: 3px; background: var(--at-run); }
+.at-fleet-waiting { fill: var(--at-run); }
+/* Ticks fall on the clock, so the gridlines start at the first tick rather than the track's edge. */
+.at-fleet .at-tl-track { background-position: var(--tl-offset, 0) 0; }
+.at-fleet-row .at-tl-label { display: flex; align-items: center; }
+.at-fleet-row .at-tl-label > span:not(.at-subagent-tag) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.at-fleet-track { position: absolute; inset: 0; width: 100%; height: 100%; }

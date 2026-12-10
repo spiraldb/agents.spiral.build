@@ -19,6 +19,7 @@ mod conversations;
 mod db;
 mod engine;
 mod events;
+mod fleet;
 mod ingest;
 mod new_projects;
 mod otlp;
