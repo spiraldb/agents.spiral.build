@@ -30,7 +30,7 @@ as a fleet of agents exporting their logs to the app, exactly as connected agent
 
 ## The pages
 
-The app has four pages, each for the Project picked in the top bar:
+The app has five pages, each for the Project picked in the top bar:
 
 - **Sessions** (`/sessions`): the sessions with events in the range, of one agent, person
   (`?user=`) or repository (`?repo=`) when the reader picks one, a page at a time, newest first or
@@ -57,6 +57,14 @@ The app has four pages, each for the Project picked in the top bar:
   newest calls behind it. The patterns are one list each in `backend/src/exposure.rs`. Claude Code
   reports paths, commands and MCP servers only with `OTEL_LOG_TOOL_DETAILS=1`; Codex reports
   commands and MCP servers but no paths, since it reads and edits through the shell and patches.
+- **Datasets** (`/datasets`): saves the sessions a filter picks as a named, versioned table of
+  the Project, for evals and replay, and lists each dataset's versions with how to read them in
+  Python. See [Datasets](#datasets).
+- **Setup** (`/setup`): creates the Project's tables when the viewer arrives (for a Project they
+  picked; a default selection waits for a click), lists its keys and makes new ones, shows each
+  agent's settings with the key filled in once one is made, and the newest session once the
+  agent's exports arrive. For the sample data it offers the viewer's Projects instead, how to let
+  Agents reach every Project, and a new Project.
 
 **Cost** is an estimate: each model's input, output, cache-read and cache-write tokens at its list
 prices (`backend/src/prices.rs`, which names its sources and the day they were checked). A model
@@ -65,11 +73,6 @@ share, rather than a guessed rate. The estimate uses the 5-minute cache-write ra
 short-context rate, so it is a floor for requests above a long-context threshold, and it knows no
 negotiated discounts. Agents' own reported cost is shown only on a model request of one session,
 as "Reported cost".
-- **Setup** (`/setup`): creates the Project's tables when the viewer arrives (for a Project they
-  picked; a default selection waits for a click), lists its keys and makes new ones, shows each
-  agent's settings with the key filled in once one is made, and the newest session once the
-  agent's exports arrive. For the sample data it offers the viewer's Projects instead, how to let
-  Agents reach every Project, and a new Project.
 
 `/` opens Sessions when the Project has had events and Setup otherwise; the projects list says
 when each Project's keys last delivered an export, so knowing costs no scan. Sample data always
@@ -150,7 +153,9 @@ keep in step. The routes, under `/api/projects/{project}`, are:
   `mcp_server`, `mcp_tool`) for the rows behind each;
 - `GET /fleet`: the prompts, responses, model requests and tool results of the range's 15 most
   recently active conversations, with their titles and no other text, for the timeline above the
-  session list. It returns at most 10,000 rows, the newest, the most a ScanDAL top-k keeps.
+  session list. It returns at most 10,000 rows, the newest, the most a ScanDAL top-k keeps;
+- `GET /datasets`, `POST /datasets`, `GET /datasets/{name}`: the Project's datasets, saving one,
+  and one's versions (see [Datasets](#datasets)).
 
 Every read is bounded by `observed_time`: the table is sorted by session and every fold's file
 holds most live sessions, so the time bound is what skips older files. Every read also takes
@@ -282,6 +287,42 @@ the shared demo is read with the server's installation and has the replay's cont
   back to `/setup?request_id=...` (`/connect` still redirects there), where the backend reads the
   Action's outcome and connects the Project.
 
+## Datasets
+
+A dataset is the sessions a filter picks (range, agent, person, repository, whether a tool or
+model request failed), saved as a table of the Project for eval sets and replay environments.
+`backend/src/datasets.rs` holds it.
+
+- **Shape.** The table `dataset_<name>` has one row per session (a top-level session and its
+  subagents): `session_id`, then `events`, the session's `events` rows in the range as an ordered
+  list of structs, in the order the agent recorded them. A row per session is the unit an eval
+  harness scores and a replay drives, and the list keeps each trajectory's order without a join.
+  Nothing in a row restates another of its fields. Sessions that straddle the range keep only
+  their events inside it.
+- **Versions.** Saving a name again writes the table's next version holding only the new
+  selection, and adds a row to the Project's `datasets` table (name, version, sessions kept and
+  matched, who saved it, when, the filter as JSON) in the same commit, so a version and its
+  record publish together. The page lists them from that table. The SDK names tables only at the
+  Project's root, hence `dataset_<name>` rather than `datasets/<name>`; names are lowercase
+  letters, digits and underscores.
+- **Size.** A version keeps the 500 most recently active matching sessions and records how many
+  matched; the backend reads and writes them 20 at a time. Picking sessions is one aggregate of
+  the range by session, which must fit ScanDAL's group limit, or the save asks for a narrower
+  filter. The demo keeps no datasets.
+- **Who writes.** The viewer's own credential picks and reads the sessions, so a dataset holds
+  only what they can read. The Application's installation in their Organization writes it, once
+  Spiral's permission check says the viewer holds `table:write` on the Project, as connecting a
+  Project does; the request must come from the app's origin.
+- **Reading it.** With the `spiral` package, signed in with `spiral login`:
+
+  ```python
+  import spiral
+
+  head = spiral.Client().project("<project>").branch()
+  sessions = head.table("dataset_<name>").to_arrow()           # the newest version
+  pinned = head.table("dataset_<name>@v<version>").to_arrow()  # one version
+  ```
+
 ## Run it on a local stack
 
 You need Rust (`rust-toolchain.toml` pins the version), [uv](https://docs.astral.sh/uv/), Node 20
@@ -391,3 +432,4 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
   once can each redeem the same rotating refresh grant, and the loser signs in again.
 - The replayer needs CPU between requests and one instance that stays up: its Cloud Run service
   disables CPU throttling and keeps one instance.
+- The app cannot delete a dataset or one of its versions; every version stays readable by its ID.

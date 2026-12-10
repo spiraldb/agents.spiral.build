@@ -26,6 +26,7 @@ use crate::calls;
 use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::conversations;
+use crate::datasets;
 use crate::db::Store;
 use crate::exposure;
 use crate::fleet;
@@ -172,6 +173,8 @@ fn project_routes() -> Router<AppState> {
         )
         .route("/calls", get(calls::calls))
         .route("/exposure", get(exposure::exposure))
+        .route("/datasets", get(datasets::list).post(datasets::save))
+        .route("/datasets/{name}", get(datasets::dataset))
         .route("/fleet", get(fleet::fleet))
         .route(
             "/replayer",

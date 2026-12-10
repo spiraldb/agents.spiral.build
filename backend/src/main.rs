@@ -16,6 +16,7 @@ mod clients;
 mod config;
 mod control;
 mod conversations;
+mod datasets;
 mod db;
 mod engine;
 mod events;

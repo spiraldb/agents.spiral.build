@@ -216,7 +216,7 @@ impl Order {
 }
 
 /// A failed tool or model request.
-fn is_error() -> Expr {
+pub(crate) fn is_error() -> Expr {
     expr::or(
         expr::eq(expr::col("tool_failed"), expr::lit(true)),
         expr::eq(expr::col("kind"), expr::lit(API_ERROR)),
