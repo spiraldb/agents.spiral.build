@@ -42,7 +42,8 @@ export function FleetTimeline({ selection, search }: {
   const at = (ms: number) => ((Math.min(Math.max(ms, fromMs), toMs) - fromMs) / width) * TRACK_UNITS;
   const spent = timeSpent(shown.rows, fromMs, toMs);
   const busy = spent.model + spent.tool + spent.waiting;
-  const hidden = shown.hiddenConversations;
+  const { drawn, notDrawn } = shown;
+  const sessions = (n: number) => `${compact(n)} ${n === 1 ? "session" : "sessions"}`;
   const harnesses = [...new Set(shown.rows.map((r) => harnessKey(r.agent)))];
   const firstOf = new Map<string, number>();
   for (const r of shown.rows) firstOf.set(r.rootId, Math.min(firstOf.get(r.rootId) ?? Infinity, r.startedAt));
@@ -56,7 +57,7 @@ export function FleetTimeline({ selection, search }: {
     <section className="at-fleet" aria-label="Sessions over time">
       <header className="at-fleet-header">
         <h2 className="at-fleet-title">
-          {hidden === 0 ? `${compact(shown.rows.length)} ${shown.rows.length === 1 ? "session" : "sessions"} active` : `The ${compact(shown.rows.length)} most recently active sessions`}
+          {notDrawn === 0 ? `${sessions(drawn)} active` : `The ${compact(drawn)} most recently active ${drawn === 1 ? "session" : "sessions"}`}
           {busy > 0 && `; ${Math.round((spent.waiting / busy) * 100)}% of their time was waiting for you`}
         </h2>
         <ul className="at-legend">
@@ -101,9 +102,9 @@ export function FleetTimeline({ selection, search }: {
           </button>
         ))}
       </div>
-      {(hidden === undefined ? fleet.hasMore : hidden > 0) && (
+      {(notDrawn === undefined ? fleet.hasMore : notDrawn > 0) && (
         <p className="at-note">
-          {hidden === undefined ? "More conversations were active in this range." : `${compact(hidden)} more ${hidden === 1 ? "conversation was" : "conversations were"} active in this range.`}
+          {notDrawn === undefined ? "More sessions were active in this range." : `${compact(notDrawn)} more ${notDrawn === 1 ? "session was" : "sessions were"} active in this range.`}
         </p>
       )}
       {fleet.isTruncated && <p className="at-note">The range holds more activity than one read returns; its earliest is not drawn.</p>}

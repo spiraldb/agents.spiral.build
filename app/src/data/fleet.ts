@@ -116,10 +116,12 @@ export function segmentsOf(events: readonly FleetEvent[]): Segment[] {
 }
 
 /**
- * The fleet's sessions as rows, at most `limit`: conversations most recently active first, each
+ * The fleet's sessions as rows, at most `limit`, with how many top-level sessions (a session and
+ * its subagents, as the list counts them) the rows draw and how many had rows in the range but
+ * are not drawn, when the read counted them: conversations most recently active first, each
  * top-level session followed by the subagents it started, indented under it, by when they began.
  */
-export function fleetRows(fleet: Fleet, limit = FLEET_ROWS): { rows: FleetRow[]; hiddenConversations: number | undefined } {
+export function fleetRows(fleet: Fleet, limit = FLEET_ROWS): { rows: FleetRow[]; drawn: number; notDrawn: number | undefined } {
   const bySession = new Map<string, FleetEvent[]>();
   for (const e of fleet.events) {
     let events = bySession.get(e.sessionId);
@@ -176,7 +178,7 @@ export function fleetRows(fleet: Fleet, limit = FLEET_ROWS): { rows: FleetRow[];
   for (const s of tops) add(s, 0);
   const drawn = new Set(rows.map((r) => r.rootId)).size;
   const counted = fleet.total ?? (fleet.hasMore ? undefined : fleet.conversations);
-  return { rows, hiddenConversations: counted === undefined ? undefined : Math.max(0, counted - drawn) };
+  return { rows, drawn, notDrawn: counted === undefined ? undefined : Math.max(0, counted - drawn) };
 }
 
 /** How the drawn rows spent their time in the range: model requests, tools and waits, in ms. */
