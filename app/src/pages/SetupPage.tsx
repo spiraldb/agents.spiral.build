@@ -23,7 +23,8 @@ interface ConnectStatus {
 }
 
 /** Sets agents up to send to the current Project: its tables, its keys, each agent's settings, and
- * the first session that arrives. Sample data takes no events, so there it picks a Project. */
+ * the first session that arrives. Sample data takes no events, so there it picks a Project and
+ * shows each agent's settings with a placeholder key. */
 export function SetupPage() {
   const { current } = useProjects();
   const [search, setSearch] = useSearchParams();
@@ -131,6 +132,12 @@ function ChooseProject() {
         ) : (
           <p className="at-note">Agents can't reach any of your Projects yet.</p>
         )}
+      </Section>
+      <Section
+        title="What each agent needs"
+        description="The settings for each agent, with a placeholder where the Project's key goes. Pick a Project above to create its key."
+      >
+        <AgentSetup endpoint={`${window.location.origin}/v1/logs`} agentKey={undefined} />
       </Section>
       {access && !access.allProjects && (
         <Section

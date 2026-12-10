@@ -8,14 +8,15 @@
 //!
 //! Each fold appends a file, and every scan pays a request per file, so a maintenance Automation
 //! merges them. An existing table and Automations are kept, so this is safe to rerun, and a
-//! nullable column `events::schema` gained since is added to an existing `events`. `--reset`
+//! nullable column `events::schema` gained since is added to an existing `events`, as the OTLP
+//! receiver adds them to a tenant's before its first write (see `ingest`). `--reset`
 //! drops the table and its Automations first.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arrow_array::RecordBatch;
-use arrow_schema::Field;
+use arrow_schema::{Field, Schema};
 use spiral::{Client, SchemaChange, SortColumn};
 
 use crate::config::Platform;
@@ -61,31 +62,36 @@ async fn create_table(client: &Client, platform: &Platform) -> Result<()> {
     let project = client.project(project_id)?;
     let head = main_head(client, project_id).await?;
     if has_table(&head, LIVE).await? {
-        return add_live_columns(client, project_id).await;
+        return add_missing_columns(client, project_id, LIVE, &events::schema()).await;
     }
     create_empty(client, &project, project_id, LIVE, events::schema()).await?;
     order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
 }
 
-/// How often adding columns to `LIVE` starts again when a fold published first.
+/// How often adding columns to a table starts again when a fold published first.
 const ALTER_ATTEMPTS: u32 = 10;
 
-/// Add the columns of `events::schema` an older `LIVE` lacks, at its end; rows written before
-/// hold nulls in them. The replayer must not write a column before the table has it, as a fold
-/// rejects the segment.
-async fn add_live_columns(client: &Client, project_id: &str) -> Result<()> {
+/// Add the nullable columns of `schema` that table `name`, created before them, lacks, at its
+/// end; rows written before hold nulls in them. A writer must not write a column before the table
+/// has it, as a fold rejects the segment; a segment may lack nullable columns, so writers that
+/// predate the columns keep working.
+pub async fn add_missing_columns(
+    client: &Client,
+    project_id: &str,
+    name: &str,
+    schema: &Schema,
+) -> Result<()> {
     for attempt in 1..=ALTER_ATTEMPTS {
         let head = main_head(client, project_id).await?;
-        let table = head.table(LIVE).await?;
-        let schema = table.schema().await?;
-        let missing: Vec<Field> = events::schema()
+        let table = head.table(name).await?;
+        let found = table.schema().await?;
+        let missing: Vec<Field> = schema
             .fields()
             .iter()
-            .filter(|field| field.is_nullable() && schema.field_with_name(field.name()).is_err())
+            .filter(|field| field.is_nullable() && found.field_with_name(field.name()).is_err())
             .map(|field| field.as_ref().clone())
             .collect();
         if missing.is_empty() {
-            log!("kept {LIVE}");
             return Ok(());
         }
         let names: Vec<String> = missing.iter().map(|f| f.name().clone()).collect();
@@ -99,24 +105,24 @@ async fn add_live_columns(client: &Client, project_id: &str) -> Result<()> {
         let altered = table.alter_schema(changes).await?;
         let mut commit = head
             .commit()
-            .message(format!("Add {} to {LIVE}", names.join(", ")));
+            .message(format!("Add {} to {name}", names.join(", ")));
         commit.update_table(&altered)?;
         match commit.publish().await {
             Ok(published) => {
                 log!(
-                    "added {} to {LIVE} in commit {}",
+                    "added {} to {name} in {project_id} in commit {}",
                     names.join(", "),
                     published.commit_id().0
                 );
                 return Ok(());
             }
             Err(error) if attempt < ALTER_ATTEMPTS => {
-                log!("adding columns to {LIVE} starts again: {error}");
+                log!("adding columns to {name} starts again: {error}");
             }
             Err(error) => return Err(error.into()),
         }
     }
-    bail!("could not add columns to {LIVE}")
+    bail!("could not add columns to {name}")
 }
 
 async fn create_empty(

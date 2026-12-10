@@ -3,8 +3,8 @@
 //!
 //! `GET /conversations` lists the conversations with rows in a time range, a page at a time. One
 //! read ranks the conversations by the order's measure alone, the latest by the range's newest
-//! rows; then three small reads, filtered to the page's conversations, add up each one's rows, its
-//! title and the tools it used. Adding up every figure of every conversation in a busy range would
+//! rows; then four small reads, filtered to the page's conversations, add up each one's rows, its
+//! title, the tools it used and its estimated cost (`prices`). Adding up every figure of every conversation in a busy range would
 //! cost many times the ranking. `GET /conversations/{id}` reads one
 //! conversation's rows for its transcript and timeline.
 
@@ -12,11 +12,7 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use arrow_array::cast::AsArray;
-use arrow_array::types::Float64Type;
 use arrow_array::{Array, RecordBatch, UInt32Array};
-use arrow_cast::cast;
-use arrow_schema::DataType;
 use arrow_select::take::take_record_batch;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -27,9 +23,10 @@ use spiral::expr::{self, Expr};
 use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
-use crate::events::{API_ERROR, PROMPT, RESPONSE, SESSION, TOOL_RESULT};
+use crate::events::{API_ERROR, PROMPT, RESPONSE, TOOL_RESULT};
 use crate::outcomes::session_outcome;
 use crate::platform::LIVE;
+use crate::prices::{estimate, tokens_of};
 use crate::projects::ProjectScope;
 use crate::reads::{expression, json_columns, named, read_table};
 use crate::selection::{
@@ -91,102 +88,145 @@ const CONVERSATION_COLUMNS: [&str; 27] = [
 /// How the list orders conversations, most first.
 #[derive(Clone, Copy, Debug)]
 enum Order {
+    /// The newest rows first.
     Recent,
-    Events,
+    /// Failed tool calls and model requests.
     Errors,
+    /// Input and output tokens.
     Tokens,
+    /// Estimated cost: each model's tokens at its list prices.
     Cost,
+    /// From the first event to the last.
+    Longest,
 }
 
 impl Order {
     fn parse(value: Option<&str>) -> Result<Self, ApiError> {
         Ok(match value.unwrap_or("recent") {
             "recent" => Self::Recent,
-            "events" => Self::Events,
             "errors" => Self::Errors,
             "tokens" => Self::Tokens,
             "cost" => Self::Cost,
+            "longest" => Self::Longest,
             other => return Err(ApiError::new(422, format!("unknown order {other}"))),
         })
     }
 
     /// The rows the order's measure counts, beyond the selection's: errors count failed rows,
-    /// tokens and cost the rows that report them.
+    /// tokens and cost the rows that report a model request's usage.
     fn rows(self) -> Option<Expr> {
         match self {
-            Self::Recent | Self::Events => None,
+            Self::Recent | Self::Longest => None,
             Self::Errors => Some(is_error()),
-            Self::Tokens => Some(llm_call()),
-            Self::Cost => Some(expr::and(
-                expr::not_eq(expr::col("kind"), expr::lit(SESSION)),
-                expr::gt(expr::col("cost_usd"), expr::lit(0.0)),
-            )),
+            Self::Tokens | Self::Cost => Some(llm_call()),
         }
     }
 
-    /// The columns the order's measure reads and how each conversation adds them up. Events and
-    /// errors count rows, which every aggregate does.
-    fn measure(self) -> (&'static [&'static str], Vec<NamedAggregate>) {
+    /// The group columns besides the conversation, the columns the order's measure reads and how
+    /// each group adds them up. Errors count rows, which every aggregate does; cost adds up each
+    /// model's tokens apart, to price them.
+    fn measure(
+        self,
+    ) -> (
+        &'static [&'static str],
+        &'static [&'static str],
+        Vec<NamedAggregate>,
+    ) {
         match self {
-            Self::Recent => (&["observed_time"], vec![max("last_seen", "observed_time")]),
-            Self::Events | Self::Errors => (&[], vec![]),
+            Self::Recent => (
+                &[],
+                &["observed_time"],
+                vec![max("last_seen", "observed_time")],
+            ),
+            Self::Errors => (&[], &[], vec![]),
             Self::Tokens => (
+                &[],
                 &["input_tokens", "output_tokens"],
                 vec![
                     sum("input_tokens", "input_tokens"),
                     sum("output_tokens", "output_tokens"),
                 ],
             ),
-            Self::Cost => (&["cost_usd"], vec![sum("cost_usd", "cost_usd")]),
+            Self::Cost => (
+                &["model"],
+                &TOKENS,
+                TOKENS.iter().map(|column| sum(column, column)).collect(),
+            ),
+            Self::Longest => (
+                &[],
+                &["observed_time", "event_time"],
+                vec![
+                    min("first_seen", "observed_time"),
+                    max("last_seen", "observed_time"),
+                    min("started_at", "event_time"),
+                    max("ended_at", "event_time"),
+                ],
+            ),
         }
     }
 
-    /// Each conversation's measure in `groups`, the measure's aggregate.
-    fn keys(self, groups: &RecordBatch) -> Result<Vec<f64>> {
-        let ints = |name: &str| -> Result<Vec<f64>> {
-            Ok(i64_values(column(groups, name)?.as_ref())?
+    /// Each conversation's measure from `groups`, the measure's aggregate.
+    fn keys(self, groups: &RecordBatch) -> Result<HashMap<String, f64>> {
+        let ids = strings(column(groups, "root_session_id")?.as_ref())?;
+        let ints =
+            |name: &str| -> Result<Vec<Option<i64>>> { i64_values(column(groups, name)?.as_ref()) };
+        let per_group: Vec<f64> = match self {
+            Self::Recent => ints("last_seen")?
                 .into_iter()
                 .map(|v| v.map_or(f64::NEG_INFINITY, |v| v as f64))
-                .collect())
-        };
-        Ok(match self {
-            Self::Recent => ints("last_seen")?,
-            Self::Events | Self::Errors => ints("scandal.rows")?,
-            Self::Cost => floats(groups, "cost_usd")?,
+                .collect(),
+            Self::Errors => ints("scandal.rows")?
+                .into_iter()
+                .map(|v| v.unwrap_or(0) as f64)
+                .collect(),
             Self::Tokens => ints("input_tokens")?
                 .into_iter()
                 .zip(ints("output_tokens")?)
-                .map(|(input, output)| input.max(0.0) + output.max(0.0))
+                .map(|(input, output)| (input.unwrap_or(0) + output.unwrap_or(0)) as f64)
                 .collect(),
-        })
+            // An unpriced model's tokens add nothing: the order ranks what can be estimated.
+            Self::Cost => {
+                let (models, tokens) = tokens_of(groups)?;
+                models
+                    .iter()
+                    .zip(tokens)
+                    .map(|(model, tokens)| estimate(model.as_deref(), tokens).unwrap_or(0.0))
+                    .collect()
+            }
+            // As the list reads a duration: by the agent's own times when it reports them.
+            Self::Longest => {
+                let (first, last) = (ints("first_seen")?, ints("last_seen")?);
+                let (started, ended) = (ints("started_at")?, ints("ended_at")?);
+                (0..groups.num_rows())
+                    .map(|i| match (started[i].or(first[i]), ended[i].or(last[i])) {
+                        (Some(start), Some(end)) => (end - start) as f64,
+                        _ => f64::NEG_INFINITY,
+                    })
+                    .collect()
+            }
+        };
+        let mut keys: HashMap<String, f64> = HashMap::new();
+        for (i, key) in per_group.into_iter().enumerate() {
+            if ids.is_valid(i) {
+                *keys.entry(ids.value(i).to_owned()).or_insert(0.0) += key;
+            }
+        }
+        Ok(keys)
     }
 }
 
 /// A failed tool or model request.
-fn is_error() -> Expr {
+pub(crate) fn is_error() -> Expr {
     expr::or(
         expr::eq(expr::col("tool_failed"), expr::lit(true)),
         expr::eq(expr::col("kind"), expr::lit(API_ERROR)),
     )
 }
 
-/// A numeric column's values as `f64`, nulls as negative infinity so that they order last.
-fn floats(rows: &RecordBatch, name: &str) -> Result<Vec<f64>> {
-    let values = cast(column(rows, name)?, &DataType::Float64)?;
-    let values = values.as_primitive::<Float64Type>();
-    Ok((0..values.len())
-        .map(|i| {
-            if values.is_valid(i) {
-                values.value(i)
-            } else {
-                f64::NEG_INFINITY
-            }
-        })
-        .collect())
-}
-
-/// `GET /conversations?from_ms=&to_ms=&agent=&order=&offset=`: a page of the conversations with
-/// rows in the range, each added up over those rows, with its title, first prompt and tools.
+/// `GET /conversations?from_ms=&to_ms=&agent=&user=&repo=&order=&offset=`: a page of the
+/// conversations with rows in the range, of the agent, person and repository when the query names
+/// them, in `order` (`recent`, `errors`, `tokens`, `cost` or `longest`), each added up over those
+/// rows, with its title, first prompt, tools and estimated cost.
 pub async fn list(
     State(state): State<AppState>,
     scope: ProjectScope,
@@ -229,10 +269,11 @@ async fn read_page(
     let columns = if ids.is_empty() {
         json!({})
     } else {
-        let (page, titles, tools) = tokio::try_join!(
+        let (page, titles, tools, costs) = tokio::try_join!(
             summaries(table, selection, ids),
             titles(table, selection, ids),
-            tools(table, selection, ids)
+            tools(table, selection, ids),
+            costs(table, selection, ids)
         )?;
         let mut columns = groups_json(&page)?;
         let map = columns.as_object_mut().expect("columns are an object");
@@ -248,6 +289,21 @@ async fn read_page(
             .unzip();
         map.insert("title".to_owned(), Value::Array(title));
         map.insert("first_prompt".to_owned(), Value::Array(first_prompt));
+        // The summaries list only the page's conversations found again, in the page's order.
+        let found = strings(column(&page, "root_session_id")?.as_ref())?;
+        let (cost, unpriced): (Vec<Value>, Vec<Value>) = (0..page.num_rows())
+            .map(|i| {
+                let cost = found
+                    .is_valid(i)
+                    .then(|| costs.get(found.value(i)))
+                    .flatten()
+                    .copied()
+                    .unwrap_or_default();
+                (json!(cost.estimated_usd), json!(cost.unpriced_tokens))
+            })
+            .unzip();
+        map.insert("estimated_cost_usd".to_owned(), Value::Array(cost));
+        map.insert("unpriced_tokens".to_owned(), Value::Array(unpriced));
         map.insert(
             "tools".to_owned(),
             Value::Array(
@@ -327,10 +383,20 @@ async fn ranked(table: &Table, selection: &Selection, order: Order, offset: usiz
         Some(rows) => expr::and(selection.filter()?, rows),
         None => selection.filter()?,
     };
-    let (columns, aggregates) = order.measure();
+    let (by, columns, aggregates) = order.measure();
     let mut projection = vec![named("root_session_id", expr::col("root_session_id"))?];
-    for name in columns {
+    let mut groups = vec!["root_session_id".to_owned()];
+    for name in by {
         projection.push(named(name, expr::col(*name))?);
+        groups.push((*name).to_owned());
+    }
+    for name in columns {
+        let value = if TOKENS.contains(name) {
+            usage(name)
+        } else {
+            expr::col(*name)
+        };
+        projection.push(named(name, value)?);
     }
     let scan = table
         .scan(ScanOptions {
@@ -338,25 +404,21 @@ async fn ranked(table: &Table, selection: &Selection, order: Order, offset: usiz
             filter: Some(expression(filter)?),
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates,
-                groups: vec!["root_session_id".to_owned()],
+                groups,
                 max_groups: Some(MAX_CONVERSATIONS),
             })),
             ..ScanOptions::default()
         })
         .await?;
     let groups = read_all(scan).await?;
-    let ids = strings(column(&groups, "root_session_id")?.as_ref())?;
-    let keys = order.keys(&groups)?;
-    let mut ranking: Vec<usize> = (0..groups.num_rows())
-        .filter(|i| ids.is_valid(*i))
-        .collect();
-    ranking.sort_by(|a, b| keys[*b].total_cmp(&keys[*a]));
+    let mut ranking: Vec<(String, f64)> = order.keys(&groups)?.into_iter().collect();
+    ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(Pick {
         ids: ranking
             .iter()
             .skip(offset)
             .take(PAGE)
-            .map(|i| ids.value(*i).to_owned())
+            .map(|(id, _)| id.clone())
             .collect(),
         total: Some(ranking.len()),
         has_more: ranking.len() > offset + PAGE,
@@ -379,7 +441,6 @@ async fn summaries(table: &Table, selection: &Selection, ids: &[String]) -> Resu
         named("llm_calls", when(llm_call(), "kind"))?,
         named("tool_calls", on_kind(TOOL_RESULT, "kind"))?,
         named("errors", when(is_error(), "kind"))?,
-        named("cost_usd", usage("cost_usd"))?,
     ];
     for column in TOKENS {
         projection.push(named(column, usage(column))?);
@@ -397,7 +458,6 @@ async fn summaries(table: &Table, selection: &Selection, ids: &[String]) -> Resu
         count("llm_calls", "llm_calls"),
         count("tool_calls", "tool_calls"),
         count("errors", "errors"),
-        sum("cost_usd", "cost_usd"),
     ];
     aggregates.extend(TOKENS.iter().map(|column| sum(column, column)));
     let scan = table
@@ -423,6 +483,64 @@ async fn summaries(table: &Table, selection: &Selection, ids: &[String]) -> Resu
         .filter_map(|id| row_of.get(id.as_str()).copied())
         .collect();
     Ok(take_record_batch(&groups, &in_order)?)
+}
+
+/// A conversation's estimated cost: its priced models' tokens at their list prices, none when
+/// every token it used is of an unpriced model, and how many tokens that leaves out.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cost {
+    estimated_usd: Option<f64>,
+    unpriced_tokens: i64,
+}
+
+/// The estimated costs of conversations `ids`, from their rows in the selection.
+async fn costs(
+    table: &Table,
+    selection: &Selection,
+    ids: &[String],
+) -> Result<HashMap<String, Cost>> {
+    let of_page = any_of("root_session_id", ids).context("a page names its conversations")?;
+    let mut projection = vec![
+        named("root_session_id", expr::col("root_session_id"))?,
+        named("model", expr::col("model"))?,
+    ];
+    for column in TOKENS {
+        projection.push(named(column, usage(column))?);
+    }
+    let scan = table
+        .scan(ScanOptions {
+            projection: Some(projection),
+            filter: Some(expression(expr::and(
+                expr::and(selection.filter()?, of_page),
+                llm_call(),
+            ))?),
+            emit: Some(Emit::Aggregate(Aggregate {
+                aggregates: TOKENS.iter().map(|column| sum(column, column)).collect(),
+                groups: vec!["root_session_id".to_owned(), "model".to_owned()],
+                max_groups: Some(MAX_CONVERSATIONS),
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    costs_of(&read_all(scan).await?)
+}
+
+/// Each conversation's cost from `groups`, a group per conversation and model.
+fn costs_of(groups: &RecordBatch) -> Result<HashMap<String, Cost>> {
+    let ids = strings(column(groups, "root_session_id")?.as_ref())?;
+    let (models, tokens) = tokens_of(groups)?;
+    let mut costs: HashMap<String, Cost> = HashMap::new();
+    for (i, (model, tokens)) in models.iter().zip(tokens).enumerate() {
+        if ids.is_null(i) {
+            continue;
+        }
+        let cost = costs.entry(ids.value(i).to_owned()).or_default();
+        match estimate(model.as_deref(), tokens) {
+            Some(usd) => cost.estimated_usd = Some(cost.estimated_usd.unwrap_or(0.0) + usd),
+            None => cost.unpriced_tokens += tokens.total(),
+        }
+    }
+    Ok(costs)
 }
 
 /// What a conversation is called: its newest AI title and its first top-level prompt.
@@ -582,8 +700,11 @@ pub async fn conversation(
     Path((_, conversation_id)): Path<(String, String)>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
+    // A conversation is read whole: the list's agent, person and repository picked it.
     let selection = Selection {
         agent: None,
+        user: None,
+        repo: None,
         ..Selection::from_query(&query, Some(CONVERSATION_SPAN_MS))?
     };
     let table = read_table(&state, &headers, &scope.id, LIVE).await?;
@@ -615,4 +736,52 @@ async fn read_conversation(table: &Table, selection: &Selection, id: &str) -> Re
         "rows": json_columns(&rows)?,
         "outcome": outcome,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use arrow_array::{Int64Array, StringArray};
+
+    use super::*;
+
+    #[test]
+    fn a_conversation_costs_its_priced_models_and_counts_the_rest_apart() {
+        let tokens = |values: [i64; 3]| Arc::new(Int64Array::from(values.to_vec())) as _;
+        let groups = RecordBatch::try_from_iter([
+            (
+                "root_session_id",
+                Arc::new(StringArray::from(vec!["a", "a", "b"])) as _,
+            ),
+            (
+                "model",
+                Arc::new(StringArray::from(vec![
+                    Some("claude-opus-4-5-20251101"),
+                    Some("in-house-model"),
+                    None,
+                ])) as _,
+            ),
+            ("input_tokens", tokens([1_000_000, 10, 7])),
+            ("output_tokens", tokens([0, 5, 0])),
+            ("cache_read_tokens", tokens([0, 0, 0])),
+            ("cache_write_tokens", tokens([0, 0, 0])),
+        ])
+        .unwrap();
+        let costs = costs_of(&groups).unwrap();
+        assert_eq!(
+            costs["a"],
+            Cost {
+                estimated_usd: Some(5.0),
+                unpriced_tokens: 15
+            }
+        );
+        assert_eq!(
+            costs["b"],
+            Cost {
+                estimated_usd: None,
+                unpriced_tokens: 7
+            }
+        );
+    }
 }

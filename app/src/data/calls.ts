@@ -19,7 +19,6 @@ export interface Call {
   outputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
-  costUsd?: number;
 }
 
 /** The calls a conversation's timeline can open. */
@@ -29,8 +28,10 @@ export type CallType = "llm" | "tool";
  * requests) or failed model requests alone. */
 export type CallsOf = CallType | "prompt" | "error" | "api_error";
 
-/** Columns `/calls` filters on one value of: `agent`, `model`, `tool`, `user` or `repo`. */
-export type CallFilter = Partial<Record<"agent" | "model" | "tool" | "user" | "repo", string>>;
+/** What `/calls` filters on one value of: the `agent`, `model`, `tool`, `user` or `repo` column,
+ * or, for the Exposure page, a tool's `file`, its command's `program` or `flag`, or its
+ * `mcp_server` and `mcp_tool`. */
+export type CallFilter = Partial<Record<"agent" | "model" | "tool" | "user" | "repo" | "file" | "program" | "flag" | "mcp_server" | "mcp_tool", string>>;
 
 export function callsUrl(query: URLSearchParams, of: CallsOf, filter: CallFilter = {}): string {
   const params = new URLSearchParams(query);
@@ -56,6 +57,5 @@ export async function loadCalls(url: string): Promise<Call[]> {
     outputTokens: num(c.output_tokens),
     cacheReadTokens: num(c.cache_read_tokens),
     cacheWriteTokens: num(c.cache_write_tokens),
-    costUsd: num(c.cost_usd),
   }));
 }

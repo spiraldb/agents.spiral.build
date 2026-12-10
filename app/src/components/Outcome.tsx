@@ -20,7 +20,7 @@ export function SuccessScore({ score }: { score: number }) {
 
 /**
  * What a session came to, as SWE-chat judged it when the session ended: its success score, the
- * user's persona, who wrote the committed lines, the files it touched, and for some sessions a
+ * developer's persona, who wrote the committed lines, the files it touched, and for some sessions a
  * written summary.
  */
 export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
@@ -47,7 +47,7 @@ export function OutcomeCard({ outcome }: { outcome: SessionOutcome }) {
             </div>
           )}
           {outcome.endedAt !== null && <div><dt>Ended</dt><dd>{clock(outcome.endedAt)}</dd></div>}
-          {persona && <div><dt>User persona</dt><dd>{persona}</dd></div>}
+          {persona && <div><dt>Developer persona</dt><dd>{persona}</dd></div>}
           {committedLines !== null && committedLines > 0 && (
             <div>
               <dt>Committed lines</dt>

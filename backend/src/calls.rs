@@ -20,6 +20,7 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::read_all;
 use crate::events::{API_ERROR, PROMPT, TOOL_RESULT};
+use crate::exposure;
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
 use crate::reads::{expression, json_columns, read_table};
@@ -28,7 +29,7 @@ use crate::server::{ApiError, AppState};
 
 /// Calls a read returns, newest first.
 const NEWEST: u32 = 200;
-const COLUMNS: [&str; 17] = [
+const COLUMNS: [&str; 16] = [
     "observed_time",
     "event_time",
     "duration_ms",
@@ -45,12 +46,12 @@ const COLUMNS: [&str; 17] = [
     "cache_read_tokens",
     "cache_write_tokens",
     "reasoning_tokens",
-    "cost_usd",
 ];
 
 /// `GET /calls?type=llm|tool|prompt|error|api_error&from_ms=&to_ms=&agent=&model=&tool=&user=&repo=&failed=`:
-/// the range's newest rows of a type, of one model, tool, person or repository, or only failed
-/// tool calls, when the query says so.
+/// the range's newest rows of a type, of one model, tool, person or repository (which the
+/// selection filters), or only failed tool calls, when the query says so. The Exposure page's
+/// rows add `file`, `program`, `flag`, `mcp_server` and `mcp_tool` (see `exposure::calls_filter`).
 pub async fn calls(
     State(state): State<AppState>,
     scope: ProjectScope,
@@ -92,9 +93,8 @@ pub async fn calls(
         Some(of_type),
         equal("model", "model"),
         equal("tool_name", "tool"),
-        equal("user_id", "user"),
-        equal("repo", "repo"),
         only_failed,
+        exposure::calls_filter(&query),
     ];
     let filter = expr::and_collect(filter.into_iter().flatten()).expect("a time range");
     let table = read_table(&state, &headers, &scope.id, LIVE).await?;

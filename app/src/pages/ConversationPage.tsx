@@ -13,7 +13,7 @@ import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.t
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
 import { isFailure } from "../data/sessionEvents.ts";
-import { agentName, clock, compact, duration, harnessKey, repoName, shortId } from "../format.ts";
+import { agentName, clock, compact, duration, harnessKey, personName, repoName, shortId } from "../format.ts";
 import { promptTitle } from "../sessionTitle.ts";
 
 /** How far before the time the link names the conversation's read begins: the link knows when the
@@ -93,7 +93,7 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
           </dd>
         </div>
         {first?.repo && <div><dt>Repository</dt><dd className="at-mono">{repoName(first.repo)}</dd></div>}
-        {first?.user && <div><dt>User</dt><dd className="at-mono">{first.user}</dd></div>}
+        {first?.user && <div><dt>Developer</dt><dd className="at-mono" title={first.user}>{personName(first.user)}</dd></div>}
         <div><dt>Started</dt><dd>{clock(origin)}</dd></div>
         <div><dt>Duration</dt><dd>{duration(end - origin)}</dd></div>
         <div><dt>Prompts</dt><dd>{compact(events.filter((e) => e.kind === "prompt").length)}</dd></div>

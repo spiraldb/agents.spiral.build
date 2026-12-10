@@ -41,6 +41,15 @@ export function modelName(model: string | undefined): string | undefined {
   return model.replace(/^.*\//, "").replace(/^claude-/, "").replace(/-\d{8}$/, "");
 }
 
+/**
+ * A person as agents report them: an email or account name as it is, an opaque ID (Claude Code's
+ * hashed `user.id`, an account UUID) by its first characters.
+ */
+export function personName(user: string | undefined): string {
+  if (!user) return "Not reported";
+  return /^[0-9a-f-]{20,}$/i.test(user) ? `Person ${user.slice(0, 8)}` : user;
+}
+
 export function repoName(repo: string | undefined): string | undefined {
   return repo?.replace(/^https?:\/\/github\.com\//, "");
 }
@@ -81,6 +90,13 @@ export function usd(amount: number): string {
   if (amount < 0.01) return `$${amount.toFixed(4)}`;
   if (amount < 1) return `$${amount.toFixed(3)}`;
   return `$${amount.toLocaleString([], { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+/** An amount in US dollars short enough for a total or a key: dollars and cents below a
+ * thousand, then thousands or millions as `compact` writes them. */
+export function compactUsd(amount: number): string {
+  if (amount < 1_000) return usd(amount);
+  return `$${compact(amount)}`;
 }
 
 /** A count in full, with separators. */

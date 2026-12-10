@@ -6,9 +6,15 @@
 //! mapping below brings them to one: input without cached input, output with reasoning. Records
 //! that only stream a response's progress (Codex's `sse_event`s before `response.completed`)
 //! carry nothing a reader shows and are left out.
+//!
+//! A tool call's input arrives as JSON text in a string attribute. What the pages group tool calls
+//! by is read out of it here, into narrow columns: the file a tool named, a shell tool's command
+//! and the program it starts, and an MCP call's server and tool. Classifying them (sensitive
+//! paths, flagged commands) stays with the reads, so that a changed pattern applies to rows
+//! already stored.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::Result;
 use arrow_array::{
@@ -19,6 +25,7 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
+use regex::Regex;
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -30,6 +37,33 @@ use crate::events::{
 const NAME_PREFIXES: [&str; 3] = ["claude_code.", "codex.", "gemini_cli."];
 /// What agents send in place of text they keep back.
 const REDACTED: &str = "[REDACTED]";
+
+/// The tools that run a shell command: Claude Code's, Codex's and Gemini CLI's.
+pub const SHELL_TOOLS: [&str; 7] = [
+    "Bash",
+    "PowerShell",
+    "exec_command",
+    "shell_command",
+    "shell",
+    "local_shell",
+    "run_shell_command",
+];
+/// The members of a shell tool's input that hold its command: Claude Code's and Gemini CLI's
+/// `command`, Claude Code's `full_command` in `tool_parameters`, and Codex's `exec_command` `cmd`.
+const COMMAND_KEYS: [&str; 3] = ["command", "full_command", "cmd"];
+/// The shells whose `-c` script is the command of an argument list that runs one.
+const SHELLS: [&str; 3] = ["sh", "bash", "zsh"];
+
+/// The program a command starts, its first capture: past `cd <dir> &&` steps, `sudo`, `env` and
+/// the like, and variable assignments, without its directory.
+pub const PROGRAM: &str = r"^\s*(?:cd\s+[^;&|]*?\s*(?:&&|;)\s*)*(?:(?:sudo|env|time|nohup|exec|command|nice)\s+(?:-\S+\s+)*|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:[^\s;&|]*/)?([^\s;&|()<>/]+)";
+static PROGRAM_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(PROGRAM).expect("PROGRAM"));
+
+/// Claude Code's tool name for an MCP call when it keeps the server and tool back.
+pub const CLAUDE_MCP_TOOL: &str = "mcp_tool";
+/// What an MCP tool's name starts with when it is named `mcp__<server>__<tool>`, as Claude Code
+/// names them to the model and in its settings.
+pub const MCP_PREFIX: &str = "mcp__";
 
 /// One `events` row, before it becomes columns.
 #[derive(Default)]
@@ -69,6 +103,10 @@ struct Row {
     repo: Option<String>,
     terminal: Option<String>,
     file_path: Option<String>,
+    command: Option<String>,
+    program: Option<String>,
+    mcp_server: Option<String>,
+    mcp_tool: Option<String>,
     attributes: String,
     resource: String,
 }
@@ -202,6 +240,13 @@ fn row(record: &LogRecord, resource: &[KeyValue]) -> Option<Row> {
             ]);
             row.tool_output = attributes.text(&["output", "tool_output"]);
             row.file_path = row.tool_input.as_deref().and_then(file_path);
+            if let Some(tool) = row.tool_name.as_deref() {
+                if SHELL_TOOLS.contains(&tool) {
+                    row.command = row.tool_input.as_deref().and_then(shell_command);
+                    row.program = row.command.as_deref().and_then(program);
+                }
+                (row.mcp_server, row.mcp_tool) = mcp_call(tool, &attributes);
+            }
         }
         API_REQUEST => usage(&mut row, base, &attributes),
         _ => {}
@@ -379,6 +424,10 @@ fn columns(rows: &[Row], received_ns: i64) -> Result<RecordBatch> {
         ("prompt_intent", Arc::new(StringArray::new_null(count))),
         ("prompt_pushback", Arc::new(StringArray::new_null(count))),
         ("file_path", text(|r| r.file_path.as_deref())),
+        ("command", text(|r| r.command.as_deref())),
+        ("program", text(|r| r.program.as_deref())),
+        ("mcp_server", text(|r| r.mcp_server.as_deref())),
+        ("mcp_tool", text(|r| r.mcp_tool.as_deref())),
         ("attributes", text(|r| Some(r.attributes.as_str()))),
         ("resource", text(|r| Some(r.resource.as_str()))),
         ("batch_seq", Arc::new(Int64Array::from(vec![0; count]))),
@@ -490,6 +539,88 @@ fn file_path(input: &str) -> Option<String> {
     ["file_path", "absolute_path", "path"]
         .iter()
         .find_map(|key| object.get(*key)?.as_str().map(str::to_owned))
+}
+
+/// A shell tool's command as the shell reads it, from its JSON input. Codex's older `shell` gives
+/// an argument list: its command is the script it passes to `bash -lc`, or else its arguments
+/// joined by spaces.
+fn shell_command(input: &str) -> Option<String> {
+    let Ok(Value::Object(object)) = serde_json::from_str::<Value>(input) else {
+        return None;
+    };
+    let given = COMMAND_KEYS
+        .iter()
+        .find_map(|key| match object.get(*key)? {
+            Value::Null => None,
+            value => Some(value.clone()),
+        })?;
+    let arguments = match given {
+        Value::String(text) if text.trim_start().starts_with('[') => {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(Value::Array(arguments)) => arguments,
+                _ => return Some(text),
+            }
+        }
+        Value::String(text) => return Some(text),
+        Value::Array(arguments) => arguments,
+        other => return Some(other.to_string()),
+    };
+    let arguments: Vec<&str> = arguments.iter().filter_map(Value::as_str).collect();
+    match arguments[..] {
+        [shell, flag, script, ..]
+            if SHELLS.contains(&shell.rsplit('/').next().unwrap_or(shell))
+                && matches!(flag, "-c" | "-lc") =>
+        {
+            Some(script.to_owned())
+        }
+        [] => None,
+        _ => Some(arguments.join(" ")),
+    }
+}
+
+/// The program `command` starts (see [`PROGRAM`]), or else its first word without brackets and
+/// directory, so that a command has a program whenever it has a word.
+fn program(command: &str) -> Option<String> {
+    let given = PROGRAM_REGEX
+        .captures(command)
+        .and_then(|captures| captures.get(1))
+        .map(|program| program.as_str());
+    let first_word = || {
+        let word = command.split_whitespace().next()?;
+        let word = word.trim_matches(|c: char| "(){}[];&|<>`\"'".contains(c));
+        let word = word.rsplit('/').next().unwrap_or(word);
+        Some(word).filter(|word| !word.is_empty())
+    };
+    given.or_else(first_word).map(str::to_owned)
+}
+
+/// The MCP server and tool a call named `tool` went to, where the agent reports them: Claude
+/// Code's `mcp_server_name` and `mcp_tool_name` in `tool_parameters` (only with tool details on;
+/// without them its tool is [`CLAUDE_MCP_TOOL`] and neither is known), Gemini CLI's
+/// `mcp_server_name`, Codex's `mcp_server`, empty for its own tools, or the server and tool of a
+/// name `mcp__<server>__<tool>`. The tool is the call's own name when only the server is reported.
+fn mcp_call(tool: &str, attributes: &Attributes<'_>) -> (Option<String>, Option<String>) {
+    let parameters = attributes
+        .text(&["tool_parameters"])
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    let parameter = |key: &str| {
+        parameters
+            .as_ref()
+            .and_then(|parameters| parameters.get(key)?.as_str())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    let named = tool
+        .strip_prefix(MCP_PREFIX)
+        .and_then(|rest| rest.split_once("__"))
+        .filter(|(server, tool)| !server.is_empty() && !tool.is_empty());
+    let server = parameter("mcp_server_name")
+        .or_else(|| attributes.text(&["mcp_server_name", "mcp_server"]))
+        .or_else(|| named.map(|(server, _)| server.to_owned()));
+    let tool = parameter("mcp_tool_name")
+        .or_else(|| named.map(|(_, tool)| tool.to_owned()))
+        .or_else(|| server.is_some().then(|| tool.to_owned()));
+    (server, tool)
 }
 
 fn hex(bytes: &[u8]) -> Option<String> {
@@ -665,5 +796,157 @@ mod tests {
             Some("run_shell_command")
         );
         assert!(!column(&rows, "tool_failed").unwrap().as_boolean().value(1));
+        assert_eq!(text_of(&rows, "command", 1).as_deref(), Some("ls"));
+        assert_eq!(text_of(&rows, "program", 1).as_deref(), Some("ls"));
+    }
+
+    /// One `tool_result` record of `service` with the attributes `pairs`, as a row.
+    fn tool_result(service: &str, pairs: &[(&str, &str)]) -> RecordBatch {
+        let mut attributes =
+            vec![json!({"key": "event.name", "value": {"stringValue": "tool_result"}})];
+        attributes.extend(
+            pairs
+                .iter()
+                .map(|(key, value)| json!({"key": key, "value": {"stringValue": value}})),
+        );
+        let request = json!({"resourceLogs": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": service}}]},
+            "scopeLogs": [{"logRecords": [{"attributes": attributes}]}],
+        }]});
+        rows(&serde_json::from_value(request).unwrap(), 42).unwrap()
+    }
+
+    #[test]
+    fn a_shell_tools_command_and_its_program_are_read_out_of_its_input() {
+        let command = |service: &str, tool: &str, input: &str| {
+            let rows = tool_result(service, &[("tool_name", tool), ("tool_input", input)]);
+            (text_of(&rows, "command", 0), text_of(&rows, "program", 0))
+        };
+        let some =
+            |command: &str, program: &str| (Some(command.to_owned()), Some(program.to_owned()));
+        assert_eq!(
+            command(
+                "claude-code",
+                "Bash",
+                r#"{"command": "cd app && npm test", "description": "x"}"#
+            ),
+            some("cd app && npm test", "npm")
+        );
+        assert_eq!(
+            command("codex_cli_rs", "exec_command", r#"{"cmd": "git status"}"#),
+            some("git status", "git")
+        );
+        assert_eq!(
+            command(
+                "codex_cli_rs",
+                "shell",
+                r#"{"command": ["bash", "-lc", "cargo test"]}"#
+            ),
+            some("cargo test", "cargo")
+        );
+        assert_eq!(
+            command(
+                "codex_cli_rs",
+                "shell",
+                r#"{"command": ["/bin/zsh", "-c", "ls -la"]}"#
+            ),
+            some("ls -la", "ls")
+        );
+        assert_eq!(
+            command(
+                "codex_cli_rs",
+                "shell",
+                r#"{"command": ["git", "diff", "--stat"]}"#
+            ),
+            some("git diff --stat", "git")
+        );
+        assert_eq!(
+            command(
+                "codex_cli_rs",
+                "shell",
+                r#"{"command": "[\"rg\", \"todo\"]"}"#
+            ),
+            some("rg todo", "rg")
+        );
+        // Only shell tools have a command, and free-form input that is not JSON has none.
+        assert_eq!(
+            command("claude-code", "Read", r#"{"command": "ls"}"#),
+            (None, None)
+        );
+        assert_eq!(command("claude-code", "Bash", "ls -la"), (None, None));
+    }
+
+    #[test]
+    fn an_mcp_calls_server_and_tool_come_from_where_each_agent_reports_them() {
+        let call = |service: &str, pairs: &[(&str, &str)]| {
+            let rows = tool_result(service, pairs);
+            (
+                text_of(&rows, "mcp_server", 0),
+                text_of(&rows, "mcp_tool", 0),
+            )
+        };
+        let some = |server: &str, tool: &str| (Some(server.to_owned()), Some(tool.to_owned()));
+        let parameters = r#"{"mcp_server_name": "linear", "mcp_tool_name": "list_issues"}"#;
+        assert_eq!(
+            call(
+                "claude-code",
+                &[("tool_name", "mcp_tool"), ("tool_parameters", parameters)]
+            ),
+            some("linear", "list_issues")
+        );
+        assert_eq!(
+            call("claude-code", &[("tool_name", "mcp_tool")]),
+            (None, None)
+        );
+        assert_eq!(
+            call(
+                "claude-code",
+                &[("tool_name", "mcp__claude_ai_Linear__list_issues")]
+            ),
+            some("claude_ai_Linear", "list_issues")
+        );
+        assert_eq!(
+            call(
+                "gemini-cli",
+                &[("function_name", "search"), ("mcp_server_name", "docs")]
+            ),
+            some("docs", "search")
+        );
+        assert_eq!(
+            call(
+                "codex_cli_rs",
+                &[("tool_name", "fetch"), ("mcp_server", "web")]
+            ),
+            some("web", "fetch")
+        );
+        // Codex names no server, empty, for its own tools.
+        assert_eq!(
+            call(
+                "codex_cli_rs",
+                &[("tool_name", "exec_command"), ("mcp_server", "")]
+            ),
+            (None, None)
+        );
+        assert_eq!(call("claude-code", &[("tool_name", "Read")]), (None, None));
+    }
+
+    #[test]
+    fn a_command_is_counted_by_the_program_it_starts() {
+        let cases = [
+            ("git status", "git"),
+            ("  npm run build", "npm"),
+            ("cd app && npm test", "npm"),
+            ("cd /a/b; cd c && cargo +ohm test", "cargo"),
+            ("sudo -E apt-get install jq", "apt-get"),
+            ("FOO=1 BAR=x python3 -m pytest", "python3"),
+            ("env RUST_LOG=debug cargo run", "cargo"),
+            ("/usr/bin/curl -s x", "curl"),
+            ("./gradlew build", "gradlew"),
+            ("ls|wc -l", "ls"),
+            ("(cd app && ls)", "cd"),
+        ];
+        for (command, expected) in cases {
+            assert_eq!(program(command).as_deref(), Some(expected), "{command}");
+        }
     }
 }

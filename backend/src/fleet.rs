@@ -35,7 +35,7 @@ const CONVERSATIONS: usize = 15;
 /// oldest rows first and says so.
 const MOST_ROWS: u32 = 10_000;
 /// The kinds that mark what a session was doing: a prompt and the response before it bound a wait
-/// for the user, model requests and tool results carry how long they took.
+/// on the developer, model requests and tool results carry how long they took.
 const KINDS: [&str; 4] = [PROMPT, RESPONSE, API_REQUEST, TOOL_RESULT];
 const COLUMNS: [&str; 10] = [
     "observed_time",
@@ -50,7 +50,7 @@ const COLUMNS: [&str; 10] = [
     "tool_failed",
 ];
 
-/// `GET /fleet?from_ms=&to_ms=&agent=`: the rows of the range's most recently active
+/// `GET /fleet?from_ms=&to_ms=&agent=&user=&repo=`: the rows of the range's most recently active
 /// conversations that place their sessions' model requests, tool calls and waits on a time axis,
 /// with each conversation's title.
 pub async fn fleet(

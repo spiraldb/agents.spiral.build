@@ -166,8 +166,8 @@
 .sp-theme { --at-run: color-mix(in srgb, var(--sp-ink) 22%, transparent); }
 .at-selection .at-read-time { margin-left: auto; }
 /* The totals, each the selector of the chart below them. */
-.at-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px; }
-.at-tile { cursor: pointer; }
+.at-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 16px; }
+.at-tile { min-width: 0; cursor: pointer; }
 .at-tile:hover { border-color: var(--sp-line-raised); background: var(--sp-row-hover); }
 .at-tile[aria-pressed="true"] { border-color: var(--sp-accent-edge); box-shadow: inset 0 0 0 1px var(--sp-accent-edge); }
 .at-tile:focus-visible { outline: 2px solid var(--sp-accent-edge); outline-offset: 2px; }
@@ -368,3 +368,20 @@
 .at-nested-run-title { font-weight: 500; color: var(--sp-ink); }
 .at-nested-run-body { padding: 4px 0 8px; }
 .at-fleet-skeleton-bar { height: 8px; }
+.at-reliability-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0 32px; }
+
+/* Exposure */
+.at-exposure-card { margin-top: 16px; }
+.at-exposure-table + .at-note { margin-top: 12px; }
+.at-exposure-table td { height: 28px; vertical-align: top; padding-block: 6px; }
+.at-exposure-table td.at-exposure-name, .at-exposure-table td.at-exposure-examples { white-space: normal; overflow-wrap: anywhere; }
+.at-exposure-table td.at-exposure-examples { min-width: 320px; color: var(--sp-ink-body); }
+.at-exposure-table .is-num { width: 1%; white-space: nowrap; }
+.at-exposure-open { padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
+.at-exposure-open:hover { text-decoration: underline; }
+.at-exposure-open:focus-visible { outline: 2px solid var(--sp-accent-edge); outline-offset: 2px; }
+.at-exposure-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--sp-error-ink); vertical-align: middle; }
+
+/* ---------- Datasets ---------- */
+.at-dataset-form { display: grid; gap: 16px; }
+.at-dataset-versions { display: grid; gap: 24px; }

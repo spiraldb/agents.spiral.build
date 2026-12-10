@@ -18,7 +18,7 @@ const TRACK_UNITS = 1_000;
 
 /**
  * The range's most recently active sessions on one time axis ending at the range's end, each drawn
- * by what it was doing: waiting on a model, running a tool, or waiting for its user. A row opens
+ * by what it was doing: waiting on a model, running a tool, or waiting on its developer (human wait). A row opens
  * its conversation.
  */
 export function FleetTimeline({ selection, search }: {
@@ -60,7 +60,7 @@ export function FleetTimeline({ selection, search }: {
       <header className="at-fleet-header">
         <h2 className="at-fleet-title">
           {notDrawn === 0 ? `${sessions(drawn)} active` : `The ${compact(drawn)} most recently active ${drawn === 1 ? "session" : "sessions"}`}
-          {busy > 0 && `; ${Math.round((spent.waiting / busy) * 100)}% of their time was waiting for you`}
+          {busy > 0 && `; ${Math.round((spent.waiting / busy) * 100)}% of their time was human wait`}
         </h2>
         <ul className="at-legend">
           <li><span className="at-legend-key is-model" />Model request</li>
@@ -68,7 +68,7 @@ export function FleetTimeline({ selection, search }: {
             <li key={h} className={`at-harness-${h}`}><span className="at-legend-key is-tool" />{h === "other" ? "Tool" : `${agentName(h === "claude" ? "claude_code" : "codex")} tool`}</li>
           ))}
           <li><span className="at-legend-key is-failed" />Failed tool</li>
-          <li><span className="at-legend-key is-waiting" />Waiting for you</li>
+          <li><span className="at-legend-key is-waiting" />Human wait</li>
         </ul>
       </header>
       <div className="at-timeline" style={{ "--tl-step": `${(step / width) * 100}%`, "--tl-offset": `${((ticks[0] ?? fromMs) - fromMs) / width * 100}%` } as CSSProperties}>

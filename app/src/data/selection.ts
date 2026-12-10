@@ -26,12 +26,16 @@ const STALE_MS = 60_000;
 let rangeEnd = Date.now();
 
 /** What the pages read, as the URL picks it: a range up to now (`?range=1h`) or a fixed one
- * (`?from=&to=`, in milliseconds), and one agent (`?agent=`) or all of them. */
+ * (`?from=&to=`, in milliseconds), and one agent (`?agent=`), person (`?user=`) and repository
+ * (`?repo=`), or all of them. */
 export interface Selection {
   /** The preset, or undefined for a fixed range. */
   preset: PresetId | undefined;
   range: TimeRange;
   agent: string | undefined;
+  /** The person, as agents report them (`user_id`). */
+  user: string | undefined;
+  repo: string | undefined;
   /** The URL query that keeps this selection, for links between the pages. */
   search: string;
   /** The API query for this selection. */
@@ -46,6 +50,8 @@ export function useSelection(): Selection & {
   setPreset: (preset: PresetId) => void;
   setRange: (range: TimeRange) => void;
   setAgent: (agent: string | undefined) => void;
+  setUser: (user: string | undefined) => void;
+  setRepo: (repo: string | undefined) => void;
   /** Moves every range up to now to now, and reads again. */
   refresh: () => void;
 } {
@@ -58,6 +64,8 @@ export function useSelection(): Selection & {
   const from = Number(params.get("from"));
   const to = Number(params.get("to"));
   const agent = params.get("agent") || undefined;
+  const user = params.get("user") || undefined;
+  const repo = params.get("repo") || undefined;
   const isFixed = Number.isFinite(from) && Number.isFinite(to) && from > 0 && to > from;
   const preset = isFixed ? undefined : (PRESETS.find((p) => p.id === rangeParam)?.id ?? DEFAULT_PRESET);
   const range = useMemo<TimeRange>(
@@ -76,13 +84,23 @@ export function useSelection(): Selection & {
     kept.set("from", String(from));
     kept.set("to", String(to));
   }
-  if (agent) kept.set("agent", agent);
   const query = new URLSearchParams({ from_ms: String(Math.floor(range.fromMs)), to_ms: String(Math.ceil(range.toMs)) });
-  if (agent) query.set("agent", agent);
+  for (const [name, value] of [["agent", agent], ["user", user], ["repo", repo]] as const) {
+    if (!value) continue;
+    kept.set(name, value);
+    query.set(name, value);
+  }
+  const setFilter = (name: "agent" | "user" | "repo") => (value: string | undefined) =>
+    update((next) => {
+      if (value) next.set(name, value);
+      else next.delete(name);
+    });
   return {
     preset,
     range,
     agent,
+    user,
+    repo,
     search: kept.size ? `?${kept}` : "",
     query,
     setPreset: (id) =>
@@ -98,11 +116,9 @@ export function useSelection(): Selection & {
         next.set("from", String(Math.floor(fromMs)));
         next.set("to", String(Math.ceil(toMs)));
       }),
-    setAgent: (value) =>
-      update((next) => {
-        if (value) next.set("agent", value);
-        else next.delete("agent");
-      }),
+    setAgent: setFilter("agent"),
+    setUser: setFilter("user"),
+    setRepo: setFilter("repo"),
     refresh: () => {
       rangeEnd = Date.now();
       setEnd(rangeEnd);

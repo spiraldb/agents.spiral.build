@@ -5,15 +5,17 @@ import { useSearchParams } from "react-router-dom";
 import { ConversationTable } from "../components/ConversationTable.tsx";
 import { LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
 import { FleetTimeline } from "../components/FleetTimeline.tsx";
-import { agentsIn, hasCost, useActivity } from "../data/activity.ts";
+import { agentsIn, useActivity, useBreakdownValues } from "../data/activity.ts";
 import { ORDERS, conversationsUrl, loadConversations, type Order } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
 import { compact } from "../format.ts";
 
 /** Every session with events in the range, a page at a time, in the order the reader picks. */
 export function ConversationsPage() {
-  // The activity read names the range's agents and whether any reported a cost.
+  // The activity reads name the range's agents, people and repositories.
   const { selection, activity } = useActivity();
+  const people = useBreakdownValues("user");
+  const repos = useBreakdownValues("repo");
   const [params, setParams] = useSearchParams();
   const order: Order = ORDERS.find((o) => o.id === params.get("order"))?.id ?? "recent";
   const offset = Math.max(0, Number(params.get("offset")) || 0);
@@ -31,18 +33,17 @@ export function ConversationsPage() {
       },
       { replace: true },
     );
-  const offered = ORDERS.filter((o) => o.id !== "cost" || (activity && hasCost(activity.groups)) || order === "cost");
   const search = params.size ? `?${params}` : "";
 
   return (
     <Page
       layout="workspace"
       title="Sessions"
-      description="Each session is a top-level agent session and the subagents it started. Figures count its events in the range."
+      description="Each session is a top-level agent session and the subagents it started. Figures count its events in the range; cost is estimated from its tokens at list prices."
     >
-      <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])}>
+      <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])} people={people} repos={repos}>
         <NativeSelect aria-label="Order" className="at-select" value={order} onChange={(e) => setParam("order", e.target.value === "recent" ? undefined : e.target.value)}>
-          {offered.map((o) => (
+          {ORDERS.map((o) => (
             <option key={o.id} value={o.id}>{o.label}</option>
           ))}
         </NativeSelect>

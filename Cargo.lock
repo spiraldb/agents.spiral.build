@@ -68,6 +68,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "prost",
  "rand 0.9.5",
+ "regex",
  "reqwest-middleware",
  "serde",
  "serde_json",

@@ -1,12 +1,12 @@
 const MAX_CHARS = 90;
 
-// Context the harness injects ahead of the user's words.
+// Context the harness injects ahead of the developer's words.
 const INJECTED = /^\s*(<(recommended_plugins|environment_context|INSTRUCTIONS|user_instructions|system-reminder|local-command-[\w-]+)>|# (AGENTS|CLAUDE)\.md|Caveat: The messages below)/i;
 const COMMAND = /<command-name>\s*(\/?[^<\s]+)\s*<\/command-name>/;
 const COMMAND_ARGS = /<command-args>([\s\S]*?)<\/command-args>/;
 const UTILITY_COMMANDS = new Set(["/model", "/clear", "/compact", "/config", "/cost", "/help", "/login", "/logout", "/status", "/resume", "/exit"]);
 
-/** Whether a prompt is harness context or a utility command rather than what the user asked for. */
+/** Whether a prompt is harness context or a utility command rather than what the developer asked for. */
 export function isBoilerplate(prompt: string): boolean {
   if (INJECTED.test(prompt)) return true;
   const command = COMMAND.exec(prompt)?.[1];

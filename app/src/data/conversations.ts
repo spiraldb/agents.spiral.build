@@ -6,11 +6,11 @@ import type { SessionOutcome, TraceEvent } from "./sessionEvents.ts";
 
 /** How the list orders conversations, most first. */
 export const ORDERS = [
-  { id: "recent", label: "Latest activity" },
-  { id: "events", label: "Most events" },
-  { id: "errors", label: "Most errors" },
+  { id: "recent", label: "Newest" },
+  { id: "cost", label: "Most cost" },
   { id: "tokens", label: "Most tokens" },
-  { id: "cost", label: "Highest cost" },
+  { id: "errors", label: "Most failures" },
+  { id: "longest", label: "Longest" },
 ] as const;
 export type Order = (typeof ORDERS)[number]["id"];
 
@@ -37,7 +37,11 @@ export interface ConversationSummary {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
-  costUsd?: number;
+  /** Its priced models' tokens at their list prices; undefined when every token it used is of a
+   * model without one. */
+  estimatedCostUsd?: number;
+  /** Tokens of models without list prices, which the estimate leaves out. */
+  unpricedTokens: number;
   tools: { name: string; calls: number; failures: number }[];
 }
 
@@ -82,7 +86,8 @@ export async function loadConversations(url: string): Promise<ConversationPage> 
       inputTokens: num(c.input_tokens) ?? 0,
       outputTokens: num(c.output_tokens) ?? 0,
       cacheReadTokens: num(c.cache_read_tokens) ?? 0,
-      costUsd: num(c.cost_usd),
+      estimatedCostUsd: num(c.estimated_cost_usd),
+      unpricedTokens: num(c.unpriced_tokens) ?? 0,
       tools: Array.isArray(c.tools) ? (c.tools as ConversationSummary["tools"]) : [],
     }),
   );

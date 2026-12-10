@@ -1,7 +1,9 @@
 # Agents
 
-A web app that shows what coding agents do, from the OpenTelemetry logs Claude Code, Codex and
-Gemini CLI send it, stored and queried in Spiral. Its shared demo is fed by a replayer that plays
+A web app that shows what a team's coding agents do and cost, from the OpenTelemetry logs Claude
+Code, Codex and Gemini CLI send it, stored and queried in Spiral. Its reader is the platform or
+developer-productivity team that rolled the agents out across a company and owns their spend and
+security sign-off; a single session's page is the drill-down. Its shared demo is fed by a replayer that plays
 real [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code and Codex sessions
 as a fleet of agents exporting their logs to the app, exactly as connected agents do.
 
@@ -28,23 +30,54 @@ as a fleet of agents exporting their logs to the app, exactly as connected agent
 
 ## The pages
 
-The app has three pages, each for the Project picked in the top bar:
+The app has five pages, each for the Project picked in the top bar:
 
-- **Sessions** (`/sessions`): the sessions with events in the range, a page at a time, in the
-  order the reader picks, under a timeline of the most recently active ones that shows when each
-  waited on a model, ran a tool or waited for its user. A session is a top-level agent session and the subagents it started.
+- **Sessions** (`/sessions`): the sessions with events in the range, of one agent, person
+  (`?user=`) or repository (`?repo=`) when the reader picks one, a page at a time, newest first or
+  by the most estimated cost, tokens or failures, or the longest. The server ranks every session
+  in the range by that measure before it cuts the page. Above the list, a timeline of the most
+  recently active sessions shows when each waited on a model, ran a tool or waited on its
+  developer (human wait). A session is a top-level agent session and the subagents it started.
   `/sessions/:id` shows one: its facts and outcome, its transcript, and its runs on a timeline;
   `?call=llm:<ms>` or `?call=tool:<ms>` opens the timeline on that call.
-- **Usage** (`/usage`): the range's totals (agent runs, LLM calls, tokens, tool calls, errors, and
-  cost when agents report it). Each total picks the one chart below them, which the reader breaks
-  down by agent, model, tool, person or repository, and tokens also by type. Each entry of the
-  chart's key opens a side panel with the newest rows behind it, each linked to its session, and,
-  for a model or a tool, its figures in the range.
+- **Usage** (`/usage`): the team's totals for the range: estimated cost, active people, agent
+  runs, LLM calls, tokens, tool calls and errors. Each total picks the one chart below them, which
+  the reader breaks down by agent, model, tool, person or repository, and tokens also by type;
+  active people are counted per bucket, and each key entry counts them over the whole range. Each
+  entry of the chart's key opens a side panel with the newest rows behind it, each linked to its
+  session, and, for a model or a tool, its figures in the range. Broken down by person or
+  repository, a table lists each one's sessions, cost, tokens and tool failure rate; below the
+  chart, failure rates by tool and by model. The page opens on cost while list prices cover at
+  least half the range's tokens, and on tokens otherwise.
+- **Exposure** (`/exposure`): what the agents' tools reached across the team in the range. A
+  row of totals, each the range's tool calls behind one view, selects a table: sensitive files
+  (environment files, keys, cloud and registry credentials, kube configs, shell history, files
+  named as secrets; templates such as `.env.example` are not), all files, risky commands (those
+  that match a destructive or network pattern), commands by the program they start, and MCP
+  servers and tools. A table holds its 50 most used rows, by sessions then calls, with how many
+  there are and a search for the rest; each row opens the newest calls behind it. The patterns
+  are one list each in `backend/src/exposure.rs`. Claude Code reports paths, commands and MCP
+  servers only with `OTEL_LOG_TOOL_DETAILS=1`; Codex reports commands and MCP servers but no
+  paths, since it reads and edits through the shell and patches. The receiver reads each shell
+  call's command and program, and each MCP call's server and tool, into columns of their own, so
+  the page never parses tool input; a Project's table gains those columns on its first write
+  after they were added, and the page says from when in the range it found them.
+- **Datasets** (`/datasets`): saves the sessions a filter picks as a named, versioned table of
+  the Project, for evals and replay, and lists each dataset's versions with how to read them in
+  Python. See [Datasets](#datasets).
 - **Setup** (`/setup`): creates the Project's tables when the viewer arrives (for a Project they
   picked; a default selection waits for a click), lists its keys and makes new ones, shows each
   agent's settings with the key filled in once one is made, and the newest session once the
   agent's exports arrive. For the sample data it offers the viewer's Projects instead, how to let
   Agents reach every Project, and a new Project.
+
+**Cost** is an estimate: each model's input, output, cache-read and cache-write tokens at its list
+prices (`backend/src/prices.rs`, which names its sources and the day they were checked). A model
+the table does not name exactly is unpriced: its tokens are counted apart and the page shows their
+share, rather than a guessed rate. The estimate uses the 5-minute cache-write rate and each model's
+short-context rate, so it is a floor for requests above a long-context threshold, and it knows no
+negotiated discounts. Agents' own reported cost is shown only on a model request of one session,
+as "Reported cost".
 
 `/` opens Sessions when the Project has had events and Setup otherwise; the projects list says
 when each Project's keys last delivered an export, so knowing costs no scan. Sample data always
@@ -106,22 +139,33 @@ Every page is a query run when the page opens: there are no rollup tables or in-
 keep in step. The routes, under `/api/projects/{project}`, are:
 
 - `GET /activity`: one aggregate of the range's rows by time bucket, agent, kind, model, tool
-  and whether the tool failed, for the Usage page. Only the groups leave ScanDAL. With `by=user`
-  or `by=repo` it groups by the person or repository in place of model and tool, for those
-  breakdowns alone: in the default read they would multiply its groups by the people in each
-  bucket, and a range with many would truncate every total;
+  and whether the tool failed, each group with its estimated cost, for the Usage page. Only the
+  groups leave ScanDAL. With `by=user` or `by=repo` it groups by the person or repository and the
+  model in place of model and tool, for those breakdowns alone: in the default read they would
+  multiply its groups by the people in each bucket, and a range with many would truncate every
+  total. That read also counts each person's or repository's sessions;
 - `GET /conversations`: the conversations (a top-level session and its subagents) with rows in
-  the range, a page at a time, ranked first and then added up for the page alone;
+  the range, a page at a time, ranked first (`order`: `recent`, `cost`, `tokens`, `errors` or
+  `longest`) and then added up, with their estimated cost, for the page alone;
 - `GET /conversations/{id}`: one conversation's rows, for its transcript and timeline;
 - `GET /calls`: the newest rows behind one of the Usage page's figures, without their text: LLM
   calls, tool calls, prompts, errors or failed model requests (`type`), of one agent, model, tool,
   person or repository when the query names one;
+- `GET /exposure`: three aggregates of the range's tool results, by path, by command program and
+  pattern, and by MCP server and tool, each per session and person so the backend counts the
+  sessions and people behind each; sensitive paths are read apart so that a range past the group
+  limit never folds them away. `/calls` takes the same keys (`file`, `program`, `flag`,
+  `mcp_server`, `mcp_tool`) for the rows behind each;
 - `GET /fleet`: the prompts, responses, model requests and tool results of the range's 15 most
   recently active conversations, with their titles and no other text, for the timeline above the
-  session list. It returns at most 10,000 rows, the newest, the most a ScanDAL top-k keeps.
+  session list. It returns at most 10,000 rows, the newest, the most a ScanDAL top-k keeps;
+- `GET /datasets`, `POST /datasets`, `GET /datasets/{name}`: the Project's datasets, saving one,
+  and one's versions (see [Datasets](#datasets)).
 
 Every read is bounded by `observed_time`: the table is sorted by session and every fold's file
-holds most live sessions, so the time bound is what skips older files.
+holds most live sessions, so the time bound is what skips older files. Every read also takes
+`agent`, `user` and `repo`, which keep the rows of one agent, person or repository; agents put the
+person and the repository on every row of a session, so those rows are its whole.
 
 **Controls.** `GET /replayer` returns the settings and status: running or stopped, how many
 sessions replay at once (`activeSessions`), whether a backend holds the replay, its last round,
@@ -213,7 +257,7 @@ per file, so `spiral.table.maintenance@2` merges them every 15 minutes: an Autom
 demo, and the backend itself for tenant Projects, whose installation cannot create Automations.
 Fold Tasks run on the Project's Worker pool; without one, ingested rows wait.
 
-## Your own agents
+## Connecting a team's agents
 
 Besides the demo, a viewer can send their own agents' telemetry to a Spiral Project of theirs
 and pick it from the Project menu, which lists the viewer's Projects that the app's installation
@@ -247,6 +291,42 @@ the shared demo is read with the server's installation and has the replay's cont
   new Project and its managed Workers in Studio, with their own permissions, and Studio sends them
   back to `/setup?request_id=...` (`/connect` still redirects there), where the backend reads the
   Action's outcome and connects the Project.
+
+## Datasets
+
+A dataset is the sessions a filter picks (range, agent, person, repository, whether a tool or
+model request failed), saved as a table of the Project for eval sets and replay environments.
+`backend/src/datasets.rs` holds it.
+
+- **Shape.** The table `dataset_<name>` has one row per session (a top-level session and its
+  subagents): `session_id`, then `events`, the session's `events` rows in the range as an ordered
+  list of structs, in the order the agent recorded them. A row per session is the unit an eval
+  harness scores and a replay drives, and the list keeps each trajectory's order without a join.
+  Nothing in a row restates another of its fields. Sessions that straddle the range keep only
+  their events inside it.
+- **Versions.** Saving a name again writes the table's next version holding only the new
+  selection, and adds a row to the Project's `datasets` table (name, version, sessions kept and
+  matched, who saved it, when, the filter as JSON) in the same commit, so a version and its
+  record publish together. The page lists them from that table. The SDK names tables only at the
+  Project's root, hence `dataset_<name>` rather than `datasets/<name>`; names are lowercase
+  letters, digits and underscores.
+- **Size.** A version keeps the 500 most recently active matching sessions and records how many
+  matched; the backend reads and writes them 20 at a time. Picking sessions is one aggregate of
+  the range by session, which must fit ScanDAL's group limit, or the save asks for a narrower
+  filter. The demo keeps no datasets.
+- **Who writes.** The viewer's own credential picks and reads the sessions, so a dataset holds
+  only what they can read. The Application's installation in their Organization writes it, once
+  Spiral's permission check says the viewer holds `table:write` on the Project, as connecting a
+  Project does; the request must come from the app's origin.
+- **Reading it.** With the `spiral` package, signed in with `spiral login`:
+
+  ```python
+  import spiral
+
+  head = spiral.Client().project("<project>").branch()
+  sessions = head.table("dataset_<name>").to_arrow()           # the newest version
+  pinned = head.table("dataset_<name>@v<version>").to_arrow()  # one version
+  ```
 
 ## Run it on a local stack
 
@@ -346,9 +426,15 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 
 ## Known gaps
 
+- Human wait (the agent waiting on its developer) shows only on the timeline of the 15 most
+  recently active sessions. It is the gap from a response to the next prompt with no work
+  between, which needs each session's events in order; no aggregate gives that, so the Usage page
+  has no human-wait share per person or repository.
+
 - A session's agent is the least `agent` among its rows and its model the greatest `model`:
   aggregates offer min and max, not the most common value.
 - Unlike o11y, tabs do not coordinate session renewal through Web Locks: two tabs renewing at
   once can each redeem the same rotating refresh grant, and the loser signs in again.
 - The replayer needs CPU between requests and one instance that stays up: its Cloud Run service
   disables CPU throttling and keeps one instance.
+- The app cannot delete a dataset or one of its versions; every version stays readable by its ID.
