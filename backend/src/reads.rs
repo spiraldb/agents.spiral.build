@@ -15,7 +15,7 @@ use axum::http::HeaderMap;
 use prost::Message as _;
 use serde_json::{Map, Number, Value, json};
 use spiral::expr::Expr;
-use spiral::{Client, Expression, NamedExpression, Table};
+use spiral::{BranchHead, Client, Expression, NamedExpression, Table};
 
 use crate::platform::BRANCH;
 use crate::server::{ApiError, AppState};
@@ -197,6 +197,30 @@ pub(crate) async fn read_table(
 ) -> Result<Table, ApiError> {
     let client = state.auth.read_client(headers, project).await?;
     open_table(&client, project, name).await
+}
+
+/// The head of `main` in Project `project` as the viewer reads it, as [`read_table`] reads its
+/// tables. A 404 when the viewer cannot read it.
+pub(crate) async fn read_head(
+    state: &AppState,
+    headers: &HeaderMap,
+    project: &str,
+) -> Result<BranchHead, ApiError> {
+    let client = state.auth.read_client(headers, project).await?;
+    let not_readable = |_| ApiError::new(404, format!("{project} is not readable"));
+    client
+        .project(project)
+        .map_err(not_readable)?
+        .branch(BRANCH)
+        .await
+        .map_err(not_readable)
+}
+
+/// Table `name` at `head`; a 404 when it is not there.
+pub(crate) async fn table_at(head: &BranchHead, name: &str) -> Result<Table, ApiError> {
+    head.table(name)
+        .await
+        .map_err(|_| ApiError::new(404, format!("{name} is not readable")))
 }
 
 async fn open_table(client: &Client, project: &str, name: &str) -> Result<Table, ApiError> {

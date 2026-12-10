@@ -5,14 +5,15 @@
 //! read ranks the conversations by the order's measure alone, the latest by the range's newest
 //! rows; then four small reads, filtered to the page's conversations, add up each one's rows, its
 //! title, the tools it used and its estimated cost (`prices`). Adding up every figure of every conversation in a busy range would
-//! cost many times the ranking. `GET /conversations/{id}` reads one
-//! conversation's rows for its transcript and timeline.
+//! cost many times the ranking. Where the session rollups serve the range (`rollups`), each read
+//! merges their partial rows in place of the events, the latest by their newest `last_seen`.
+//! `GET /conversations/{id}` reads one conversation's rows for its transcript and timeline.
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
-use arrow_array::{Array, RecordBatch, UInt32Array};
+use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
 use arrow_select::take::take_record_batch;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -20,7 +21,7 @@ use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use spiral::emit::{Aggregate, Emit, NamedAggregate, SortKey, TopK};
 use spiral::expr::{self, Expr};
-use spiral::{ScanOptions, Table};
+use spiral::{BranchHead, Rollup, ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::events::{API_ERROR, PROMPT, RESPONSE, TOOL_RESULT};
@@ -28,7 +29,8 @@ use crate::outcomes::session_outcome;
 use crate::platform::LIVE;
 use crate::prices::{estimate, tokens_of};
 use crate::projects::ProjectScope;
-use crate::reads::{expression, json_columns, named, read_table};
+use crate::reads::{expression, json_columns, named, read_head, read_table, table_at};
+use crate::rollups::{self, SESSION_DETAILS, SESSIONS};
 use crate::selection::{
     Selection, any_of, count, groups_json, is_truncated, llm_call, max, min, on_kind, sum, usage,
     when,
@@ -39,6 +41,9 @@ use crate::server::{ApiError, AppState, query_int};
 const MAX_CONVERSATIONS: u32 = 100_000;
 /// The newest rows a page of the latest conversations reads, per conversation it may list.
 const ROWS_PER_CONVERSATION: usize = 80;
+/// The newest partial rows a page of the latest conversations reads from the session rollup, per
+/// conversation it may list: a conversation's newest bucket holds a row per model it used.
+const PARTIAL_ROWS_PER_CONVERSATION: usize = 8;
 /// The most newest rows the latest conversations read.
 const MOST_LATEST_ROWS: usize = 50_000;
 /// Conversations a page of the list holds.
@@ -138,7 +143,7 @@ impl Order {
                 &["observed_time"],
                 vec![max("last_seen", "observed_time")],
             ),
-            Self::Errors => (&[], &[], vec![]),
+            Self::Errors => (&[], &[], vec![count("errors", "root_session_id")]),
             Self::Tokens => (
                 &[],
                 &["input_tokens", "output_tokens"],
@@ -165,6 +170,46 @@ impl Order {
         }
     }
 
+    /// The partial rows of the session rollup the order's measure counts, as [`Self::rows`]: its
+    /// counts are unsigned.
+    fn partial_rows(self) -> Option<Expr> {
+        let some = |count: &str| expr::gt(expr::col(count), expr::lit(0u64));
+        match self {
+            Self::Recent | Self::Longest => None,
+            Self::Errors => Some(some("errors")),
+            Self::Tokens | Self::Cost => Some(some("llm_calls")),
+        }
+    }
+
+    /// The group columns besides the conversation, and how each group merges the session
+    /// rollup's states into the measure's aggregates, each reading the state it names.
+    fn merged_measure(self) -> (&'static [&'static str], Vec<NamedAggregate>) {
+        match self {
+            Self::Recent => (&[], vec![max("last_seen", "last_seen")]),
+            Self::Errors => (&[], vec![sum("errors", "errors")]),
+            Self::Tokens => (
+                &[],
+                vec![
+                    sum("input_tokens", "input_tokens"),
+                    sum("output_tokens", "output_tokens"),
+                ],
+            ),
+            Self::Cost => (
+                &["model"],
+                TOKENS.iter().map(|column| sum(column, column)).collect(),
+            ),
+            Self::Longest => (
+                &[],
+                vec![
+                    min("first_seen", "first_seen"),
+                    max("last_seen", "last_seen"),
+                    min("started_at", "started_at"),
+                    max("ended_at", "ended_at"),
+                ],
+            ),
+        }
+    }
+
     /// Each conversation's measure from `groups`, the measure's aggregate.
     fn keys(self, groups: &RecordBatch) -> Result<HashMap<String, f64>> {
         let ids = strings(column(groups, "root_session_id")?.as_ref())?;
@@ -175,7 +220,7 @@ impl Order {
                 .into_iter()
                 .map(|v| v.map_or(f64::NEG_INFINITY, |v| v as f64))
                 .collect(),
-            Self::Errors => ints("scandal.rows")?
+            Self::Errors => ints("errors")?
                 .into_iter()
                 .map(|v| v.unwrap_or(0) as f64)
                 .collect(),
@@ -236,12 +281,38 @@ pub async fn list(
     let selection = Selection::from_query(&query, None)?;
     let order = Order::parse(query.get("order").map(String::as_str))?;
     let offset = usize::try_from(query_int(&query, "offset", 0)?.max(0)).unwrap_or(0);
-    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
+    let head = read_head(&state, &headers, &scope.id).await?;
+    let source = match Source::rollups(&head, &selection).await {
+        Some(rollups) => rollups,
+        None => Source::Events(Box::new(table_at(&head, LIVE).await?)),
+    };
     Ok(Json(
-        read_page(&table, &selection, order, offset)
+        read_page(&source, &selection, order, offset)
             .await
             .map_err(ApiError::internal)?,
     ))
+}
+
+/// What the list adds up conversations from: the rows of `events`, or the rollups that hold each
+/// conversation's figures per five minutes.
+pub(crate) enum Source {
+    Events(Box<Table>),
+    Rollups {
+        sessions: Box<Rollup>,
+        details: Box<Rollup>,
+    },
+}
+
+impl Source {
+    /// The session rollups at `head`, when a read of `selection` may use them.
+    pub(crate) async fn rollups(head: &BranchHead, selection: &Selection) -> Option<Self> {
+        let [sessions, details] =
+            rollups::usable(head, [SESSIONS, SESSION_DETAILS], selection).await?;
+        Some(Self::Rollups {
+            sessions: Box::new(sessions),
+            details: Box::new(details),
+        })
+    }
 }
 
 /// The conversations of one page, in order, and what the list knows of the rest.
@@ -256,24 +327,24 @@ pub(crate) struct Pick {
 
 /// The page of conversations at `offset` in `order`, as `/conversations` answers.
 async fn read_page(
-    table: &Table,
+    source: &Source,
     selection: &Selection,
     order: Order,
     offset: usize,
 ) -> Result<Value> {
     let pick = match order {
-        Order::Recent => latest(table, selection, offset).await?,
-        _ => ranked(table, selection, order, offset).await?,
+        Order::Recent => latest(source, selection, offset).await?,
+        _ => ranked(source, selection, order, offset).await?,
     };
     let ids = &pick.ids;
     let columns = if ids.is_empty() {
         json!({})
     } else {
         let (page, titles, tools, costs) = tokio::try_join!(
-            summaries(table, selection, ids),
-            titles(table, selection, ids),
-            tools(table, selection, ids),
-            costs(table, selection, ids)
+            summaries(source, selection, ids),
+            titles(source, selection, ids),
+            tools(source, selection, ids),
+            costs(source, selection, ids)
         )?;
         let mut columns = groups_json(&page)?;
         let map = columns.as_object_mut().expect("columns are an object");
@@ -327,20 +398,32 @@ async fn read_page(
 /// The page at `offset` of the conversations whose rows arrived last: those of the range's newest
 /// rows, in the order their newest rows arrived. A conversation that wrote most of those rows
 /// leaves too few others among them; the page is then ranked by every conversation's last row.
-pub(crate) async fn latest(table: &Table, selection: &Selection, offset: usize) -> Result<Pick> {
+pub(crate) async fn latest(source: &Source, selection: &Selection, offset: usize) -> Result<Pick> {
+    // A partial row's `last_seen` is when its conversation's newest row in its bucket arrived.
+    let (table, filter, arrived, per_conversation) = match source {
+        Source::Events(table) => (
+            table.as_ref(),
+            selection.filter()?,
+            "observed_time",
+            ROWS_PER_CONVERSATION,
+        ),
+        Source::Rollups { sessions, .. } => (
+            sessions.table(),
+            rollups::selected(selection)?,
+            "last_seen",
+            PARTIAL_ROWS_PER_CONVERSATION,
+        ),
+    };
     let wanted = offset + PAGE + 1;
-    let k = (wanted * ROWS_PER_CONVERSATION).min(MOST_LATEST_ROWS);
+    let k = (wanted * per_conversation).min(MOST_LATEST_ROWS);
     let scan = table
         .scan(ScanOptions {
-            columns: Some(vec![
-                "root_session_id".to_owned(),
-                "observed_time".to_owned(),
-            ]),
-            filter: Some(expression(selection.filter()?)?),
+            columns: Some(vec!["root_session_id".to_owned(), arrived.to_owned()]),
+            filter: Some(expression(filter)?),
             emit: Some(Emit::TopK(TopK {
                 k: u32::try_from(k)?,
                 keys: vec![SortKey {
-                    column: "observed_time".to_owned(),
+                    column: arrived.to_owned(),
                     descending: Some(true),
                     nulls_first: None,
                 }],
@@ -350,7 +433,7 @@ pub(crate) async fn latest(table: &Table, selection: &Selection, offset: usize) 
         .await?;
     let rows = read_all(scan).await?;
     let ids = strings(column(&rows, "root_session_id")?.as_ref())?;
-    let times = i64_values(column(&rows, "observed_time")?.as_ref())?;
+    let times = i64_values(column(&rows, arrived)?.as_ref())?;
     let mut newest_first: Vec<usize> = (0..rows.num_rows()).filter(|i| ids.is_valid(*i)).collect();
     newest_first.sort_by_key(|i| Reverse(times[*i]));
     let mut seen = HashSet::new();
@@ -361,7 +444,7 @@ pub(crate) async fn latest(table: &Table, selection: &Selection, offset: usize) 
         .collect();
     let has_every_row = rows.num_rows() < k;
     if !has_every_row && distinct.len() < wanted {
-        return ranked(table, selection, Order::Recent, offset).await;
+        return ranked(source, selection, Order::Recent, offset).await;
     }
     Ok(Pick {
         ids: distinct
@@ -376,9 +459,117 @@ pub(crate) async fn latest(table: &Table, selection: &Selection, offset: usize) 
     })
 }
 
+/// When the first row of conversations `ids` in the selection arrived, in milliseconds, as the
+/// session rollup holds it; none from `events`, where finding it would read the whole range.
+pub(crate) async fn first_arrival_ms(
+    source: &Source,
+    selection: &Selection,
+    ids: &[String],
+) -> Result<Option<i64>> {
+    const NS_PER_MS: i64 = 1_000_000;
+    let (Source::Rollups { sessions, .. }, Some(in_ids)) = (source, any_of("root_session_id", ids))
+    else {
+        return Ok(None);
+    };
+    let scan = sessions
+        .table()
+        .scan(ScanOptions {
+            projection: Some(vec![
+                named("root_session_id", expr::col("root_session_id"))?,
+                named("first_seen", expr::col("first_seen"))?,
+            ]),
+            filter: Some(expression(expr::and(
+                rollups::selected(selection)?,
+                in_ids,
+            ))?),
+            emit: Some(Emit::Aggregate(Aggregate {
+                aggregates: vec![min("first_seen", "first_seen")],
+                groups: vec!["root_session_id".to_owned()],
+                max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let groups = read_all(scan).await?;
+    let first_seen = i64_values(column(&groups, "first_seen")?.as_ref())?;
+    Ok(first_seen
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|nanos| nanos.div_euclid(NS_PER_MS)))
+}
+
 /// The page at `offset` of the conversations in `order`, ranked by an aggregate of the order's
 /// measure alone: the conversations' other figures would cost far more to add up for every one.
-async fn ranked(table: &Table, selection: &Selection, order: Order, offset: usize) -> Result<Pick> {
+async fn ranked(
+    source: &Source,
+    selection: &Selection,
+    order: Order,
+    offset: usize,
+) -> Result<Pick> {
+    let groups = match source {
+        Source::Events(table) => event_ranking(table, selection, order).await?,
+        Source::Rollups { sessions, .. } => merged_ranking(sessions, selection, order).await?,
+    };
+    let mut ranking: Vec<(String, f64)> = order.keys(&groups)?.into_iter().collect();
+    ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(Pick {
+        ids: ranking
+            .iter()
+            .skip(offset)
+            .take(PAGE)
+            .map(|(id, _)| id.clone())
+            .collect(),
+        total: Some(ranking.len()),
+        has_more: ranking.len() > offset + PAGE,
+        is_truncated: is_truncated(&groups)?,
+    })
+}
+
+/// Each conversation's measure in `order`, added up over the session rollup's partial rows.
+async fn merged_ranking(
+    rollup: &Rollup,
+    selection: &Selection,
+    order: Order,
+) -> Result<RecordBatch> {
+    let filter = match order.partial_rows() {
+        Some(rows) => expr::and(rollups::selected(selection)?, rows),
+        None => rollups::selected(selection)?,
+    };
+    let (by, aggregates) = order.merged_measure();
+    let states = aggregates.iter().map(|aggregate| aggregate.name.as_str());
+    let mut projection = Vec::new();
+    for name in ["root_session_id"]
+        .into_iter()
+        .chain(by.iter().copied())
+        .chain(states)
+    {
+        projection.push(named(name, expr::col(name))?);
+    }
+    let mut groups = vec!["root_session_id".to_owned()];
+    groups.extend(by.iter().map(|name| (*name).to_owned()));
+    let scan = rollup
+        .table()
+        .scan(ScanOptions {
+            projection: Some(projection),
+            filter: Some(expression(filter)?),
+            emit: Some(Emit::Aggregate(Aggregate {
+                aggregates,
+                groups,
+                max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    read_all(scan).await
+}
+
+/// Each conversation's measure in `order`, added up over its rows in `events`.
+async fn event_ranking(table: &Table, selection: &Selection, order: Order) -> Result<RecordBatch> {
     let filter = match order.rows() {
         Some(rows) => expr::and(selection.filter()?, rows),
         None => selection.filter()?,
@@ -406,29 +597,94 @@ async fn ranked(table: &Table, selection: &Selection, order: Order, offset: usiz
                 aggregates,
                 groups,
                 max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
         .await?;
-    let groups = read_all(scan).await?;
-    let mut ranking: Vec<(String, f64)> = order.keys(&groups)?.into_iter().collect();
-    ranking.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Ok(Pick {
-        ids: ranking
-            .iter()
-            .skip(offset)
-            .take(PAGE)
-            .map(|(id, _)| id.clone())
-            .collect(),
-        total: Some(ranking.len()),
-        has_more: ranking.len() > offset + PAGE,
-        is_truncated: is_truncated(&groups)?,
-    })
+    read_all(scan).await
 }
 
 /// The conversations `ids`, each added up over its rows in the selection, in the order of `ids`.
-async fn summaries(table: &Table, selection: &Selection, ids: &[String]) -> Result<RecordBatch> {
+async fn summaries(source: &Source, selection: &Selection, ids: &[String]) -> Result<RecordBatch> {
     let of_page = any_of("root_session_id", ids).context("a page names its conversations")?;
+    let groups = match source {
+        Source::Events(table) => event_summaries(table, selection, of_page).await?,
+        Source::Rollups { sessions, .. } => merged_summaries(sessions, selection, of_page).await?,
+    };
+    let found = strings(column(&groups, "root_session_id")?.as_ref())?;
+    let row_of: HashMap<&str, u32> = (0..groups.num_rows())
+        .filter(|i| found.is_valid(*i))
+        .map(|i| (found.value(i), i as u32))
+        .collect();
+    let in_order: UInt32Array = ids
+        .iter()
+        .filter_map(|id| row_of.get(id.as_str()).copied())
+        .collect();
+    Ok(take_record_batch(&groups, &in_order)?)
+}
+
+/// The conversations `of_page` keeps, each merged from its partial rows in the session rollup.
+async fn merged_summaries(
+    rollup: &Rollup,
+    selection: &Selection,
+    of_page: Expr,
+) -> Result<RecordBatch> {
+    let added = [
+        "rows",
+        "prompts",
+        "responses",
+        "llm_calls",
+        "tool_calls",
+        "errors",
+    ];
+    let mut aggregates = vec![
+        min("first_seen", "first_seen"),
+        max("last_seen", "last_seen"),
+        min("started_at", "started_at"),
+        max("ended_at", "ended_at"),
+        min("agent", "agent"),
+        max("user_id", "user_id"),
+        max("repo", "repo"),
+    ];
+    aggregates.extend(
+        added
+            .into_iter()
+            .chain(TOKENS)
+            .map(|state| sum(state, state)),
+    );
+    let mut projection = vec![named("root_session_id", expr::col("root_session_id"))?];
+    for aggregate in &aggregates {
+        projection.push(named(&aggregate.name, expr::col(&aggregate.name))?);
+    }
+    let scan = rollup
+        .table()
+        .scan(ScanOptions {
+            projection: Some(projection),
+            filter: Some(expression(expr::and(
+                rollups::selected(selection)?,
+                of_page,
+            ))?),
+            emit: Some(Emit::Aggregate(Aggregate {
+                aggregates,
+                groups: vec!["root_session_id".to_owned()],
+                max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    rollups::without_partial_rows(&read_all(scan).await?)
+}
+
+/// The conversations `of_page` keeps, each added up over its rows in the selection.
+async fn event_summaries(
+    table: &Table,
+    selection: &Selection,
+    of_page: Expr,
+) -> Result<RecordBatch> {
     let mut projection = vec![
         named("root_session_id", expr::col("root_session_id"))?,
         named("observed_time", expr::col("observed_time"))?,
@@ -468,21 +724,13 @@ async fn summaries(table: &Table, selection: &Selection, ids: &[String]) -> Resu
                 aggregates,
                 groups: vec!["root_session_id".to_owned()],
                 max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
         .await?;
-    let groups = read_all(scan).await?;
-    let found = strings(column(&groups, "root_session_id")?.as_ref())?;
-    let row_of: HashMap<&str, u32> = (0..groups.num_rows())
-        .filter(|i| found.is_valid(*i))
-        .map(|i| (found.value(i), i as u32))
-        .collect();
-    let in_order: UInt32Array = ids
-        .iter()
-        .filter_map(|id| row_of.get(id.as_str()).copied())
-        .collect();
-    Ok(take_record_batch(&groups, &in_order)?)
+    read_all(scan).await
 }
 
 /// A conversation's estimated cost: its priced models' tokens at their list prices, none when
@@ -495,29 +743,44 @@ struct Cost {
 
 /// The estimated costs of conversations `ids`, from their rows in the selection.
 async fn costs(
-    table: &Table,
+    source: &Source,
     selection: &Selection,
     ids: &[String],
 ) -> Result<HashMap<String, Cost>> {
     let of_page = any_of("root_session_id", ids).context("a page names its conversations")?;
+    // The session rollup adds up each model's tokens over its model requests alone.
+    let (table, filter, tokens): (_, _, fn(&str) -> Expr) = match source {
+        Source::Events(table) => (
+            table.as_ref(),
+            expr::and(expr::and(selection.filter()?, of_page), llm_call()),
+            usage,
+        ),
+        Source::Rollups { sessions, .. } => (
+            sessions.table(),
+            expr::and(
+                expr::and(rollups::selected(selection)?, of_page),
+                expr::gt(expr::col("llm_calls"), expr::lit(0u64)),
+            ),
+            |column| expr::col(column),
+        ),
+    };
     let mut projection = vec![
         named("root_session_id", expr::col("root_session_id"))?,
         named("model", expr::col("model"))?,
     ];
     for column in TOKENS {
-        projection.push(named(column, usage(column))?);
+        projection.push(named(column, tokens(column))?);
     }
     let scan = table
         .scan(ScanOptions {
             projection: Some(projection),
-            filter: Some(expression(expr::and(
-                expr::and(selection.filter()?, of_page),
-                llm_call(),
-            ))?),
+            filter: Some(expression(filter)?),
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates: TOKENS.iter().map(|column| sum(column, column)).collect(),
                 groups: vec!["root_session_id".to_owned(), "model".to_owned()],
                 max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
@@ -554,13 +817,72 @@ pub(crate) struct Title {
 
 /// The titles of conversations `ids`, from their rows in the selection.
 pub(crate) async fn titles(
-    table: &Table,
+    source: &Source,
     selection: &Selection,
     ids: &[String],
 ) -> Result<HashMap<String, Title>> {
     let Some(in_page) = any_of("root_session_id", ids) else {
         return Ok(HashMap::new());
     };
+    match source {
+        Source::Events(table) => event_titles(table, selection, in_page).await,
+        Source::Rollups { details, .. } => merged_titles(details, selection, in_page).await,
+    }
+}
+
+/// The titles of the conversations `in_page` keeps, merged from the details rollup's partial
+/// rows of no tool, which hold its titles and prompts.
+async fn merged_titles(
+    rollup: &Rollup,
+    selection: &Selection,
+    in_page: Expr,
+) -> Result<HashMap<String, Title>> {
+    let (title_inputs, title) = rollups::arg_merge("title", true)?;
+    let (prompt_inputs, first_prompt) = rollups::arg_merge("first_prompt", false)?;
+    let mut projection = vec![named("root_session_id", expr::col("root_session_id"))?];
+    projection.extend(title_inputs.into_iter().chain(prompt_inputs));
+    let scan = rollup
+        .table()
+        .scan(ScanOptions {
+            projection: Some(projection),
+            filter: Some(expression(expr::and(
+                expr::and(rollups::selected(selection)?, in_page),
+                expr::is_null(expr::col("tool_name")),
+            ))?),
+            emit: Some(Emit::Aggregate(Aggregate {
+                aggregates: vec![title, first_prompt],
+                groups: vec!["root_session_id".to_owned()],
+                max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    let groups = read_all(scan).await?;
+    let roots = strings(column(&groups, "root_session_id")?.as_ref())?;
+    let titles = strings(column(&groups, "title")?.as_ref())?;
+    let prompts = strings(column(&groups, "first_prompt")?.as_ref())?;
+    let text = |texts: &StringArray, i: usize| texts.is_valid(i).then(|| clipped(texts.value(i)));
+    Ok((0..groups.num_rows())
+        .filter(|i| roots.is_valid(*i))
+        .map(|i| {
+            let title = Title {
+                title: text(&titles, i),
+                first_prompt: text(&prompts, i),
+                ..Title::default()
+            };
+            (roots.value(i).to_owned(), title)
+        })
+        .collect())
+}
+
+/// The titles of the conversations `in_page` keeps, from their rows in the selection.
+async fn event_titles(
+    table: &Table,
+    selection: &Selection,
+    in_page: Expr,
+) -> Result<HashMap<String, Title>> {
     let top_level_prompt = expr::and(
         expr::eq(expr::col("kind"), expr::lit(PROMPT)),
         expr::is_null(expr::col("parent_session_id")),
@@ -620,36 +942,53 @@ pub(crate) async fn titles(
 /// The tools conversations `ids` used in the selection, each with its calls and failures, most
 /// used first.
 async fn tools(
-    table: &Table,
+    source: &Source,
     selection: &Selection,
     ids: &[String],
 ) -> Result<HashMap<String, Value>> {
     let Some(in_page) = any_of("root_session_id", ids) else {
         return Ok(HashMap::new());
     };
-    let failed = expr::case_when(
-        vec![(
-            expr::eq(expr::col("tool_failed"), expr::lit(true)),
-            expr::col("kind"),
-        )],
-        None,
-    )
-    .expect("one branch");
+    let (table, projection, filter, aggregates) = match source {
+        Source::Events(table) => {
+            let failed = when(expr::eq(expr::col("tool_failed"), expr::lit(true)), "kind");
+            (
+                table.as_ref(),
+                vec![
+                    named("root_session_id", expr::col("root_session_id"))?,
+                    named("tool_name", expr::col("tool_name"))?,
+                    named("failed", failed)?,
+                ],
+                expr::and(
+                    expr::and(selection.filter()?, in_page),
+                    expr::eq(expr::col("kind"), expr::lit(TOOL_RESULT)),
+                ),
+                vec![count("calls", "tool_name"), count("failures", "failed")],
+            )
+        }
+        Source::Rollups { details, .. } => (
+            details.table(),
+            ["root_session_id", "tool_name", "calls", "failures"]
+                .map(|name| named(name, expr::col(name)))
+                .into_iter()
+                .collect::<Result<Vec<_>>>()?,
+            expr::and(
+                expr::and(rollups::selected(selection)?, in_page),
+                expr::is_not_null(expr::col("tool_name")),
+            ),
+            vec![sum("calls", "calls"), sum("failures", "failures")],
+        ),
+    };
     let scan = table
         .scan(ScanOptions {
-            projection: Some(vec![
-                named("root_session_id", expr::col("root_session_id"))?,
-                named("tool_name", expr::col("tool_name"))?,
-                named("failed", failed)?,
-            ]),
-            filter: Some(expression(expr::and(
-                expr::and(selection.filter()?, in_page),
-                expr::eq(expr::col("kind"), expr::lit(TOOL_RESULT)),
-            ))?),
+            projection: Some(projection),
+            filter: Some(expression(filter)?),
             emit: Some(Emit::Aggregate(Aggregate {
-                aggregates: vec![count("failures", "failed")],
+                aggregates,
                 groups: vec!["root_session_id".to_owned(), "tool_name".to_owned()],
                 max_groups: Some(MAX_CONVERSATIONS),
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
@@ -657,7 +996,7 @@ async fn tools(
     let rows = read_all(scan).await?;
     let roots = strings(column(&rows, "root_session_id")?.as_ref())?;
     let names = strings(column(&rows, "tool_name")?.as_ref())?;
-    let calls = i64_values(column(&rows, "scandal.rows")?.as_ref())?;
+    let calls = i64_values(column(&rows, "calls")?.as_ref())?;
     let failures = i64_values(column(&rows, "failures")?.as_ref())?;
     let mut used: HashMap<String, Vec<(String, i64, i64)>> = HashMap::new();
     for i in 0..rows.num_rows() {

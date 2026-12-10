@@ -1,0 +1,312 @@
+//! Rollups of `events`: totals per five minutes that Spiral keeps current as folds append rows.
+//!
+//! A read of a long range would otherwise add up every event in it: a day of the demo's replay
+//! is hundreds of millions of rows. Each rollup holds partial totals per five-minute bucket and
+//! key, which a refresh Task appends for the rows each fold adds, so a read of a range adds up a
+//! few rows per bucket and key instead. Reads whose buckets are whole numbers of five minutes
+//! read them ([`usable`]); shorter ranges read `events`, whose newest files their time bound
+//! prunes well.
+//!
+//! - [`ACTIVITY`]: the Usage page's groups (agent, kind, model, tool, failure) per bucket.
+//! - [`PEOPLE_ACTIVITY`]: the same per person and repository, for its breakdowns and filters.
+//! - [`SESSIONS`]: each session's figures per bucket and model, for the session list.
+//! - [`SESSION_DETAILS`]: each session's tool calls per bucket and tool, and its titles and
+//!   first prompt, for the rows of a page of the list.
+//!
+//! Reads scan a rollup's partial rows with the same aggregates as their reads of `events`,
+//! adding counts and sums, taking the least or greatest of minimums and maximums, so they keep
+//! those reads' group limit and its `scandal.other` row; `scandal.rows` counts partial rows
+//! there, so every rollup counts its source rows as `rows`. A read starts at the bucket its
+//! range's start falls in, up to five minutes before it, and misses the rows folds appended
+//! since the rollup's last refresh.
+//!
+//! `setup` creates them for the demo with a user's token, which their refresh Triggers need. A
+//! tenant's installation cannot create Triggers, so tenant Projects have none and read `events`.
+
+use anyhow::Result;
+use arrow_array::RecordBatch;
+use futures::future::join_all;
+use spiral::emit::{AggregateFunction, NamedAggregate, ROWS_COLUMN};
+use spiral::expr::{self, Expr};
+use spiral::{BranchHead, NamedExpression, Rollup, RollupAggregate, RollupDeclaration};
+
+use crate::arrow_util::without;
+use crate::conversations::is_error;
+use crate::events::{PROMPT, RESPONSE, SESSION, TOOL_RESULT};
+use crate::log;
+use crate::platform::LIVE;
+use crate::reads::{expression, named};
+use crate::selection::{Selection, llm_call};
+
+/// The width of every rollup's time bucket.
+pub const GRAIN_SECONDS: u64 = 300;
+
+pub const ACTIVITY: &str = "activity_rollup";
+pub const PEOPLE_ACTIVITY: &str = "people_activity_rollup";
+pub const SESSIONS: &str = "session_rollup";
+pub const SESSION_DETAILS: &str = "session_detail_rollup";
+
+/// Characters of a title or first prompt the details rollup keeps: twice what the list shows, so
+/// that the list, which collapses runs of whitespace before it clips, still clips nearly every
+/// long text where a read of `events` would.
+const TEXT_CHARS: i64 = 480;
+
+/// Token columns the activity and session rollups add up.
+pub const TOKENS: [&str; 4] = [
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+];
+
+/// Every rollup of `events`, by name.
+pub fn declarations() -> Result<Vec<(&'static str, RollupDeclaration)>> {
+    Ok(vec![
+        (ACTIVITY, activity(false)?),
+        (PEOPLE_ACTIVITY, activity(true)?),
+        (SESSIONS, sessions()?),
+        (SESSION_DETAILS, session_details()?),
+    ])
+}
+
+/// The rollups `setup` creates and their Triggers, where missing, at `head` of `main`.
+pub async fn ensure(head: &BranchHead) -> Result<()> {
+    let events = head.table(LIVE).await?;
+    for (name, declaration) in declarations()? {
+        if head.rollup(name).await.is_ok() {
+            log!("kept the rollup '{name}'");
+            continue;
+        }
+        head.create_rollup(name, &events, declaration).await?;
+        log!("created the rollup '{name}' and its refresh Trigger");
+    }
+    Ok(())
+}
+
+/// Drop every rollup of `events` and its refresh Trigger, from `head` on.
+pub async fn drop_all(mut head: BranchHead) -> Result<()> {
+    for (name, _) in declarations()? {
+        if let Ok(rollup) = head.rollup(name).await {
+            head = rollup.drop(&head).await?;
+            log!("dropped the rollup '{name}'");
+        }
+    }
+    Ok(())
+}
+
+/// Rollups `names` at `head` when a read of `selection` may use them: its buckets are as wide as
+/// the grain or wider, each width a multiple of it, and every one has aggregated rows. Otherwise the read adds up `events`,
+/// as it does in a Project without rollups.
+pub async fn usable<const N: usize>(
+    head: &BranchHead,
+    names: [&str; N],
+    selection: &Selection,
+) -> Option<[Rollup; N]> {
+    if selection.bucket_seconds() < GRAIN_SECONDS {
+        return None;
+    }
+    let opened = join_all(names.map(|name| head.rollup(name))).await;
+    let rollups: Vec<Rollup> = opened
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|rollup| rollup.progress().source_version.is_some())
+        .collect();
+    rollups.try_into().ok()
+}
+
+/// The partial rows of `selection`: those of its buckets, from the one its start falls in, and
+/// of its agent, person and repository. Every rollup a read filters by person or repository
+/// keys them.
+pub fn selected(selection: &Selection) -> Result<Expr> {
+    let grain_ms = GRAIN_SECONDS as i64 * 1_000;
+    let from_ms = selection.from_ms.div_euclid(grain_ms) * grain_ms;
+    selection.filter_from("bucket", from_ms)
+}
+
+/// A partial row's bucket widened to `seconds`, a multiple of the grain.
+pub fn bucket_of(seconds: u64) -> Expr {
+    expr::call(
+        "spql.dt.floor",
+        vec![expr::col("bucket"), expr::lit(format!("{seconds}s"))],
+    )
+}
+
+/// The value and the ordering of the stored arg state `state`, as projection columns, and its
+/// merge as the aggregate `state`: the value whose ordering is greatest, or least.
+pub fn arg_merge(state: &str, greatest: bool) -> Result<(Vec<NamedExpression>, NamedAggregate)> {
+    let (value, by) = (format!("{state}.value"), format!("{state}.by"));
+    let projection = vec![
+        named(&value, expr::get_item("value", expr::col(state)))?,
+        named(&by, expr::get_item("by", expr::col(state)))?,
+    ];
+    let function = match greatest {
+        true => AggregateFunction::arg_max(&value, &by),
+        false => AggregateFunction::arg_min(&value, &by),
+    };
+    Ok((projection, NamedAggregate::new(state, function)))
+}
+
+/// A merged scan's groups without `scandal.rows`, which counts partial rows; `rows` counts the
+/// source rows.
+pub fn without_partial_rows(groups: &RecordBatch) -> Result<RecordBatch> {
+    without(groups, ROWS_COLUMN)
+}
+
+/// The bucket of a row: its arrival, floored to the grain.
+fn bucket() -> Expr {
+    expr::call(
+        "spql.dt.floor",
+        vec![
+            expr::col("observed_time"),
+            expr::lit(format!("{GRAIN_SECONDS}s")),
+        ],
+    )
+}
+
+/// Source column `name` as the key of the same name.
+fn column(name: &str) -> Result<NamedExpression> {
+    named(name, expr::col(name))
+}
+
+fn kind_is(kind: &str) -> Expr {
+    expr::eq(expr::col("kind"), expr::lit(kind))
+}
+
+/// The Usage page's groups per bucket: agent, kind, failure, model and the tool of a tool
+/// result, and with `per_person` the person and repository too.
+fn activity(per_person: bool) -> Result<RollupDeclaration> {
+    let tool = expr::case_when(vec![(kind_is(TOOL_RESULT), expr::col("tool_name"))], None)
+        .expect("one branch");
+    let mut keys = vec![
+        named("bucket", bucket())?,
+        column("agent")?,
+        column("kind")?,
+        column("tool_failed")?,
+        column("model")?,
+        named("tool_name", tool)?,
+    ];
+    if per_person {
+        keys.extend([column("user_id")?, column("repo")?]);
+    }
+    let mut aggregates = vec![
+        RollupAggregate::count("rows"),
+        RollupAggregate::count("llm_calls").filter(expression(llm_call())?),
+        RollupAggregate::sum("duration_ms", expression(expr::col("duration_ms"))?),
+        RollupAggregate::count("timed")
+            .filter(expression(expr::is_not_null(expr::col("duration_ms")))?),
+        RollupAggregate::max("max_duration_ms", expression(expr::col("duration_ms"))?),
+    ];
+    // The replay's `session` rows repeat their session's totals, so they count no tokens.
+    let own_usage = expression(expr::not_eq(expr::col("kind"), expr::lit(SESSION)))?;
+    for column in TOKENS {
+        aggregates.push(
+            RollupAggregate::sum(column, expression(expr::col(column))?).filter(own_usage.clone()),
+        );
+    }
+    Ok(RollupDeclaration {
+        keys,
+        aggregates,
+        filter: None,
+    })
+}
+
+/// When a row happened: the agent's own time, as an export's rows share their arrival, else its
+/// arrival.
+fn happened() -> Expr {
+    expr::case_when(
+        vec![(
+            expr::is_not_null(expr::col("event_time")),
+            expr::col("event_time"),
+        )],
+        Some(expr::col("observed_time")),
+    )
+    .expect("one branch")
+}
+
+fn clipped(column: &str) -> Expr {
+    expr::call(
+        "spql.str.substr",
+        vec![expr::col(column), expr::lit(1i64), expr::lit(TEXT_CHARS)],
+    )
+}
+
+/// Each session's figures per bucket and model: its rows, when they arrived and happened, its
+/// prompts, responses, model requests, tool calls and errors, and each model's tokens.
+fn sessions() -> Result<RollupDeclaration> {
+    let tokens = TOKENS.iter().map(|column| {
+        Ok(
+            RollupAggregate::sum(*column, expression(expr::col(*column))?)
+                .filter(expression(llm_call())?),
+        )
+    });
+    let mut aggregates = vec![
+        RollupAggregate::count("rows"),
+        RollupAggregate::min("first_seen", expression(expr::col("observed_time"))?),
+        RollupAggregate::max("last_seen", expression(expr::col("observed_time"))?),
+        RollupAggregate::min("started_at", expression(expr::col("event_time"))?),
+        RollupAggregate::max("ended_at", expression(expr::col("event_time"))?),
+        RollupAggregate::count("prompts").filter(expression(kind_is(PROMPT))?),
+        RollupAggregate::count("responses").filter(expression(kind_is(RESPONSE))?),
+        RollupAggregate::count("llm_calls").filter(expression(llm_call())?),
+        RollupAggregate::count("tool_calls").filter(expression(kind_is(TOOL_RESULT))?),
+        RollupAggregate::count("errors").filter(expression(is_error())?),
+    ];
+    aggregates.extend(tokens.collect::<Result<Vec<_>>>()?);
+    Ok(RollupDeclaration {
+        keys: vec![
+            named("bucket", bucket())?,
+            column("root_session_id")?,
+            column("agent")?,
+            column("user_id")?,
+            column("repo")?,
+            column("model")?,
+        ],
+        aggregates,
+        filter: None,
+    })
+}
+
+/// Each session's tool calls and failed calls per bucket and tool, and under no tool its newest
+/// title and its first top-level prompt: the rows a page of the session list shows besides its
+/// figures.
+fn session_details() -> Result<RollupDeclaration> {
+    let tool_result = kind_is(TOOL_RESULT);
+    let has_title = expr::is_not_null(expr::col("ai_title"));
+    let top_level_prompt = expr::and(
+        kind_is(PROMPT),
+        expr::is_null(expr::col("parent_session_id")),
+    );
+    let failed = expr::and(
+        tool_result.clone(),
+        expr::eq(expr::col("tool_failed"), expr::lit(true)),
+    );
+    let tool = expr::case_when(vec![(tool_result.clone(), expr::col("tool_name"))], None)
+        .expect("one branch");
+    Ok(RollupDeclaration {
+        keys: vec![
+            named("bucket", bucket())?,
+            column("root_session_id")?,
+            named("tool_name", tool)?,
+        ],
+        aggregates: vec![
+            RollupAggregate::count("calls").filter(expression(tool_result.clone())?),
+            RollupAggregate::count("failures").filter(expression(failed)?),
+            RollupAggregate::arg_max(
+                "title",
+                expression(clipped("ai_title"))?,
+                expression(happened())?,
+            )
+            .filter(expression(has_title.clone())?),
+            RollupAggregate::arg_min(
+                "first_prompt",
+                expression(clipped("prompt_text"))?,
+                expression(happened())?,
+            )
+            .filter(expression(top_level_prompt.clone())?),
+        ],
+        filter: Some(expression(expr::or(
+            tool_result,
+            expr::or(has_title, top_level_prompt),
+        ))?),
+    })
+}

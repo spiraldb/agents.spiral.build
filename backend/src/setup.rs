@@ -1,4 +1,4 @@
-//! `setup`: create `events`, empty, and the Automations that fold and maintain it.
+//! `setup`: create `events`, empty, the Automations that fold and maintain it, and its rollups.
 //!
 //! The table takes the agent-neutral columns of `events::schema`. It is sorted by session and
 //! time, so each fold writes a session's rows together, and keeps a bloom filter on `session_id`,
@@ -10,7 +10,7 @@
 //! merges them. An existing table and Automations are kept, so this is safe to rerun, and a
 //! nullable column `events::schema` gained since is added to an existing `events`, as the OTLP
 //! receiver adds them to a tenant's before its first write (see `ingest`). `--reset`
-//! drops the table and its Automations first.
+//! drops the table, its Automations and its rollups first.
 
 use std::sync::Arc;
 
@@ -26,6 +26,7 @@ use crate::platform::{
     FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, automations, create_automation,
     delete_automation, fold_name, has_table, main_head, maintenance_name,
 };
+use crate::rollups;
 
 /// A session's rows sit together, so a scan for one session reads few zones of each file.
 const LIVE_ORDERING: [&str; 2] = ["session_id", "observed_time"];
@@ -44,6 +45,7 @@ async fn reset(client: &Client, project: &str) -> Result<()> {
     for name in [fold_name(LIVE), maintenance_name(LIVE)] {
         delete_automation(client, project, &name).await?;
     }
+    rollups::drop_all(main_head(client, project).await?).await?;
     let head = main_head(client, project).await?;
     if has_table(&head, LIVE).await? {
         let handle = head.table(LIVE).await?;
@@ -218,8 +220,8 @@ pub async fn ensure_tenant(client: &Client, project_id: &str) -> Result<()> {
     order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
 }
 
-/// Create the live table and its Automations where they are missing, after dropping them when
-/// `reset_first`. Without a reset and with both present, it only reads.
+/// Create the live table, its Automations and its rollups where they are missing, after dropping
+/// them all when `reset_first`. With all of them present, it only reads.
 pub async fn ensure_live(
     client: &Client,
     platform: &Platform,
@@ -233,5 +235,6 @@ pub async fn ensure_live(
         reset(client, &platform.project).await?;
     }
     create_table(client, platform).await?;
-    create_table_automations(client, &platform.project, LIVE, intervals).await
+    create_table_automations(client, &platform.project, LIVE, intervals).await?;
+    rollups::ensure(&main_head(client, &platform.project).await?).await
 }

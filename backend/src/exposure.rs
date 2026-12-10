@@ -478,6 +478,8 @@ async fn read_totals(table: &Table, selection: &Selection) -> Result<Value> {
                 aggregates,
                 groups: Vec::new(),
                 max_groups: None,
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
@@ -687,6 +689,8 @@ async fn aggregate(
                 aggregates,
                 groups,
                 max_groups: Some(MAX_GROUPS),
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
