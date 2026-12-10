@@ -27,6 +27,7 @@ use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
 use crate::conversations;
 use crate::db::Store;
+use crate::exposure;
 use crate::fleet;
 use crate::ingest::{self, Tenants};
 use crate::log;
@@ -170,6 +171,7 @@ fn project_routes() -> Router<AppState> {
             get(conversations::conversation),
         )
         .route("/calls", get(calls::calls))
+        .route("/exposure", get(exposure::exposure))
         .route("/fleet", get(fleet::fleet))
         .route(
             "/replayer",

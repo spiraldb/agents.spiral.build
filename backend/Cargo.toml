@@ -43,3 +43,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "syn
 tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# Checks the pattern lists `exposure` sends to ScanDAL, in the syntax ScanDAL evaluates them in.
+regex = "1"
