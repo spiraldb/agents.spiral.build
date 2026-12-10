@@ -13,9 +13,13 @@
   --at-codex: var(--sp-chart-5);
   --at-other: var(--sp-ink-muted);
   --at-row-wash: color-mix(in srgb, var(--sp-ink) 3%, var(--sp-surface-raised));
+  --at-tl-grid: color-mix(in srgb, var(--sp-ink) 6%, transparent);
+  --at-tl-picked: color-mix(in srgb, var(--sp-accent) 10%, transparent);
 }
 .sp-theme[data-appearance="dark"] {
   --at-row-wash: color-mix(in srgb, var(--sp-ink) 6%, var(--sp-surface-raised));
+  --at-tl-grid: color-mix(in srgb, var(--sp-ink) 8%, transparent);
+  --at-tl-picked: color-mix(in srgb, var(--sp-accent) 14%, transparent);
 }
 
 /* Element defaults sit beneath the toolkit and the frame, so they never restyle their parts. */
@@ -221,21 +225,26 @@
 
 /* A conversation's timeline: one row per run, model call and tool call on one time axis. */
 .at-timeline-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
-.at-timeline { border: 1px solid var(--sp-edge); border-radius: var(--sp-radius); background: var(--sp-surface-raised); overflow: hidden; }
-.at-tl-axis, .at-tl-row { display: grid; grid-template-columns: minmax(140px, 260px) minmax(0, 1fr) 88px; align-items: center; gap: 12px; padding: 0 12px; }
-.at-tl-axis { height: 28px; border-bottom: 1px solid var(--sp-line-raised); font: 400 var(--sp-text-caption) / 1 var(--sp-font-mono); color: var(--sp-ink-muted); }
-.at-tl-row { width: 100%; height: 28px; border: 0; border-bottom: 1px solid var(--sp-line-raised); background: none; color: var(--sp-ink-body); font: 400 var(--sp-text-small) / 1 var(--sp-font-sans); text-align: left; cursor: pointer; }
-.at-tl-row:last-child { border-bottom: 0; }
+/* The timeline sits on the page, not in a box: rows carry no rules, and the axis's ticks run down
+   every track as faint gridlines (`--tl-step` is one tick's share of the track). The side margin
+   lets a row's wash reach past its text while the labels align with the page. */
+.at-timeline { margin: 0 -8px; }
+.at-tl-axis, .at-tl-row { display: grid; grid-template-columns: minmax(140px, 260px) minmax(0, 1fr) 88px; align-items: center; gap: 12px; padding: 0 8px; }
+.at-tl-track { position: relative; align-self: stretch; background: repeating-linear-gradient(to right, var(--at-tl-grid) 0 1px, transparent 1px var(--tl-step, 100%)); }
+.at-tl-axis { height: 28px; font: 400 var(--sp-text-caption) / 1 var(--sp-font-mono); color: var(--sp-ink-muted); }
+.at-tl-axis .at-tl-track { background: none; }
+.at-tl-tick { position: absolute; top: 0; bottom: 0; display: flex; align-items: center; padding-left: 5px; white-space: nowrap; }
+.at-tl-tick::before { content: ""; position: absolute; left: 0; bottom: 0; height: 6px; border-left: 1px solid var(--sp-line); }
+.at-tl-row { width: 100%; height: 26px; border: 0; border-radius: var(--sp-radius); background: none; color: var(--sp-ink-body); font: 400 var(--sp-text-small) / 1 var(--sp-font-sans); text-align: left; cursor: pointer; }
 .at-tl-row:hover { background: var(--sp-row-hover); }
-.at-tl-row.is-picked { background: var(--at-row-wash); }
+.at-tl-row.is-picked { background: var(--at-tl-picked); }
 .at-tl-row:focus-visible { outline: 2px solid var(--sp-focus-ring); outline-offset: -2px; }
-.at-tl-row.is-run { color: var(--sp-ink); font-weight: 500; }
+.at-tl-row.is-run { height: 32px; color: var(--sp-ink); font-weight: 500; }
 .at-tl-row.is-llm .at-tl-label, .at-tl-row.is-tool .at-tl-label { font: 400 12px / 1 var(--sp-font-mono); }
 .at-tl-label { min-width: 0; padding-left: calc(var(--depth, 0) * 14px); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.at-tl-track { position: relative; align-self: stretch; }
-.at-tl-bar { position: absolute; top: 50%; height: 10px; border-radius: 2px; transform: translateY(-50%); }
-.at-tl-row.is-run .at-tl-bar { height: 14px; }
-.at-tl-tick { position: absolute; top: 0; bottom: 0; display: flex; align-items: center; padding-left: 4px; border-left: 1px solid var(--sp-line); white-space: nowrap; }
+.at-tl-bar { position: absolute; top: 50%; height: 8px; border-radius: 2px; transform: translateY(-50%); }
+/* A run is the span its calls fall in: a thin bracket, not a slab that outweighs them. */
+.at-tl-row.is-run .at-tl-bar { height: 4px; border-radius: 2px; }
 .at-tl-meta { overflow: hidden; color: var(--sp-ink-muted); font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; text-overflow: ellipsis; }
 .at-span-text { max-height: 320px; margin: 4px 0 0; padding: 10px 12px; overflow: auto; border-radius: var(--sp-radius); background: var(--sp-surface-shade); color: var(--sp-ink-body); font: 400 12.5px / 1.55 var(--sp-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (min-width: 1200px) {
