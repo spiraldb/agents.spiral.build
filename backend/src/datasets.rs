@@ -156,6 +156,8 @@ impl Filter {
             from_ms: self.from_ms,
             to_ms: self.to_ms,
             agent: None,
+            user: None,
+            repo: None,
         };
         selection.filter()
     }
@@ -166,14 +168,10 @@ impl Filter {
             from_ms: self.from_ms,
             to_ms: self.to_ms,
             agent: self.agent.clone(),
+            user: self.person.clone(),
+            repo: self.repo.clone(),
         };
-        let mut rows = selection.filter()?;
-        for (name, value) in [("user_id", &self.person), ("repo", &self.repo)] {
-            if let Some(value) = value {
-                rows = expr::and(rows, expr::eq(expr::col(name), expr::lit(value.as_str())));
-            }
-        }
-        Ok(rows)
+        selection.filter()
     }
 
     /// The transcript messages written in the filter's range.
