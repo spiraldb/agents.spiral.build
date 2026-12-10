@@ -11,7 +11,6 @@ export interface DatasetFilter {
   person?: string;
   repo?: string;
   hasFailures?: boolean;
-  hasFullTranscript?: boolean;
 }
 
 /** One saved version of a dataset: its table version and how it was made. */
@@ -60,27 +59,16 @@ export const datasetTable = (name: string) => `dataset_${name}`;
 /** Whether `name` can name a dataset, as the backend checks it. */
 export const isDatasetName = (name: string) => /^[a-z][a-z0-9_]{0,47}$/.test(name);
 
-/** Python that reads `table` of `project` at `version` with the `spiral` package, and one of its
- * sessions' images from `attachments`. */
+/** Python that reads `table` of `project` at `version` with the `spiral` package. */
 export function pythonSnippet(project: string, table: string, version: string): string {
   return `import spiral
-from spiral import expressions as se
 
 head = spiral.Client().project("${project}").branch()
 sessions = head.table("${table}@v${version}").to_arrow()  # "${table}" reads the newest version
 
-# Each row is one session: session_id, then events, messages and attachments in order.
+# Each row is one session: session_id, then its events in the order the agent recorded them.
 row = sessions.slice(0, 1).to_pylist()[0]
-
-# An attachment names its image in the Project's attachments table.
-image = row["attachments"][0]
-png = head.table("attachments").scan(
-    projection={"bytes": se.call("spql.blob.bytes", se.call("spql.io.fetch", se.column("bytes")))},
-    filter=se.and_(
-        se.eq(se.column("session_id"), se.literal(row["session_id"])),
-        se.eq(se.column("digest"), se.literal(image["digest"])),
-    ),
-    limit=1,
-).to_table()["bytes"][0].as_py()
+for event in row["events"]:
+    print(event["event_name"], event["tool_name"])
 `;
 }

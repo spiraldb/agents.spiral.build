@@ -2,17 +2,10 @@
 //! Project, for eval sets and replay environments.
 //!
 //! A dataset is the root table `dataset_<name>`, with one row per session (a top-level agent
-//! session and its subagents): its ID and three ordered lists, the shape eval harnesses take a
-//! trajectory in.
-//!
-//! - `events`: the session's `events` rows in the filter's range, in the order the agent recorded
-//!   them, with every column but the replay's bookkeeping and `root_session_id`, which is the
-//!   row's `session_id`;
-//! - `messages`: its uploaded transcript, all of it rather than the range's part, each message
-//!   once, in the order they were written, empty when none was uploaded;
-//! - `attachments`: the images those messages carry, each a reference to its row of the
-//!   Project's `attachments` table (the session and the image's SHA-256 digest). A blob belongs to
-//!   the table that stored it, so the dataset names it rather than copying its bytes.
+//! session and its subagents): its ID and `events`, the session's `events` rows in the filter's
+//! range, in the order the agent recorded them, the shape eval harnesses take a trajectory in.
+//! Each event has every column but the replay's bookkeeping, `root_session_id`, which is the
+//! row's `session_id`, and what ingest reads out of a tool call's input.
 //!
 //! Saving a name again writes the table's next version with only the new selection, in one
 //! commit with a row of the `datasets` manifest, which records each version: who saved it, when,
@@ -31,7 +24,7 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use arrow_array::{
     Array, ArrayRef, Int64Array, ListArray, RecordBatch, StringArray, StructArray,
-    TimestampNanosecondArray, UInt32Array, new_empty_array, new_null_array,
+    TimestampNanosecondArray, UInt32Array, new_null_array,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_cast::cast;
@@ -54,11 +47,10 @@ use crate::ingest::admit_change;
 use crate::log;
 use crate::platform::{LIVE, has_table, main_head};
 use crate::projects::ProjectScope;
-use crate::reads::{expression, named, read_table, timestamp_literal};
+use crate::reads::{expression, named, read_table};
 use crate::selection::{Selection, any_of, count, is_truncated, max};
 use crate::server::{ApiError, AppState};
 use crate::slices::{RECORD_BATCH_BYTES, record_batches};
-use crate::transcripts::{self, ATTACHMENTS, TRANSCRIPT, read_transcript_table};
 
 /// The table that records every saved version of every dataset of a Project.
 pub const MANIFEST: &str = "datasets";
@@ -68,8 +60,7 @@ const TABLE_PREFIX: &str = "dataset_";
 /// The most sessions a dataset keeps, the most recently active the filter matches. A save reads
 /// and writes them within one request, so this bounds its time and the bytes it writes.
 const MAX_SESSIONS: usize = 500;
-/// Sessions read and written at a time: a session's full transcript can hold megabytes of tool
-/// output, so this bounds the memory a save holds.
+/// Sessions read and written at a time, which bounds the memory a save holds.
 const SESSIONS_PER_READ: usize = 20;
 /// The most sessions the pick tells apart; a range with more is refused rather than cut.
 const MAX_CANDIDATES: u32 = 100_000;
@@ -97,12 +88,6 @@ const EVENT_COLUMNS_LEFT_OUT: [&str; 8] = [
     "mcp_server",
     "mcp_tool",
 ];
-/// The `transcript` columns a message leaves out: its session is the row's, and its agent is in
-/// the session's events.
-const MESSAGE_COLUMNS_LEFT_OUT: [&str; 2] = ["session_id", "agent"];
-/// The `attachments` columns that reference an image: with the row's session, they name its row
-/// of `attachments`, which holds the bytes.
-const ATTACHMENT_COLUMNS: [&str; 4] = ["message_uuid", "digest", "media_type", "size"];
 
 /// Which sessions a dataset holds: those with `events` rows observed from `from_ms` up to
 /// `to_ms` that match every other field it names. An absent predicate keeps both kinds.
@@ -121,9 +106,6 @@ pub struct Filter {
     /// Whether a tool or a model request failed in the session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub has_failures: Option<bool>,
-    /// Whether the session's transcript was uploaded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub has_full_transcript: Option<bool>,
 }
 
 impl Filter {
@@ -178,20 +160,6 @@ impl Filter {
         };
         selection.filter()
     }
-
-    /// The transcript messages written in the filter's range.
-    fn messages(&self) -> Result<Expr> {
-        Ok(expr::and(
-            expr::gt_eq(
-                expr::col("timestamp"),
-                timestamp_literal(self.from_ms.saturating_mul(NS_PER_MS))?,
-            ),
-            expr::lt(
-                expr::col("timestamp"),
-                timestamp_literal(self.to_ms.saturating_mul(NS_PER_MS))?,
-            ),
-        ))
-    }
 }
 
 /// `POST /datasets`: a name and the filter that picks its sessions.
@@ -221,27 +189,6 @@ fn event_fields() -> Fields {
     without_columns(&events::schema(), &EVENT_COLUMNS_LEFT_OUT)
 }
 
-/// The fields of a session's transcript messages.
-fn message_fields() -> Fields {
-    without_columns(&transcripts::transcript_schema(), &MESSAGE_COLUMNS_LEFT_OUT)
-}
-
-/// The fields of a reference to an image of a session.
-fn attachment_fields() -> Fields {
-    let schema = transcripts::attachments_schema();
-    ATTACHMENT_COLUMNS
-        .iter()
-        .map(|name| {
-            Arc::new(
-                schema
-                    .field_with_name(name)
-                    .expect("an attachments column")
-                    .clone(),
-            )
-        })
-        .collect()
-}
-
 fn without_columns(schema: &Schema, left_out: &[&str]) -> Fields {
     schema
         .fields()
@@ -264,8 +211,6 @@ pub fn dataset_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("session_id", DataType::Utf8, false),
         list_of("events", event_fields()),
-        list_of("messages", message_fields()),
-        list_of("attachments", attachment_fields()),
     ]))
 }
 
@@ -307,20 +252,12 @@ struct Picked {
 }
 
 /// The `candidates` that match `filter`'s session predicates, most recently active first, at
-/// most `MAX_SESSIONS`. `with_transcript` holds the sessions with an uploaded transcript.
-fn pick(
-    mut candidates: Vec<Candidate>,
-    with_transcript: &HashSet<String>,
-    filter: &Filter,
-) -> Picked {
+/// most `MAX_SESSIONS`.
+fn pick(mut candidates: Vec<Candidate>, filter: &Filter) -> Picked {
     candidates.retain(|candidate| {
-        let failures_match = filter
+        filter
             .has_failures
-            .is_none_or(|wanted| wanted == (candidate.failures > 0));
-        let transcript_match = filter
-            .has_full_transcript
-            .is_none_or(|wanted| wanted == with_transcript.contains(&candidate.id));
-        failures_match && transcript_match
+            .is_none_or(|wanted| wanted == (candidate.failures > 0))
     });
     candidates.sort_by(|a, b| {
         Reverse(a.last_seen)
@@ -389,43 +326,17 @@ async fn candidates(events: &Table, filter: &Filter) -> Result<Vec<Candidate>, A
     shaped().map_err(ApiError::internal)
 }
 
-/// The sessions with transcript messages written in `filter`'s range.
-async fn transcript_sessions(transcript: &Table, filter: &Filter) -> Result<HashSet<String>> {
-    let scan = transcript
-        .scan(ScanOptions {
-            projection: Some(vec![named("session_id", expr::col("session_id"))?]),
-            filter: Some(expression(filter.messages()?)?),
-            emit: Some(Emit::Aggregate(Aggregate {
-                aggregates: Vec::new(),
-                groups: vec!["session_id".to_owned()],
-                max_groups: Some(MAX_CANDIDATES),
-            })),
-            ..ScanOptions::default()
-        })
-        .await?;
-    let groups = read_all(scan).await?;
-    let ids = strings(column(&groups, "session_id")?.as_ref())?;
-    Ok(ids.iter().flatten().map(str::to_owned).collect())
-}
-
 /// The Project's tables a save reads, as the viewer reads them.
 struct Sources {
     events: Table,
     /// The `events` columns the dataset's events take that this Project's table has: a table
     /// created before a column existed lacks it.
     event_columns: Vec<String>,
-    /// Absent in a Project that never took a transcript.
-    transcript: Option<Table>,
-    attachments: Option<Table>,
 }
 
 impl Sources {
     async fn open(state: &AppState, headers: &HeaderMap, project: &str) -> Result<Self, ApiError> {
-        let (events, transcript, attachments) = tokio::try_join!(
-            read_table(state, headers, project, LIVE),
-            read_transcript_table(state, headers, project, TRANSCRIPT),
-            read_transcript_table(state, headers, project, ATTACHMENTS),
-        )?;
+        let events = read_table(state, headers, project, LIVE).await?;
         let schema = events.schema().await.map_err(ApiError::internal)?;
         let mut event_columns: Vec<String> = event_fields()
             .iter()
@@ -436,27 +347,12 @@ impl Sources {
         Ok(Self {
             events,
             event_columns,
-            transcript,
-            attachments,
         })
     }
 
     /// The dataset rows of sessions `ids`, in that order.
     async fn rows(&self, filter: &Filter, ids: &[String]) -> Result<RecordBatch> {
-        let (events, messages, images) = tokio::try_join!(
-            self.events_of(filter, ids),
-            read_of(self.transcript.as_ref(), ids, transcript_columns()),
-            read_of(
-                self.attachments.as_ref(),
-                ids,
-                ["session_id"]
-                    .into_iter()
-                    .chain(ATTACHMENT_COLUMNS)
-                    .map(str::to_owned)
-                    .collect(),
-            ),
-        )?;
-        shape(ids, &events, messages.as_ref(), images.as_ref())
+        shape(ids, &self.events_of(filter, ids).await?)
     }
 
     async fn events_of(&self, filter: &Filter, ids: &[String]) -> Result<RecordBatch> {
@@ -475,46 +371,13 @@ impl Sources {
     }
 }
 
-fn transcript_columns() -> Vec<String> {
-    ["session_id"]
-        .into_iter()
-        .map(str::to_owned)
-        .chain(message_fields().iter().map(|field| field.name().clone()))
-        .collect()
-}
-
-/// `columns` of `table`'s rows of sessions `ids`, or none when there is no such table.
-async fn read_of(
-    table: Option<&Table>,
-    ids: &[String],
-    columns: Vec<String>,
-) -> Result<Option<RecordBatch>> {
-    let Some(table) = table else {
-        return Ok(None);
-    };
-    let scan = table
-        .scan(ScanOptions {
-            columns: Some(columns),
-            filter: Some(expression(of_sessions("session_id", ids))?),
-            ..ScanOptions::default()
-        })
-        .await?;
-    Ok(Some(read_all(scan).await?))
-}
-
 /// Whether `column` equals one of `ids`, which a pick never leaves empty.
 fn of_sessions(column: &str, ids: &[String]) -> Expr {
     any_of(column, ids).expect("a read names its sessions")
 }
 
-/// The dataset rows of sessions `ids`, in that order, from their `events` rows, and their
-/// `messages` and `images` when the Project has transcript tables.
-fn shape(
-    ids: &[String],
-    events: &RecordBatch,
-    messages: Option<&RecordBatch>,
-    images: Option<&RecordBatch>,
-) -> Result<RecordBatch> {
+/// The dataset rows of sessions `ids`, in that order, from their `events` rows.
+fn shape(ids: &[String], events: &RecordBatch) -> Result<RecordBatch> {
     let events_list = nested(
         events,
         "root_session_id",
@@ -522,34 +385,9 @@ fn shape(
         recorded_order(events)?,
         &event_fields(),
     )?;
-    let messages_list = match messages {
-        Some(rows) => nested(
-            rows,
-            "session_id",
-            ids,
-            written_order(rows)?,
-            &message_fields(),
-        )?,
-        None => empty_lists(ids.len(), &message_fields()),
-    };
-    let attachments_list = match images {
-        Some(rows) => nested(
-            rows,
-            "session_id",
-            ids,
-            each_image_once(rows)?,
-            &attachment_fields(),
-        )?,
-        None => empty_lists(ids.len(), &attachment_fields()),
-    };
     Ok(RecordBatch::try_new(
         dataset_schema(),
-        vec![
-            Arc::new(StringArray::from_iter_values(ids)),
-            events_list,
-            messages_list,
-            attachments_list,
-        ],
+        vec![Arc::new(StringArray::from_iter_values(ids)), events_list],
     )?)
 }
 
@@ -571,32 +409,6 @@ fn recorded_order(rows: &RecordBatch) -> Result<Vec<usize>> {
         )
     });
     Ok(order)
-}
-
-/// Transcript `rows` in the order they were written, each message once, the first stored: an
-/// upload sent again stores its messages again.
-fn written_order(rows: &RecordBatch) -> Result<Vec<usize>> {
-    let times = i64_values(column(rows, "timestamp")?.as_ref())?;
-    let uuids = strings(column(rows, "message_uuid")?.as_ref())?;
-    let mut order: Vec<usize> = (0..rows.num_rows()).collect();
-    order.sort_by_key(|i| (times[*i].unwrap_or(i64::MAX), *i));
-    let mut seen = HashSet::new();
-    order.retain(|i| uuids.is_valid(*i) && seen.insert(uuids.value(*i)));
-    Ok(order)
-}
-
-/// Attachment `rows` with each session's image once, the first stored.
-fn each_image_once(rows: &RecordBatch) -> Result<Vec<usize>> {
-    let sessions = strings(column(rows, "session_id")?.as_ref())?;
-    let digests = strings(column(rows, "digest")?.as_ref())?;
-    let mut seen = HashSet::new();
-    Ok((0..rows.num_rows())
-        .filter(|i| {
-            sessions.is_valid(*i)
-                && digests.is_valid(*i)
-                && seen.insert((sessions.value(*i), digests.value(*i)))
-        })
-        .collect())
 }
 
 /// One list per session of `ids`: the rows of `order` whose `key` names that session, in that
@@ -644,16 +456,6 @@ fn nested(
 
 fn item_field(fields: &Fields) -> FieldRef {
     Arc::new(Field::new("item", DataType::Struct(fields.clone()), true))
-}
-
-/// `count` empty lists of structs of `fields`.
-fn empty_lists(count: usize, fields: &Fields) -> ArrayRef {
-    Arc::new(ListArray::new(
-        item_field(fields),
-        OffsetBuffer::new_zeroed(count),
-        new_empty_array(&DataType::Struct(fields.clone())),
-        None,
-    ))
 }
 
 /// One saved version, as the manifest records it.
@@ -909,16 +711,8 @@ pub async fn save(
     request.filter.validate()?;
     let caller = state.auth.caller(&headers)?;
     let sources = Sources::open(&state, &headers, project).await?;
-    let (candidates, with_transcript) =
-        tokio::try_join!(candidates(&sources.events, &request.filter), async {
-            match &sources.transcript {
-                Some(table) => transcript_sessions(table, &request.filter)
-                    .await
-                    .map_err(ApiError::internal),
-                None => Ok(HashSet::new()),
-            }
-        },)?;
-    let picked = pick(candidates, &with_transcript, &request.filter);
+    let candidates = candidates(&sources.events, &request.filter).await?;
+    let picked = pick(candidates, &request.filter);
     if picked.ids.is_empty() {
         return Err(ApiError::new(422, "No session matches the filter."));
     }
@@ -1066,7 +860,6 @@ mod tests {
             person: None,
             repo: None,
             has_failures: None,
-            has_full_transcript: None,
         }
     }
 
@@ -1114,30 +907,6 @@ mod tests {
         ])
     }
 
-    /// Session `a`'s transcript, with a message stored twice and an image stored twice.
-    fn messages() -> RecordBatch {
-        batch(vec![
-            ("session_id", text(&[Some("a"), Some("a"), Some("a")])),
-            ("message_uuid", text(&[Some("m2"), Some("m1"), Some("m2")])),
-            ("timestamp", times(&[Some(2), Some(1), Some(2)])),
-            (
-                "role",
-                text(&[Some("assistant"), Some("user"), Some("assistant")]),
-            ),
-            ("content", text(&[Some("[]"), Some("[]"), Some("[]")])),
-        ])
-    }
-
-    fn images() -> RecordBatch {
-        batch(vec![
-            ("session_id", text(&[Some("a"), Some("a")])),
-            ("message_uuid", text(&[Some("m1"), Some("m1")])),
-            ("digest", text(&[Some("d1"), Some("d1")])),
-            ("media_type", text(&[Some("image/png"), Some("image/png")])),
-            ("size", Arc::new(Int64Array::from(vec![3, 3]))),
-        ])
-    }
-
     /// The values of struct field `field` in row `row` of list column `list`.
     fn listed(rows: &RecordBatch, list: &str, row: usize, field: &str) -> Vec<Option<String>> {
         let lists = rows.column_by_name(list).unwrap().as_list::<i32>();
@@ -1152,7 +921,6 @@ mod tests {
 
     #[test]
     fn a_pick_keeps_matching_sessions_most_recent_first_up_to_the_cap() {
-        let with_transcript = HashSet::from(["b".to_owned()]);
         let all = || {
             vec![
                 candidate("a", 1, 2),
@@ -1160,24 +928,23 @@ mod tests {
                 candidate("c", 2, 0),
             ]
         };
-        let picked = |filter: Filter| pick(all(), &with_transcript, &filter).ids;
+        let picked = |filter: Filter| pick(all(), &filter).ids;
         assert_eq!(picked(filter()), ids(&["b", "c", "a"]));
         let failing = Filter {
             has_failures: Some(true),
             ..filter()
         };
         assert_eq!(picked(failing), ids(&["a"]));
-        let clean_without_transcript = Filter {
+        let clean = Filter {
             has_failures: Some(false),
-            has_full_transcript: Some(false),
             ..filter()
         };
-        assert_eq!(picked(clean_without_transcript), ids(&["c"]));
+        assert_eq!(picked(clean), ids(&["b", "c"]));
 
         let many: Vec<Candidate> = (0..MAX_SESSIONS + 5)
             .map(|i| candidate(&format!("s{i}"), i as i64, 0))
             .collect();
-        let capped = pick(many, &HashSet::new(), &filter());
+        let capped = pick(many, &filter());
         assert_eq!(capped.matched, MAX_SESSIONS + 5);
         assert_eq!(capped.ids.len(), MAX_SESSIONS);
         assert_eq!(capped.ids[0], format!("s{}", MAX_SESSIONS + 4));
@@ -1185,13 +952,7 @@ mod tests {
 
     #[test]
     fn each_session_is_a_row_of_its_ordered_trajectory() {
-        let rows = shape(
-            &ids(&["a", "b", "c"]),
-            &events(),
-            Some(&messages()),
-            Some(&images()),
-        )
-        .unwrap();
+        let rows = shape(&ids(&["a", "b", "c"]), &events()).unwrap();
         assert_eq!(rows.schema(), dataset_schema());
         let some = |values: &[&str]| -> Vec<Option<String>> {
             values.iter().map(|v| Some((*v).to_owned())).collect()
@@ -1202,12 +963,6 @@ mod tests {
         );
         assert_eq!(listed(&rows, "events", 1, "tool_name"), some(&["b1"]));
         assert_eq!(listed(&rows, "events", 2, "tool_name"), Vec::new());
-        assert_eq!(
-            listed(&rows, "messages", 0, "message_uuid"),
-            some(&["m1", "m2"])
-        );
-        assert_eq!(listed(&rows, "messages", 1, "message_uuid"), Vec::new());
-        assert_eq!(listed(&rows, "attachments", 0, "digest"), some(&["d1"]));
         let first_events = rows
             .column_by_name("events")
             .unwrap()
@@ -1224,20 +979,12 @@ mod tests {
     }
 
     #[test]
-    fn a_project_without_transcripts_gives_empty_lists() {
-        let rows = shape(&ids(&["a"]), &events(), None, None).unwrap();
-        assert_eq!(listed(&rows, "messages", 0, "message_uuid"), Vec::new());
-        assert_eq!(listed(&rows, "attachments", 0, "digest"), Vec::new());
-    }
-
-    #[test]
     fn filters_name_only_known_fields() {
         let parsed: Filter = serde_json::from_value(json!({
             "fromMs": 0, "toMs": 1, "repo": "spiraldb/agents", "hasFailures": false,
         }))
         .unwrap();
         assert_eq!(parsed.has_failures, Some(false));
-        assert_eq!(parsed.has_full_transcript, None);
         assert_eq!(
             serde_json::to_value(&parsed).unwrap(),
             json!({"fromMs": 0, "toMs": 1, "repo": "spiraldb/agents", "hasFailures": false})
@@ -1312,13 +1059,7 @@ mod tests {
             })
             .build()
             .unwrap();
-        let rows = shape(
-            &ids(&["a", "b"]),
-            &events(),
-            Some(&messages()),
-            Some(&images()),
-        )
-        .unwrap();
+        let rows = shape(&ids(&["a", "b"]), &events()).unwrap();
         let mut write = TableWrite::create_at(&client, &root, dataset_schema()).unwrap();
         write.append(rows).await.unwrap();
         let table = write.finish().await.unwrap();
@@ -1328,7 +1069,7 @@ mod tests {
         // A later save's version holds only its own selection.
         let emptied = table.delete_rows(None).await.unwrap().table;
         let mut next = emptied.writer().await.unwrap();
-        next.append(shape(&ids(&["c"]), &events(), None, None).unwrap())
+        next.append(shape(&ids(&["c"]), &events()).unwrap())
             .await
             .unwrap();
         let next = next.finish().await.unwrap();
@@ -1349,10 +1090,6 @@ mod tests {
             [Some("a1"), Some("a2"), Some("a3")]
                 .map(|v| v.map(str::to_owned))
                 .to_vec()
-        );
-        assert_eq!(
-            listed(&read, "attachments", 0, "digest"),
-            vec![Some("d1".to_owned())]
         );
     }
 }

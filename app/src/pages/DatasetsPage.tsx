@@ -108,7 +108,6 @@ function SaveForm({ onSaved }: { onSaved: (name: string) => void }) {
   const [person, setPerson] = useState("");
   const [repo, setRepo] = useState("");
   const [failures, setFailures] = useState<Either>("any");
-  const [transcript, setTranscript] = useState<Either>("any");
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState<string>();
   const isNameValid = name === "" || isDatasetName(name);
@@ -124,7 +123,6 @@ function SaveForm({ onSaved }: { onSaved: (name: string) => void }) {
       person: person.trim() || undefined,
       repo: repo.trim() || undefined,
       hasFailures: predicate(failures),
-      hasFullTranscript: predicate(transcript),
     };
     setIsSaving(true);
     setError(undefined);
@@ -176,18 +174,6 @@ function SaveForm({ onSaved }: { onSaved: (name: string) => void }) {
               { value: "any", label: "Any" },
               { value: "with", label: "Some failed" },
               { value: "without", label: "None failed" },
-            ]}
-          />
-        </Field>
-        <Field label="Full transcript">
-          <SegmentedControl
-            label="Full transcript"
-            value={transcript}
-            onValueChange={setTranscript}
-            options={[
-              { value: "any", label: "Any" },
-              { value: "with", label: "Uploaded" },
-              { value: "without", label: "Not uploaded" },
             ]}
           />
         </Field>
@@ -251,6 +237,5 @@ function describeFilter(filter: DatasetFilter): string {
   if (filter.person) parts.push(filter.person);
   if (filter.repo) parts.push(filter.repo);
   if (filter.hasFailures !== undefined) parts.push(filter.hasFailures ? "a tool or request failed" : "none failed");
-  if (filter.hasFullTranscript !== undefined) parts.push(filter.hasFullTranscript ? "transcript uploaded" : "no transcript");
   return parts.join(" · ");
 }
