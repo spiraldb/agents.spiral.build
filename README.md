@@ -88,7 +88,7 @@ opens the Project opened last, else the viewer's first own Project, else the sam
 Earlier addresses redirect with their query: `/overview`, `/models`, `/tools` and `/calls` to
 `/usage`, `/conversations[/:id]` to `/sessions[/:id]`, and `/connect` to `/setup`. Opening or
 switching to a Project changes nothing in it: Setup creates its tables only when asked. Spiral's
-administrators also find the load generator under Admin.
+administrators also find the load generator under Admin, which replays into the open Project.
 
 **Who sees what.** Viewers sign in with their Spiral account. A Project of theirs is read with
 their own credential, so Spiral's permissions decide what they can read there; the app holds no
@@ -97,7 +97,8 @@ Organization has installed it.
 
 **At scale.** The sample data replays thousands of real coding sessions from SWE-chat at once,
 as Claude Code and Codex sending their logs to this app the way a viewer's agents do once set
-up. The load generator shows how many sessions run and how many log records arrive each second.
+up. The load generator shows how many sessions run and how many log records arrive each second;
+started from a connected Project of an administrator's own, it replays into that Project instead.
 
 ## The backend
 
@@ -135,8 +136,8 @@ with an active Agents installation. The backend reads it using its configured de
 (`AGENT_TRACES_INSTALLATION_ID` and the Application key); viewers need no personal grant on the
 publisher's Project. Every demo read checks the viewer's installation, caching that check for at
 most 60 seconds and never beyond the access token's expiry. All other Projects are read with the
-user's own credential. Replayer changes still require the user's own write permission on the demo
-Project.
+user's own credential. Replayer changes still require the user's own write permission on the
+Project the replay plays into.
 
 Every page is a query run when the page opens: there are no rollup tables or in-memory copies to
 keep in step. The routes, under `/api/projects/{project}`, are:
@@ -170,31 +171,38 @@ holds most live sessions, so the time bound is what skips older files. Every rea
 `agent`, `user` and `repo`, which keep the rows of one agent, person or repository; agents put the
 person and the repository on every row of a session, so those rows are its whole.
 
-**Controls.** `GET /replayer` returns the settings and status: running or stopped, how many
+**Controls.** The replay plays into one Project at a time, the demo or any connected Project.
+`GET /replayer` returns the replay into the route's Project: running or stopped, how many
 sessions replay at once (`activeSessions`), whether a backend holds the replay, its last round,
-and the log records `/v1/logs` accepted from it per second over the last minute and the last 15
-minutes. `PUT /replayer` changes `running` and `activeSessions`, from 1 to 100,000. Both are for
-the app's administrators, users signed in to the Organization of the app's own installation
-(Spiral's); to anyone else they answer 404, like a missing route. A change also needs the user's
-own authority over the live table: the user must read `events` and hold `table:write` on its
-Project, as Spiral's permission check reports for that user. So that the check reports the
+the log records `/v1/logs` accepted from it per second over the last minute and the last 15
+minutes, and `runningElsewhere`, the Project the replay plays into instead, if any. `PUT
+/replayer` changes `running` and `activeSessions`, from 1 to 100,000; starting the replay into
+one Project pauses it in the one it played into. Both are for the app's administrators, users
+signed in to the Organization of the app's own installation (Spiral's), and, outside the demo,
+only for a Project they can read or manage; to anyone else they answer 404, like a missing
+route. A change also needs the Project's tables, created from Setup, and the user's own
+authority over them: the user must read `events` and hold `table:write` on the Project, as
+Spiral's permission check reports for that user. So that the check reports the
 user's real permission, sessions request `tables:write`; the backend uses the token only to read
 and check. Changes must come from the app's origin. Administrators find the load generator under
 Admin in the sidebar (the session reports `isAdmin`), and those who may change it get a slider
 for how many sessions replay at once and a Start/Pause button.
 
-**The replayer** runs as a background task of the backend. It reads the pool as the
-Application's installation, then connects the demo Project as a user connects theirs (a
-`tenants` row) and mints an ingest key, revoking those of its earlier runs. From then on it is
-only an OTLP client: it posts protobuf, gzip-compressed exports to `AGENT_TRACES_OTLP_ENDPOINT`
-(the app's own `/v1/logs` by default) with that key, and the app writes them as it writes any
-agent's. Taking the lease, it pauses the replay, so it sends nothing after a deploy or restart
-until an administrator starts it. Every second it reads its settings: stopped, it sends nothing;
-started again, it plays a new run; a new number of sessions applies at once. Every 10 s it logs and records, in
-`replayer_batches`, the exports and records it delivered and how many it retried, failed or
-dropped.
+**The replayer** runs as a background task of the backend. It reads the pool, which lives in
+the demo, as the Application's installation, then connects the demo Project as a user connects
+theirs (a `tenants` row) and revokes the ingest keys of its earlier runs, in every Project. From
+then on it is only an OTLP client: it posts protobuf, gzip-compressed exports to
+`AGENT_TRACES_OTLP_ENDPOINT` (the app's own `/v1/logs` by default) with an ingest key it mints in
+the Project it plays into, and the app writes them as it writes any agent's, into that Project's
+`events`, where they stay beside its own agents'. Taking the lease, it pauses every replay, so
+it sends nothing after a deploy or restart until an administrator starts it. Every second it
+reads which Project's replay runs: none, it sends nothing; started again, it plays a new run;
+moved to another Project, it revokes its key in the earlier one, mints one in the new one and
+plays a new run there; a new number of sessions applies at once. Every 10 s it logs and records,
+in the Project's `replayer_batches`, the exports and records it delivered and how many it
+retried, failed or dropped.
 
-Only one replayer may run per project, across instances and across the old and new revisions
+Only one replayer may run, across instances and across the old and new revisions
 during a deploy, since two would play every session twice. The replayer holds a PostgreSQL
 session advisory lock; a second backend serves requests while its replayer waits for the lock,
 and takes over when the first stops.

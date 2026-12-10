@@ -4,11 +4,11 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { pollLoop } from "../data/poll.ts";
-import { demoApi, projectPath, useProjects } from "../data/projects.ts";
+import { projectApi, projectName, projectPath, useProjects } from "../data/projects.ts";
 import { compact } from "../format.ts";
 import { ApiError, api } from "../spiral/session.ts";
 
-/** What `/api/replayer` reports. */
+/** What `/api/projects/<project>/replayer` reports: the replay into that Project. */
 interface Replayer {
   running: boolean;
   /** How many sessions the replay plays at once. */
@@ -20,7 +20,9 @@ interface Replayer {
   lastRound: { round: number; records: number; recordedAt: number } | null;
   /** Records the OTLP endpoint accepted per second, over the last minute and the last 15 minutes. */
   recordsPerSecond: { lastMinute: number; last15Minutes: number };
-  /** Whether this user may change the settings: they can write `events`. */
+  /** The Project the replay plays into instead of this one, if it plays. */
+  runningElsewhere: string | null;
+  /** Whether this user may change the settings: the Project's tables exist and they can write `events`. */
   canChange: boolean;
 }
 
@@ -43,13 +45,15 @@ function nearestStop(target: number): number {
 const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.round(rate)));
 
 /**
- * The demo's load generator, for the app's administrators: how many replayed sessions export to
- * the demo at once, and the log records the OTLP endpoint accepted from them. Those who can write
- * the demo's `events` also get a slider for the number of sessions, which applies at once (more
- * sessions join part way through, fewer end those that joined last), and a Start/Pause button.
+ * The load generator, for the app's administrators: how many replayed sessions export to the open
+ * Project at once, and the log records the OTLP endpoint accepted from them. The replay plays into
+ * one Project at a time; starting it here moves it from the Project it played into. Those who can
+ * write the Project's `events` also get a slider for the number of sessions, which applies at once
+ * (more sessions join part way through, fewer end those that joined last), and a Start/Pause button.
  */
 export function LoadGeneratorPage() {
-  const demo = useProjects().projects.find((p) => p.isDemo);
+  const { current, projects } = useProjects();
+  const projectId = current?.id;
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
   /** The number the slider is on while it is dragged or saved. */
@@ -62,27 +66,29 @@ export function LoadGeneratorPage() {
     setError(undefined);
   }, []);
 
-  useEffect(
-    () =>
-      pollLoop(
-        async () => {
-          try {
-            show(await api<Replayer>(demoApi("/replayer")));
-          } catch (e) {
-            setError(message(e));
-            throw e;
-          }
-        },
-        { minIntervalMs: READ_EVERY_MS },
-      ),
-    [show],
-  );
+  useEffect(() => {
+    // Another Project's replay is another: show nothing of this one's until it is read.
+    setReplayer(undefined);
+    setDraft(undefined);
+    if (!projectId) return;
+    return pollLoop(
+      async () => {
+        try {
+          show(await api<Replayer>(projectApi("/replayer")));
+        } catch (e) {
+          setError(message(e));
+          throw e;
+        }
+      },
+      { minIntervalMs: READ_EVERY_MS },
+    );
+  }, [show, projectId]);
 
   const change = useCallback(
     async (body: Partial<Pick<Replayer, "running" | "activeSessions">>) => {
       setSaving(true);
       try {
-        show(await api<Replayer>(demoApi("/replayer"), { method: "PUT", body: JSON.stringify(body) }));
+        show(await api<Replayer>(projectApi("/replayer"), { method: "PUT", body: JSON.stringify(body) }));
       } catch (e) {
         setError(e instanceof ApiError && e.status === 404 ? "You cannot change the load generator." : message(e));
       } finally {
@@ -102,7 +108,7 @@ export function LoadGeneratorPage() {
   );
 
   const description =
-    "Sessions from the public SWE-chat dataset, replayed as Claude Code and Codex sending their OpenTelemetry logs to Sample data, as connected agents do.";
+    "Sessions from the public SWE-chat dataset, replayed as Claude Code and Codex sending their OpenTelemetry logs to this Project, as connected agents do. The replay plays into one Project at a time.";
   if (!replayer) {
     return (
       <Page layout="document" title="Load generator" description={description}>
@@ -123,6 +129,8 @@ export function LoadGeneratorPage() {
   }
 
   const state = !replayer.running ? "Paused" : replayer.active ? "Sending" : "Starting";
+  const elsewhere = replayer.runningElsewhere;
+  const elsewhereProject = elsewhere ? projects.find((p) => p.id === elsewhere) : undefined;
   const target = draft ?? replayer.activeSessions;
   const stop = nearestStop(target);
   return (
@@ -150,15 +158,22 @@ export function LoadGeneratorPage() {
           </dd>
         </div>
       </dl>
-      <p className="at-note">
-        The replay writes to Sample data, not to the Project this page opened in
-        {demo && (
-          <>
-            : <Link to={projectPath("/sessions", demo.id)}>open its sessions</Link>
-          </>
-        )}
-        . A deploy or restart pauses it until it is started again.
-      </p>
+      {elsewhere && (
+        <p className="at-note">
+          The replay is sending to{" "}
+          <Link to={projectPath("/admin/load-generator", elsewhere)}>{elsewhereProject ? projectName(elsewhereProject) : elsewhere}</Link>.
+          {replayer.canChange && " Starting it here moves it to this Project."}
+        </p>
+      )}
+      {!replayer.canChange && !current?.isDemo && (
+        <p className="at-note">
+          To replay into this Project, create its tables in <Link to={projectPath("/setup")}>Setup</Link>. Replaying also needs
+          write access to its events.
+        </p>
+      )}
+      {replayer.canChange && !current?.isDemo && (
+        <p className="at-note">Replayed sessions are written to this Project's events beside its own agents', and stay there.</p>
+      )}
       {replayer.canChange && (
         <div className="at-load-generator-controls">
           <Field className="at-rate" label="Concurrent sessions" hint="Changes apply at once.">
