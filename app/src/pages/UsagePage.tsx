@@ -30,7 +30,7 @@ import {
 import { callsUrl, loadCalls, type Call, type CallFilter, type CallsOf } from "../data/calls.ts";
 import { useLoad, type Loaded } from "../data/load.ts";
 import type { Selection } from "../data/selection.ts";
-import { agentName, clock, compact, count, personName, repoName, shortId, took, usd } from "../format.ts";
+import { agentName, clock, compact, compactUsd, count, personName, repoName, shortId, took, usd } from "../format.ts";
 
 type MeasureId = "cost" | "people" | "runs" | "llm" | "tokens" | "tools" | "errors";
 type ById = "agent" | "model" | "tool" | "user" | "repo" | "tokenTypes";
@@ -54,7 +54,7 @@ const NO_USAGE = "No agent reported a model request's usage in this range.";
 const NO_PEOPLE = "No agent reported who ran it in this range.";
 
 const MEASURES: readonly MeasureSpec[] = [
-  { id: "cost", label: "Cost", measure: measures.cost, format: usd, of: "llm", rows: "LLM calls", by: ["user", "repo", "model", "agent"], empty: NO_USAGE },
+  { id: "cost", label: "Cost", measure: measures.cost, format: compactUsd, of: "llm", rows: "LLM calls", by: ["user", "repo", "model", "agent"], empty: NO_USAGE },
   { id: "people", label: "Active people", measure: () => 0, format: compact, of: "prompt", rows: "agent runs", by: ["agent"], empty: NO_PEOPLE },
   { id: "runs", label: "Agent runs", measure: measures.agentRuns, format: compact, of: "prompt", rows: "agent runs", by: ["agent", "user", "repo"], empty: "No agent run started in this range." },
   { id: "llm", label: "LLM calls", measure: measures.llmCalls, format: compact, of: "llm", rows: "LLM calls", by: ["agent", "model", "user", "repo"], empty: NO_USAGE },

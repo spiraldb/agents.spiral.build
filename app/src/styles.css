@@ -167,7 +167,7 @@
 .at-selection .at-read-time { margin-left: auto; }
 /* The totals, each the selector of the chart below them. */
 .at-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 16px; }
-.at-tile { cursor: pointer; }
+.at-tile { min-width: 0; cursor: pointer; }
 .at-tile:hover { border-color: var(--sp-line-raised); background: var(--sp-row-hover); }
 .at-tile[aria-pressed="true"] { border-color: var(--sp-accent-edge); box-shadow: inset 0 0 0 1px var(--sp-accent-edge); }
 .at-tile:focus-visible { outline: 2px solid var(--sp-accent-edge); outline-offset: 2px; }

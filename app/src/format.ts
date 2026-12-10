@@ -92,6 +92,13 @@ export function usd(amount: number): string {
   return `$${amount.toLocaleString([], { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+/** An amount in US dollars short enough for a total or a key: dollars and cents below a
+ * thousand, then thousands or millions as `compact` writes them. */
+export function compactUsd(amount: number): string {
+  if (amount < 1_000) return usd(amount);
+  return `$${compact(amount)}`;
+}
+
 /** A count in full, with separators. */
 export function count(n: number): string {
   return Math.round(n).toLocaleString();
