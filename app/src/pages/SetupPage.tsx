@@ -1,7 +1,7 @@
 import { DangerButton, List, ListItem, Page, Section } from "@spiraldb/appkit";
 import { Button, Callout, SearchField, Skeleton, Spinner, Status } from "@spiraldb/react/controls";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { useCallback, useEffect, useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { AgentSetup } from "./AgentSetup.tsx";
 
@@ -11,7 +11,7 @@ import { conversationPath } from "../components/ConversationTable.tsx";
 import { conversationsUrl, conversationTitle, loadConversations, type ConversationSummary } from "../data/conversations.ts";
 import { useNow } from "../data/now.ts";
 import { pollLoop } from "../data/poll.ts";
-import { loadProjects, projectApi, selectProject, useProjects, type ProjectChoice } from "../data/projects.ts";
+import { loadProjects, projectApi, projectPath, useProjects, type ProjectChoice } from "../data/projects.ts";
 import { agentName, ago, compact, shortId } from "../format.ts";
 import { api, ApiError } from "../spiral/session.ts";
 
@@ -47,9 +47,8 @@ const FINISH_EVERY_MS = 2000;
 
 /** Back from Studio: connect the Project the viewer approved, once Spiral has created it. */
 function FinishNewProject({ requestId, onDone }: { requestId: string; onDone: () => void }) {
+  const navigate = useNavigate();
   const [finishing, setFinishing] = useState<Finishing>({ kind: "waiting" });
-  const done = useRef(onDone);
-  done.current = onDone;
   useEffect(() => {
     let stopped = false;
     void (async () => {
@@ -64,8 +63,7 @@ function FinishNewProject({ requestId, onDone }: { requestId: string; onDone: ()
         if (stopped) return;
         if (got.status === "ready" && got.projectId) {
           await loadProjects();
-          selectProject(got.projectId);
-          done.current();
+          navigate(projectPath("/setup", got.projectId), { replace: true });
           return;
         }
         if (got.status === "rejected") {
@@ -174,6 +172,7 @@ const SEARCH_FROM = 8;
 
 /** The viewer's Projects to set up: a search field over a list that scrolls on its own. */
 function ProjectPicker({ projects }: { projects: ProjectChoice[] }) {
+  const navigate = useNavigate();
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const matches = needle ? projects.filter((project) => project.id.includes(needle)) : projects;
@@ -185,7 +184,7 @@ function ProjectPicker({ projects }: { projects: ProjectChoice[] }) {
           value={query}
           onValueChange={setQuery}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && matches.length === 1) selectProject(matches[0].id);
+            if (event.key === "Enter" && matches.length === 1) navigate(projectPath("/setup", matches[0].id));
           }}
         />
       )}
@@ -193,7 +192,7 @@ function ProjectPicker({ projects }: { projects: ProjectChoice[] }) {
         <ul className="at-list at-projects">
           {matches.map((project) => (
             <li key={project.id}>
-              <button type="button" onClick={() => selectProject(project.id)}>
+              <button type="button" onClick={() => navigate(projectPath("/setup", project.id))}>
                 <code>{project.id}</code>
                 <span>Set up</span>
               </button>
@@ -238,13 +237,11 @@ type Preparing = { kind: "idle" } | { kind: "creating" } | { kind: "failed"; mes
 
 /** What agents need to send to `project`, in the order a viewer sets it up. */
 function ProjectSetup({ project }: { project: ProjectChoice }) {
-  const { isPicked } = useProjects();
   const [status, setStatus] = useState<ConnectStatus>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [newKey, setNewKey] = useState<string>();
   const [preparing, setPreparing] = useState<Preparing>({ kind: "idle" });
-  const asked = useRef(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -268,13 +265,7 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
       setPreparing({ kind: "failed", message: e instanceof Error ? e.message : String(e) });
     }
   }, [refresh]);
-  // A Project the viewer picked is set up as they arrive. One that is only the default waits for
-  // a click, so Agents never creates tables in a Project nobody chose.
-  useEffect(() => {
-    if (!status || status.ready || !status.canManage || !isPicked || asked.current) return;
-    asked.current = true;
-    void createTables();
-  }, [status, isPicked, createTables]);
+  // Tables are created only when the viewer asks: opening or switching to a Project changes nothing in it.
 
   // Read again while waiting for the agent, so the last step follows the exports by itself.
   const keyExport = Math.max(0, ...(status?.keys ?? []).map((key) => key.lastUsedAt ?? 0));

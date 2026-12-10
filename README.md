@@ -79,12 +79,15 @@ short-context rate, so it is a floor for requests above a long-context threshold
 negotiated discounts. Agents' own reported cost is shown only on a model request of one session,
 as "Reported cost".
 
-`/` opens Sessions when the Project has had events and Setup otherwise; the projects list says
-when each Project's keys last delivered an export, so knowing costs no scan. Sample data always
-opens on Sessions. The Project menu lists the viewer's Projects first and the sample data last;
-it starts on the Project picked last, else the viewer's first own Project, else the sample data.
+Every page's address names its Project: `/projects/<project>/sessions`, so a link opens the same
+Project for whoever follows it. `/projects/<project>` opens Sessions when the Project has had
+events and Setup otherwise; the projects list says when each Project's keys last delivered an
+export, so knowing costs no scan. Sample data always opens on Sessions. The Project menu lists the
+viewer's Projects first and the sample data last. An address without a Project, such as `/`,
+opens the Project opened last, else the viewer's first own Project, else the sample data.
 Earlier addresses redirect with their query: `/overview`, `/models`, `/tools` and `/calls` to
-`/usage`, `/conversations[/:id]` to `/sessions[/:id]`, and `/connect` to `/setup`. Spiral's
+`/usage`, `/conversations[/:id]` to `/sessions[/:id]`, and `/connect` to `/setup`. Opening or
+switching to a Project changes nothing in it: Setup creates its tables only when asked. Spiral's
 administrators also find the load generator under Admin.
 
 **Who sees what.** Viewers sign in with their Spiral account. A Project of theirs is read with
@@ -185,8 +188,9 @@ Application's installation, then connects the demo Project as a user connects th
 `tenants` row) and mints an ingest key, revoking those of its earlier runs. From then on it is
 only an OTLP client: it posts protobuf, gzip-compressed exports to `AGENT_TRACES_OTLP_ENDPOINT`
 (the app's own `/v1/logs` by default) with that key, and the app writes them as it writes any
-agent's. Every second it reads its settings: stopped, it sends nothing; started again, it plays
-a new run; a new number of sessions applies at once. Every 10 s it logs and records, in
+agent's. Taking the lease, it pauses the replay, so it sends nothing after a deploy or restart
+until an administrator starts it. Every second it reads its settings: stopped, it sends nothing;
+started again, it plays a new run; a new number of sessions applies at once. Every 10 s it logs and records, in
 `replayer_batches`, the exports and records it delivered and how many it retried, failed or
 dropped.
 
@@ -419,7 +423,7 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 - `agent-traces setup --reset` drops the demo's `events` and its Automations and creates them
   again, with `AGENT_TRACES_SETUP_TOKEN`. In production the token comes from the current SDK's
   `spiral login` ([deploy/gcp](deploy/gcp/README.md)).
-- The backend stops its replayer on SIGTERM, and the next replayer starts a new run.
+- The backend stops its replayer on SIGTERM; the next replayer waits paused until it is started.
 - The replayer logs every 10 s what it delivered, retried, failed and dropped. Failed or dropped
   exports mean `/v1/logs` cannot keep up: scale the app's service, or lower the number of
   sessions.

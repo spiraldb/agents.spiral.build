@@ -5,6 +5,7 @@ import { SkeletonRows, type SkeletonColumn } from "./Skeletons.tsx";
 import type { CallType } from "../data/calls.ts";
 import { useNow } from "../data/now.ts";
 import { conversationTitle, lasted, type ConversationSummary } from "../data/conversations.ts";
+import { projectPath } from "../data/projects.ts";
 import { agentName, ago, compact, duration, harnessKey, shortId, usd } from "../format.ts";
 
 /** Tools a row names, most called first. */
@@ -20,7 +21,7 @@ export interface CallRef {
  * in the range arrived. A `call` opens the page's timeline on that call. */
 export function conversationPath(c: Pick<ConversationSummary, "id" | "firstSeen" | "startedAt">, call?: CallRef): string {
   const since = Math.min(c.firstSeen, c.startedAt ?? c.firstSeen);
-  const path = `/sessions/${encodeURIComponent(c.id)}?since=${Math.floor(since)}`;
+  const path = projectPath(`/sessions/${encodeURIComponent(c.id)}?since=${Math.floor(since)}`);
   return call ? `${path}&call=${call.kind}:${call.at}` : path;
 }
 

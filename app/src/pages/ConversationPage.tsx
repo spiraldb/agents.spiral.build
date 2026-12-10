@@ -12,6 +12,7 @@ import { Timeline } from "../components/Timeline.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
+import { projectPath } from "../data/projects.ts";
 import { isFailure } from "../data/sessionEvents.ts";
 import { agentName, clock, compact, duration, harnessKey, personName, repoName, shortId } from "../format.ts";
 import { promptTitle } from "../sessionTitle.ts";
@@ -51,7 +52,7 @@ export function ConversationPage() {
     <Page
       layout="workspace"
       title={loaded.status === "loading" && !link.title ? <Skeleton width="min(480px, 60%)" /> : clipTitle(title)}
-      back={{ label: "Sessions", onClick: () => navigate(`/sessions${link.back ?? ""}`) }}
+      back={{ label: "Sessions", onClick: () => navigate(projectPath(`/sessions${link.back ?? ""}`)) }}
       actions={conversation && <CopyButton label="Copy the transcript as Markdown" value={transcriptMarkdown(title, sessionsOf(conversation)[0]?.events ?? [])} />}
     >
       <LoadState loaded={loaded} what="the session" />

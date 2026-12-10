@@ -22,16 +22,15 @@ export interface ProjectsState {
   status: "loading" | "ready" | "error";
   /** The viewer's own Projects, then the demo. */
   projects: ProjectChoice[];
+  /** The Project the URL names, or before one does, the one `/` opens. */
   current?: ProjectChoice;
-  /** Whether the viewer picked `current` themselves, rather than it being the default. */
-  isPicked: boolean;
   access?: ProjectAccess;
   error?: string;
 }
 
 const STORAGE_KEY = "agents.project";
 
-let state: ProjectsState = { status: "loading", projects: [], isPicked: false };
+let state: ProjectsState = { status: "loading", projects: [] };
 const listeners = new Set<() => void>();
 
 function publish(next: ProjectsState) {
@@ -49,30 +48,38 @@ function saved(): string | undefined {
 
 /**
  * Reads the Projects the viewer can pick. Keeps the current choice while it is still listed,
- * else the one picked last, else the viewer's first own Project, else the demo.
+ * else the one opened last, else the viewer's first own Project, else the demo.
  */
 export async function loadProjects(): Promise<void> {
   try {
     const got = await api<{ projects: (ProjectChoice & { lastExportAt: number | null })[]; access: ProjectAccess }>("/api/projects");
     const projects = got.projects.map((p): ProjectChoice => ({ id: p.id, isDemo: p.isDemo, lastExportAt: p.lastExportAt ?? undefined }));
     const find = (id: string | undefined) => projects.find((p) => p.id === id);
-    const picked = find(saved());
-    const current = find(state.current?.id) ?? picked ?? projects.find((p) => !p.isDemo) ?? projects[0];
-    publish({ status: "ready", projects, current, isPicked: current !== undefined && current === picked, access: got.access });
+    const current = find(state.current?.id) ?? find(saved()) ?? projects.find((p) => !p.isDemo) ?? projects[0];
+    publish({ status: "ready", projects, current, access: got.access });
   } catch (e) {
     publish({ ...state, status: "error", error: e instanceof Error ? e.message : String(e) });
   }
 }
 
+/** Makes `id` the Project the pages read, as its URL names it, and remembers it for `/`. Only
+ * the URL's Project scope calls this: elsewhere, navigate to `projectPath`. */
 export function selectProject(id: string): void {
   const current = state.projects.find((p) => p.id === id);
-  if (!current) return;
+  if (!current || current === state.current) return;
   try {
     localStorage.setItem(STORAGE_KEY, id);
   } catch {
     // The choice lasts for this page only.
   }
-  publish({ ...state, current, isPicked: true });
+  publish({ ...state, current });
+}
+
+/** The app's page `path` in Project `id`, by default the current one: `/sessions` becomes
+ * `/projects/<project>/sessions`. */
+export function projectPath(path: string, id = state.current?.id): string {
+  if (!id) throw new Error("No project is selected.");
+  return `/projects/${encodeURIComponent(id)}${path}`;
 }
 
 /** `path` in the current Project's API: `/activity` becomes `/api/projects/<project>/activity`. */
@@ -104,8 +111,8 @@ export function projectName(project: ProjectChoice): string {
   return project.isDemo ? "Sample data" : project.id;
 }
 
-/** Where `/` takes the viewer: the sessions of a Project that has had events, else its setup.
- * The demo always has sessions. */
+/** The page a Project opens on, under `projectPath`: its sessions once it has had events, else its
+ * setup. The demo always has sessions. */
 export function homePath(project: ProjectChoice): string {
   return project.isDemo || project.lastExportAt !== undefined ? "/sessions" : "/setup";
 }
