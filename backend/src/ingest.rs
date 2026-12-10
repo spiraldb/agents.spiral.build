@@ -48,13 +48,14 @@ use uuid::Uuid;
 use crate::arrow_util::batch_bytes;
 use crate::config::Config;
 use crate::db::{NewIngestKey, Store, Tenant};
+use crate::events;
 use crate::log;
 use crate::otlp;
 use crate::platform::{BRANCH, LIVE, application, installation_in};
 use crate::projects::ProjectScope;
 use crate::reads::read_table;
 use crate::server::{ApiError, AppState};
-use crate::setup::ensure_tenant;
+use crate::setup::{add_missing_columns, ensure_tenant};
 use crate::slices::{RECORD_BATCH_BYTES, record_batches};
 
 /// What a key's secret starts with, so secret scanners and people recognize it.
@@ -162,16 +163,18 @@ impl Tenants {
         found.map_err(|error| anyhow!(error))
     }
 
+    /// `tenant`'s open `events`. A table created before columns `events::schema` gained since gets
+    /// them here, before the first write that carries them.
     async fn events(&self, config: &Config, tenant: &Tenant) -> Result<Table> {
         if let Some(table) = self.tables.lock().get(&tenant.project) {
             return Ok(table.clone());
         }
-        let table = self
+        let project = self
             .installation(config, &tenant.organization)
             .await?
-            .project(&tenant.project)?
-            .table(BRANCH, LIVE)
-            .await?;
+            .project(&tenant.project)?;
+        add_missing_columns(project.client(), &tenant.project, LIVE, &events::schema()).await?;
+        let table = project.table(BRANCH, LIVE).await?;
         self.tables
             .lock()
             .insert(tenant.project.clone(), table.clone());

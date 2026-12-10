@@ -21,6 +21,13 @@
 //! export. The columns after `resource` are bookkeeping the receiver leaves 0 or empty: `batch_seq`,
 //! which nothing reads but connected Projects' tables require, and the replay's own pass and
 //! source session.
+//!
+//! The last columns are what the receiver reads out of a tool call's input and attributes, so
+//! that reads group by narrow text rather than parse `tool_input` or `attributes` (see `otlp`):
+//! a shell tool's `command` and the `program` it starts, and an MCP call's `mcp_server` and
+//! `mcp_tool`. They come last because a table created before them gains them at its end (see
+//! `setup::add_missing_columns`); its earlier rows hold nulls in them. The replay's observation
+//! rows leave them null: the receiver fills them from the records the replay exports.
 
 use std::sync::Arc;
 
@@ -112,6 +119,10 @@ pub fn schema() -> SchemaRef {
         Field::new("batch_seq", DataType::Int64, false),
         Field::new("replay_pass", DataType::Int64, false),
         text("source_session_id"),
+        text("command"),
+        text("program"),
+        text("mcp_server"),
+        text("mcp_tool"),
     ]))
 }
 
@@ -302,6 +313,10 @@ pub fn from_observations(
         Arc::new(Int64Array::from(vec![0; count])),
         same("replay_pass")?,
         as_text("source_session_id")?,
+        nulls(),
+        nulls(),
+        nulls(),
+        nulls(),
     ];
     Ok(RecordBatch::try_new(schema(), columns)?)
 }

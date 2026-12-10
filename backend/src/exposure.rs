@@ -1,17 +1,23 @@
 //! `GET /exposure`: what the agents touched across the team in a range, for the Exposure page.
 //!
-//! Three reads of the range's tool results, each an aggregate whose groups are one key (a file, a
-//! command's program, an MCP tool) per session and person, so that the backend can count the
-//! sessions and people behind each key: ScanDAL counts rows, not distinct values. Only the groups
-//! leave ScanDAL.
+//! Aggregates of the range's tool results, each grouped by one key (a file, a program, a flagged
+//! command, an MCP tool) per session and person, so that the backend can count the sessions and
+//! people behind each key: ScanDAL counts rows, not distinct values. Only the groups leave
+//! ScanDAL. Every read projects only narrow columns that ingest reads out of a tool call (see
+//! `otlp`), never `tool_input` or `attributes`: a scanned batch of those JSON columns can exceed a
+//! read's memory budget.
 //!
-//! - **Files**: the `file_path` that ingest takes from a tool's input (`file_path`,
-//!   `absolute_path` or `path`), by repository, with how often tools read, searched and edited
-//!   it. Paths that match [`SENSITIVE_PATHS`] are read apart, so a range with more paths than one
-//!   read keeps can never fold them away.
-//! - **Commands**: the shell tools' commands ([`SHELL_TOOLS`]), by the program they start, and
-//!   the commands that match one of [`COMMAND_FLAGS`] anywhere in them.
-//! - **MCP**: the MCP server and tool each call went to, wherever the agent reports them.
+//! - **Files**: the `file_path` a tool's input named, by repository, with how often tools read,
+//!   searched and edited it. Paths that match [`SENSITIVE_PATHS`] are read apart, so a range with
+//!   more paths than one read keeps can never fold them away.
+//! - **Commands**: the shell tools' calls ([`SHELL_TOOLS`]) by the `program` their command starts,
+//!   and the `command`s that match one of [`COMMAND_FLAGS`] anywhere in them, with examples.
+//! - **MCP**: the `mcp_server` and `mcp_tool` each call went to, wherever the agent reports them.
+//!
+//! The command and MCP columns are newer than the table: rows stored before them, or before a
+//! table gained them, hold nulls, and a table that has not gained them yet has no such section.
+//! Each section says from when in the range it found them, and the commands section counts the
+//! shell calls that carry no command.
 //!
 //! What each agent reports: Claude Code sends tool input, and the MCP server and tool, only with
 //! `OTEL_LOG_TOOL_DETAILS=1`; without it, an MCP call's tool is the literal `mcp_tool`. Codex
@@ -38,6 +44,7 @@ use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::events::TOOL_RESULT;
+use crate::otlp::{CLAUDE_MCP_TOOL, MCP_PREFIX, SHELL_TOOLS};
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
 use crate::reads::{expression, named, read_table};
@@ -170,26 +177,6 @@ pub const COMMAND_FLAGS: [(&str, CommandClass, &str); 14] = [
     ),
 ];
 
-/// The program a command starts, its first capture: past `cd <dir> &&` steps, `sudo`, `env` and
-/// the like, and variable assignments, without its directory.
-pub const PROGRAM: &str = r"^\s*(?:cd\s+[^;&|]*?\s*(?:&&|;)\s*)*(?:(?:sudo|env|time|nohup|exec|command|nice)\s+(?:-\S+\s+)*|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:[^\s;&|]*/)?([^\s;&|()<>/]+)";
-/// The script of a command given as an argument list that runs a shell, `["bash", "-lc", "..."]`,
-/// its first capture.
-const ARRAY_SCRIPT: &str = r#"(?s)^\[\s*"(?:[^"]*/)?(?:ba|z)?sh"\s*,\s*"-l?c"\s*,\s*"(.*)"\s*\]$"#;
-/// The program of a command given as an argument list that runs no shell, its first capture.
-const ARRAY_PROGRAM: &str = r#"^\[\s*"([^"]*)""#;
-
-/// The tools that run a shell command: Claude Code's, Codex's and Gemini CLI's.
-pub const SHELL_TOOLS: [&str; 7] = [
-    "Bash",
-    "PowerShell",
-    "exec_command",
-    "shell_command",
-    "shell",
-    "local_shell",
-    "run_shell_command",
-];
-
 /// Tools whose path is a file they read, as the session page counts them (`sessionViews.ts`).
 const READS: [&str; 5] = [
     "Read",
@@ -220,13 +207,6 @@ const EDITS: [&str; 8] = [
     "create_file",
 ];
 
-/// An MCP tool named `mcp__<server>__<tool>`, as Claude Code names them to the model and in its
-/// settings: the server, then the tool, are its captures.
-pub const MCP_NAME: &str = r"^mcp__(.+?)__(.+)$";
-
-/// Claude Code's tool name for an MCP call when it keeps the server and tool back.
-const CLAUDE_MCP_TOOL: &str = "mcp_tool";
-
 /// `GET /exposure?from_ms=&to_ms=&agent=`: the files, commands and MCP tools of the range's tool
 /// calls, each with its sessions and people.
 pub async fn exposure(
@@ -243,12 +223,33 @@ pub async fn exposure(
 }
 
 async fn read(table: &Table, selection: &Selection) -> Result<Value> {
-    let (files, sensitive, commands, mcp) = futures::try_join!(
+    let schema = table.schema().await?;
+    let has = |names: &[&str]| {
+        names
+            .iter()
+            .all(|name| schema.field_with_name(name).is_ok())
+    };
+    let (has_commands, has_mcp) = (has(&COMMAND_COLUMNS), has(&MCP_COLUMNS));
+    let (files, sensitive, programs, flags, mcp) = futures::try_join!(
         files(table, selection, false),
         files(table, selection, true),
-        commands(table, selection),
-        mcp(table, selection),
+        when(has_commands, programs(table, selection)),
+        when(has_commands, flags(table, selection)),
+        when(has_mcp, mcp(table, selection)),
     )?;
+    let commands = match (programs, flags) {
+        (Some(programs), Some(flags)) => commands_json(&programs, &flags)?,
+        _ => json!({
+            "isAvailable": false, "isTruncated": false, "recordedFrom": null, "unrecorded": null,
+            "programCount": 0, "programs": [], "flagged": [],
+        }),
+    };
+    let mcp = match mcp {
+        Some(groups) => mcp_json(&groups)?,
+        None => {
+            json!({ "isAvailable": false, "isTruncated": false, "recordedFrom": null, "tools": [] })
+        }
+    };
     Ok(json!({
         "patterns": {
             "paths": SENSITIVE_PATHS.map(|(name, pattern)| json!({ "name": name, "pattern": pattern })),
@@ -257,9 +258,20 @@ async fn read(table: &Table, selection: &Selection) -> Result<Value> {
             }),
         },
         "files": files_json(&files, &sensitive)?,
-        "commands": commands_json(&commands)?,
-        "mcp": mcp_json(&mcp)?,
+        "commands": commands,
+        "mcp": mcp,
     }))
+}
+
+/// The columns the commands section reads, which a table created before them lacks until its
+/// next write adds them.
+const COMMAND_COLUMNS: [&str; 2] = ["command", "program"];
+/// The columns the MCP section reads.
+const MCP_COLUMNS: [&str; 2] = ["mcp_server", "mcp_tool"];
+
+/// `read`'s result when `is_readable`, else none.
+async fn when<T>(is_readable: bool, read: impl Future<Output = Result<T>>) -> Result<Option<T>> {
+    Ok(if is_readable { Some(read.await?) } else { None })
 }
 
 /// The filter `/calls` adds for a row of this page: `file=`, `program=`, `flag=`, `mcp_server=`
@@ -270,10 +282,10 @@ pub fn calls_filter(query: &HashMap<String, String>) -> Option<Expr> {
     expr::and_collect(
         [
             given("file").map(|v| equal(expr::col("file_path"), v)),
-            given("program").map(|v| equal(program(), v)),
+            given("program").map(|v| equal(expr::col("program"), v)),
             given("flag").map(|v| equal(flag(), v)),
-            given("mcp_server").map(|v| equal(mcp_server(), v)),
-            given("mcp_tool").map(|v| equal(mcp_tool(), v)),
+            given("mcp_server").map(|v| equal(expr::col("mcp_server"), v)),
+            given("mcp_tool").map(|v| equal(expr::col("mcp_tool"), v)),
         ]
         .into_iter()
         .flatten(),
@@ -282,46 +294,12 @@ pub fn calls_filter(query: &HashMap<String, String>) -> Option<Expr> {
 
 // ---------- Expressions ----------
 
-fn call(id: &str, arguments: Vec<Expr>) -> Expr {
-    expr::call(id, arguments)
-}
-
-/// Member `key` of the JSON object in `json`, as text; null when it is missing or `json` is not
-/// JSON, which agents' free-form arguments can be.
-fn json_get(json: Expr, key: &str) -> Expr {
-    call(
-        "spql.json.get",
-        vec![json, expr::lit(key), expr::lit("coerce")],
-    )
-}
-
-/// Capture `group` of `pattern`'s first match in `string`.
-fn extract(string: Expr, pattern: &str, group: i64) -> Expr {
-    call(
-        "spql.str.extract",
-        vec![string, expr::lit(pattern), expr::lit(group)],
-    )
-}
-
 /// Whether `string` matches `pattern` anywhere.
 fn matches(string: Expr, pattern: &str) -> Expr {
-    call(
+    expr::call(
         "spql.str.contains",
         vec![string, expr::lit(pattern), expr::lit(true)],
     )
-}
-
-/// The first of `values` that is not null.
-fn coalesce(mut values: Vec<Expr>) -> Expr {
-    let last = values.pop().expect("a value");
-    let branches = values
-        .into_iter()
-        .map(|value| (expr::is_not_null(value.clone()), value))
-        .collect::<Vec<_>>();
-    if branches.is_empty() {
-        return last;
-    }
-    expr::case_when(branches, Some(last)).expect("a branch")
 }
 
 /// The name of the first of `patterns` that `string` matches, else null.
@@ -333,48 +311,10 @@ fn first_match<'a>(string: &Expr, patterns: impl IntoIterator<Item = (&'a str, &
     expr::case_when(branches, None).expect("a pattern")
 }
 
-/// A shell tool's command as the shell reads it. Claude Code and Gemini CLI name it `command`,
-/// Claude Code's `tool_parameters`, which ingest keeps when it sends no `tool_input`,
-/// `full_command`, and Codex's `exec_command` `cmd`; Codex's older `shell` gives an argument list, whose script is
-/// the one it passes to `bash -lc`, or else only its program.
-pub fn command() -> Expr {
-    let input = expr::col("tool_input");
-    let given = coalesce(vec![
-        json_get(input.clone(), "command"),
-        json_get(input.clone(), "full_command"),
-        json_get(input, "cmd"),
-    ]);
-    let script = expr::case_when(
-        vec![(
-            call("spql.str.starts_with", vec![given.clone(), expr::lit("[")]),
-            coalesce(vec![
-                extract(given.clone(), ARRAY_SCRIPT, 1),
-                extract(given.clone(), ARRAY_PROGRAM, 1),
-            ]),
-        )],
-        Some(given),
-    )
-    .expect("a branch");
-    let shell_tools = SHELL_TOOLS.map(str::to_owned);
-    expr::case_when(
-        vec![(
-            any_of("tool_name", &shell_tools).expect("shell tools"),
-            script,
-        )],
-        None,
-    )
-    .expect("a branch")
-}
-
-/// The program a shell tool's command starts.
-fn program() -> Expr {
-    extract(command(), PROGRAM, 1)
-}
-
 /// The name of the first of [`COMMAND_FLAGS`] a shell tool's command matches.
 fn flag() -> Expr {
     first_match(
-        &command(),
+        &expr::col("command"),
         COMMAND_FLAGS.map(|(name, _, pattern)| (name, pattern)),
     )
 }
@@ -384,49 +324,15 @@ fn sensitive() -> Expr {
     first_match(&expr::col("file_path"), SENSITIVE_PATHS)
 }
 
-/// Claude Code's `tool_parameters`, the JSON text that names an MCP call's server and tool.
-fn claude_parameters() -> Expr {
-    json_get(expr::col("attributes"), "tool_parameters")
-}
-
-/// The MCP server a call went to: Claude Code's `mcp_server_name` in `tool_parameters`, Gemini
-/// CLI's `mcp_server_name`, Codex's `mcp_server`, which is empty for its own tools, or the server
-/// a tool named `mcp__<server>__<tool>` names.
-fn mcp_server() -> Expr {
-    let codex = json_get(expr::col("attributes"), "mcp_server");
-    coalesce(vec![
-        json_get(claude_parameters(), "mcp_server_name"),
-        json_get(expr::col("attributes"), "mcp_server_name"),
-        expr::case_when(
-            vec![(expr::not_eq(codex.clone(), expr::lit("")), codex)],
-            None,
-        )
-        .expect("a branch"),
-        extract(expr::col("tool_name"), MCP_NAME, 1),
-    ])
-}
-
-/// The MCP tool a call ran: Claude Code's `mcp_tool_name`, the tool an `mcp__<server>__<tool>`
-/// name names, else the tool's own name.
-fn mcp_tool() -> Expr {
-    coalesce(vec![
-        json_get(claude_parameters(), "mcp_tool_name"),
-        extract(expr::col("tool_name"), MCP_NAME, 2),
-        expr::col("tool_name"),
-    ])
-}
-
 /// `column` on rows whose tool is one of `tools`, else null: counting it counts those calls.
 fn of_tools(tools: &[&str], column: &str) -> Expr {
+    expr::case_when(vec![(is_tool(tools), expr::col(column))], None).expect("a branch")
+}
+
+/// Whether a row's tool is one of `tools`.
+fn is_tool(tools: &[&str]) -> Expr {
     let tools: Vec<String> = tools.iter().map(|tool| (*tool).to_owned()).collect();
-    expr::case_when(
-        vec![(
-            any_of("tool_name", &tools).expect("tools"),
-            expr::col(column),
-        )],
-        None,
-    )
-    .expect("a branch")
+    any_of("tool_name", &tools).expect("tools")
 }
 
 // ---------- Reads ----------
@@ -438,7 +344,8 @@ const WHO: [(&str, &str); 3] = [
     ("agent", "agent"),
 ];
 
-/// One aggregate of the range's tool results that `keep` holds for, grouped by `keys` and who.
+/// One aggregate of the range's tool results that `keep` holds for, grouped by `keys` and who,
+/// with each group's first and last time.
 async fn aggregate(
     table: &Table,
     selection: &Selection,
@@ -459,6 +366,7 @@ async fn aggregate(
     }
     projection.push(named("observed_time", expr::col("observed_time"))?);
     let mut aggregates = aggregates;
+    aggregates.push(min("first_seen", "observed_time"));
     aggregates.push(max("last_seen", "observed_time"));
     let filter = expr::and(
         selection.filter()?,
@@ -511,32 +419,55 @@ async fn files(table: &Table, selection: &Selection, is_sensitive: bool) -> Resu
     .await
 }
 
-/// The shell tools' commands, by program, flag and who, with the least and greatest command of
-/// each group as examples.
-async fn commands(table: &Table, selection: &Selection) -> Result<RecordBatch> {
+/// The shell tools' calls by the program their command starts and who. The calls without a
+/// command group under no program.
+async fn programs(table: &Table, selection: &Selection) -> Result<RecordBatch> {
     aggregate(
         table,
         selection,
-        expr::is_not_null(command()),
-        vec![("program", program()), ("flag", flag())],
-        vec![("command", command())],
+        is_tool(&SHELL_TOOLS),
+        vec![("program", expr::col("program"))],
+        Vec::new(),
+        Vec::new(),
+    )
+    .await
+}
+
+/// The commands that match one of [`COMMAND_FLAGS`], by flag and who, with the least and greatest
+/// command of each group as examples.
+async fn flags(table: &Table, selection: &Selection) -> Result<RecordBatch> {
+    aggregate(
+        table,
+        selection,
+        expr::is_not_null(flag()),
+        vec![("flag", flag())],
+        vec![("command", expr::col("command"))],
         vec![min("first", "command"), max("last", "command")],
     )
     .await
 }
 
-/// The MCP calls, by server, tool and who. Claude Code's calls without the server name count
-/// under no server.
+/// The MCP calls, by server, tool and who. Calls whose server ingest did not find count under no
+/// server: Claude Code's without tool details, and calls stored before the MCP columns.
 async fn mcp(table: &Table, selection: &Selection) -> Result<RecordBatch> {
     let keep = expr::or(
-        expr::is_not_null(mcp_server()),
-        expr::eq(expr::col("tool_name"), expr::lit(CLAUDE_MCP_TOOL)),
+        expr::is_not_null(expr::col("mcp_server")),
+        expr::or(
+            expr::eq(expr::col("tool_name"), expr::lit(CLAUDE_MCP_TOOL)),
+            expr::call(
+                "spql.str.starts_with",
+                vec![expr::col("tool_name"), expr::lit(MCP_PREFIX)],
+            ),
+        ),
     );
     aggregate(
         table,
         selection,
         keep,
-        vec![("server", mcp_server()), ("tool", mcp_tool())],
+        vec![
+            ("server", expr::col("mcp_server")),
+            ("tool", expr::col("mcp_tool")),
+        ],
         Vec::new(),
         Vec::new(),
     )
@@ -556,6 +487,7 @@ struct Tally {
     people: HashSet<String>,
     agents: BTreeSet<String>,
     examples: BTreeSet<String>,
+    first_seen: Option<i64>,
     last_seen: i64,
 }
 
@@ -580,9 +512,9 @@ enum Section {
     /// How often tools read, searched and edited a path.
     Files,
     /// The least and greatest command of each group, as examples.
-    Commands,
-    /// Nothing besides the calls.
-    Mcp,
+    Flags,
+    /// Nothing besides the calls: programs and MCP tools.
+    Calls,
 }
 
 /// An aggregate's groups folded by the key columns `keys`: the calls, sessions, people and agents
@@ -594,11 +526,11 @@ fn fold(groups: &RecordBatch, section: Section, keys: &[&str]) -> Result<(Folded
     let ints = |name: &str| i64_values(column(groups, name)?.as_ref());
     let (reads, searches, edits) = match section {
         Section::Files => (ints("reads")?, ints("searches")?, ints("edits")?),
-        Section::Commands | Section::Mcp => (vec![None; rows], vec![None; rows], vec![None; rows]),
+        Section::Flags | Section::Calls => (vec![None; rows], vec![None; rows], vec![None; rows]),
     };
     let examples = match section {
-        Section::Commands => vec![text("first")?, text("last")?],
-        Section::Files | Section::Mcp => Vec::new(),
+        Section::Flags => vec![text("first")?, text("last")?],
+        Section::Files | Section::Calls => Vec::new(),
     };
     let key_columns = keys
         .iter()
@@ -608,7 +540,8 @@ fn fold(groups: &RecordBatch, section: Section, keys: &[&str]) -> Result<(Folded
     let (sessions, people, agents) = (sessions?, people?, agents?);
     let other = column(groups, "scandal.other")?.as_boolean();
     let calls = ints("scandal.rows")?;
-    let last_seen = i64_values(cast(column(groups, "last_seen")?, &DataType::Int64)?.as_ref())?;
+    let times = |name: &str| i64_values(cast(column(groups, name)?, &DataType::Int64)?.as_ref());
+    let (first_seen, last_seen) = (times("first_seen")?, times("last_seen")?);
     let value =
         |array: &StringArray, i: usize| array.is_valid(i).then(|| array.value(i).to_owned());
 
@@ -633,6 +566,9 @@ fn fold(groups: &RecordBatch, section: Section, keys: &[&str]) -> Result<(Folded
         tally.people.extend(value(&people, i));
         tally.agents.extend(value(&agents, i));
         tally.last_seen = tally.last_seen.max(last_seen[i].unwrap_or(0));
+        if let Some(first) = first_seen[i] {
+            tally.first_seen = Some(tally.first_seen.map_or(first, |seen| seen.min(first)));
+        }
         for example in &examples {
             if tally.examples.len() < MAX_EXAMPLES {
                 tally.examples.extend(value(example, i));
@@ -704,33 +640,53 @@ fn files_json(all: &RecordBatch, sensitive: &RecordBatch) -> Result<Value> {
     }))
 }
 
-fn commands_json(groups: &RecordBatch) -> Result<Value> {
-    let (by_program, is_truncated) = fold(groups, Section::Commands, &["program"])?;
-    let (by_flag, _) = fold(groups, Section::Commands, &["flag"])?;
+/// The earliest time, in milliseconds, of the groups whose key has a value: from when in the range
+/// the section's columns were filled.
+fn recorded_from(rows: &Folded) -> Option<i64> {
+    rows.iter()
+        .filter(|(key, _)| key[0].is_some())
+        .filter_map(|(_, tally)| tally.first_seen)
+        .min()
+        .map(|nanos| nanos / 1_000_000)
+}
+
+fn commands_json(programs: &RecordBatch, flags: &RecordBatch) -> Result<Value> {
+    let (by_program, is_truncated) = fold(programs, Section::Calls, &["program"])?;
+    let (by_flag, is_flag_truncated) = fold(flags, Section::Flags, &["flag"])?;
+    let recorded_from = recorded_from(&by_program);
+    let (mut programs, unrecorded): (Vec<_>, Vec<_>) = by_program
+        .into_iter()
+        .partition(|(key, _)| key[0].is_some());
+    by_use(&mut programs);
+    let program_count = programs.len();
+    let mut flags = by_flag;
+    by_use(&mut flags);
+    let unrecorded = unrecorded
+        .first()
+        .map(|(_, tally)| json!({ "calls": tally.calls, "lastSeen": tally.last_seen / 1_000_000 }));
     let row = |name: &str, key: &Option<String>, tally: &Tally| {
         let mut object = tally.json();
         object.insert(name.into(), json!(key));
-        object.insert("examples".into(), json!(tally.examples));
         Value::Object(object)
     };
-    let mut programs = by_program;
-    by_use(&mut programs);
-    let program_count = programs.len();
-    let mut flags: Vec<_> = by_flag
-        .into_iter()
-        .filter(|(key, _)| key[0].is_some())
-        .collect();
-    by_use(&mut flags);
     Ok(json!({
-        "isTruncated": is_truncated,
+        "isAvailable": true,
+        "isTruncated": is_truncated || is_flag_truncated,
+        "recordedFrom": recorded_from,
+        "unrecorded": unrecorded,
         "programCount": program_count,
         "programs": programs.iter().take(MAX_ROWS).map(|(key, tally)| row("program", &key[0], tally)).collect::<Vec<_>>(),
-        "flagged": flags.iter().map(|(key, tally)| row("flag", &key[0], tally)).collect::<Vec<_>>(),
+        "flagged": flags.iter().map(|(key, tally)| {
+            let mut object = row("flag", &key[0], tally);
+            object["examples"] = json!(tally.examples);
+            object
+        }).collect::<Vec<_>>(),
     }))
 }
 
 fn mcp_json(groups: &RecordBatch) -> Result<Value> {
-    let (mut tools, is_truncated) = fold(groups, Section::Mcp, &["server", "tool"])?;
+    let (mut tools, is_truncated) = fold(groups, Section::Calls, &["server", "tool"])?;
+    let recorded_from = recorded_from(&tools);
     by_use(&mut tools);
     let tools: Vec<Value> = tools
         .iter()
@@ -738,20 +694,29 @@ fn mcp_json(groups: &RecordBatch) -> Result<Value> {
         .map(|(key, tally)| {
             let mut object = tally.json();
             object.insert("server".into(), json!(key[0]));
-            // Claude Code's `mcp_tool` names no tool.
-            let tool = key[1].as_deref().filter(|tool| *tool != CLAUDE_MCP_TOOL);
-            object.insert("tool".into(), json!(tool));
+            object.insert("tool".into(), json!(key[1]));
             Value::Object(object)
         })
         .collect();
-    Ok(json!({ "isTruncated": is_truncated, "tools": tools }))
+    Ok(json!({
+        "isAvailable": true,
+        "isTruncated": is_truncated,
+        "recordedFrom": recorded_from,
+        "tools": tools,
+    }))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use regex::Regex;
+    use reqwest_middleware::reqwest::Url;
+    use spiral::scandal::ScandalConfig;
+    use spiral::{Client, TableRoot, TableWrite};
 
     use super::*;
+    use crate::otlp;
 
     fn first<'a>(
         patterns: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -770,12 +735,127 @@ mod tests {
         )
     }
 
-    fn program_of(command: &str) -> Option<String> {
-        Regex::new(PROGRAM)
+    /// `tool_result` records of one Claude Code session, each with the attributes of a pair.
+    fn tool_results(calls: &[&[(&str, &str)]]) -> serde_json::Value {
+        let records: Vec<Value> = calls
+            .iter()
+            .map(|pairs| {
+                let mut attributes = vec![
+                    json!({"key": "event.name", "value": {"stringValue": "tool_result"}}),
+                    json!({"key": "session.id", "value": {"stringValue": "s1"}}),
+                    json!({"key": "user.id", "value": {"stringValue": "u1"}}),
+                ];
+                attributes.extend(
+                    pairs
+                        .iter()
+                        .map(|(key, value)| json!({"key": key, "value": {"stringValue": value}})),
+                );
+                json!({"attributes": attributes})
+            })
+            .collect();
+        json!({"resourceLogs": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+            "scopeLogs": [{"logRecords": records}],
+        }]})
+    }
+
+    /// The page's reads, run by the embedded ScanDAL over a local `events` that holds a row stored
+    /// before the receiver filled the command and MCP columns, and rows it filled them on.
+    #[tokio::test]
+    async fn the_sections_read_the_columns_ingest_fills() {
+        let directory =
+            std::env::temp_dir().join(format!("agents-exposure-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let root = TableRoot::directory(&Url::from_directory_path(&directory).unwrap()).unwrap();
+        let client = Client::builder()
+            .api_url("http://control-plane.invalid/")
+            .embedded_scandal(ScandalConfig {
+                local_files: true,
+                ..ScandalConfig::default()
+            })
+            .build()
+            .unwrap();
+        let rows = |calls: &[&[(&str, &str)]], at_ms: i64| {
+            let request = serde_json::from_value(tool_results(calls)).unwrap();
+            otlp::rows(&request, at_ms * 1_000_000).unwrap()
+        };
+        let mut before = rows(
+            &[&[
+                ("tool_name", "Bash"),
+                ("tool_input", r#"{"command": "ls"}"#),
+            ]],
+            1_000,
+        );
+        // Stored before the receiver read commands out of tool input.
+        let empty = Arc::new(StringArray::new_null(1)) as Arc<dyn Array>;
+        let mut columns = before.columns().to_vec();
+        for name in ["command", "program"] {
+            columns[before.schema().index_of(name).unwrap()] = Arc::clone(&empty);
+        }
+        before = RecordBatch::try_new(before.schema(), columns).unwrap();
+        let after = rows(
+            &[
+                &[
+                    ("tool_name", "Bash"),
+                    ("tool_input", r#"{"command": "cd app && rm -rf dist"}"#),
+                ],
+                &[
+                    ("tool_name", "Bash"),
+                    ("tool_input", r#"{"command": "git status"}"#),
+                ],
+                &[
+                    ("tool_name", "Read"),
+                    ("tool_input", r#"{"file_path": "/repo/.env"}"#),
+                ],
+                &[("tool_name", "mcp__linear__list_issues")],
+                &[("tool_name", "mcp_tool")],
+            ],
+            2_000,
+        );
+        let mut write = TableWrite::create_at(&client, &root, crate::events::schema()).unwrap();
+        write.append(before).await.unwrap();
+        write.append(after).await.unwrap();
+        let table = write.finish().await.unwrap();
+        let selection = Selection {
+            from_ms: 0,
+            to_ms: 10_000,
+            ..Selection::default()
+        };
+        let page = read(&table, &selection).await.unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+
+        let commands = &page["commands"];
+        assert_eq!(commands["isAvailable"], json!(true));
+        assert_eq!(commands["recordedFrom"], json!(2_000));
+        assert_eq!(
+            commands["unrecorded"],
+            json!({"calls": 1, "lastSeen": 1_000})
+        );
+        let programs: Vec<&Value> = commands["programs"]
+            .as_array()
             .unwrap()
-            .captures(command)
-            .and_then(|captures| captures.get(1))
-            .map(|program| program.as_str().to_owned())
+            .iter()
+            .map(|p| &p["program"])
+            .collect();
+        assert_eq!(programs, [&json!("git"), &json!("rm")]);
+        assert_eq!(commands["flagged"][0]["flag"], json!("rm -rf"));
+        assert_eq!(
+            commands["flagged"][0]["examples"],
+            json!(["cd app && rm -rf dist"])
+        );
+        let tools: Vec<(&Value, &Value)> = page["mcp"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| (&t["server"], &t["tool"]))
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert!(tools.contains(&(&json!("linear"), &json!("list_issues"))));
+        assert!(tools.contains(&(&Value::Null, &Value::Null)));
+        assert_eq!(
+            page["files"]["paths"][0]["sensitive"],
+            json!("Environment file")
+        );
     }
 
     #[test]
@@ -844,54 +924,5 @@ mod tests {
         for (command, expected) in cases {
             assert_eq!(flag_of(command), expected, "{command}");
         }
-    }
-
-    #[test]
-    fn a_command_is_counted_by_the_program_it_starts() {
-        let cases = [
-            ("git status", "git"),
-            ("  npm run build", "npm"),
-            ("cd app && npm test", "npm"),
-            ("cd /a/b; cd c && cargo +ohm test", "cargo"),
-            ("sudo -E apt-get install jq", "apt-get"),
-            ("FOO=1 BAR=x python3 -m pytest", "python3"),
-            ("env RUST_LOG=debug cargo run", "cargo"),
-            ("/usr/bin/curl -s x", "curl"),
-            ("./gradlew build", "gradlew"),
-            ("ls|wc -l", "ls"),
-        ];
-        for (command, expected) in cases {
-            assert_eq!(program_of(command).as_deref(), Some(expected), "{command}");
-        }
-    }
-
-    #[test]
-    fn an_mcp_tool_name_names_its_server_then_its_tool() {
-        let name = Regex::new(MCP_NAME).unwrap();
-        let parts = |tool: &str| {
-            name.captures(tool)
-                .map(|c| (c[1].to_owned(), c[2].to_owned()))
-        };
-        assert_eq!(
-            parts("mcp__linear__create_issue"),
-            Some(("linear".into(), "create_issue".into()))
-        );
-        assert_eq!(
-            parts("mcp__claude_ai_Linear__list_issues"),
-            Some(("claude_ai_Linear".into(), "list_issues".into()))
-        );
-        assert_eq!(parts("mcp_tool"), None);
-        assert_eq!(parts("Bash"), None);
-    }
-
-    #[test]
-    fn an_argument_list_yields_the_script_its_shell_runs() {
-        let script = Regex::new(ARRAY_SCRIPT).unwrap();
-        let list = r#"["bash", "-lc", "cd app && npm test"]"#;
-        assert_eq!(&script.captures(list).unwrap()[1], "cd app && npm test");
-        let plain = r#"["git", "status"]"#;
-        assert!(script.captures(plain).is_none());
-        let program = Regex::new(ARRAY_PROGRAM).unwrap();
-        assert_eq!(&program.captures(plain).unwrap()[1], "git");
     }
 }

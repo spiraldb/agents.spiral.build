@@ -57,6 +57,10 @@ The app has five pages, each for the Project picked in the top bar:
   newest calls behind it. The patterns are one list each in `backend/src/exposure.rs`. Claude Code
   reports paths, commands and MCP servers only with `OTEL_LOG_TOOL_DETAILS=1`; Codex reports
   commands and MCP servers but no paths, since it reads and edits through the shell and patches.
+  The receiver reads each shell call's command and program, and each MCP call's server and tool,
+  into columns of their own, so the page never parses tool input; a Project's table gains those
+  columns on its first write after they were added, and the page says from when in the range it
+  found them.
 - **Datasets** (`/datasets`): saves the sessions a filter picks as a named, versioned table of
   the Project, for evals and replay, and lists each dataset's versions with how to read them in
   Python. See [Datasets](#datasets).

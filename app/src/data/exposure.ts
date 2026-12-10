@@ -24,12 +24,12 @@ export interface PathRow extends Reach {
   edits: number;
 }
 
-/** The program a shell command starts, or the pattern a command matched, with a few commands. */
+/** The program shell commands started. */
 export interface ProgramRow extends Reach {
-  program: string | null;
-  examples: string[];
+  program: string;
 }
 
+/** A pattern commands matched, with a few of them. */
 export interface FlagRow extends Reach {
   flag: string;
   examples: string[];
@@ -51,8 +51,24 @@ export interface Exposure {
     commands: { name: string; class: CommandClass; pattern: string }[];
   };
   files: { isTruncated: boolean; pathCount: number; paths: PathRow[] };
-  commands: { isTruncated: boolean; programCount: number; programs: ProgramRow[]; flagged: FlagRow[] };
-  mcp: { isTruncated: boolean; tools: McpRow[] };
+  commands: Recorded & {
+    /** The range's shell calls that carry no command, when there are any. */
+    unrecorded: { calls: number; lastSeen: number } | null;
+    programCount: number;
+    programs: ProgramRow[];
+    flagged: FlagRow[];
+  };
+  mcp: Recorded & { tools: McpRow[] };
+}
+
+/** A section read from columns that ingest fills from a tool call, which rows stored before them
+ * lack. */
+export interface Recorded {
+  /** False when the Project's table has not gained the section's columns yet. */
+  isAvailable: boolean;
+  isTruncated: boolean;
+  /** The earliest call in the range whose columns are filled, in ms. */
+  recordedFrom: number | null;
 }
 
 export function exposureUrl(query: URLSearchParams): string {

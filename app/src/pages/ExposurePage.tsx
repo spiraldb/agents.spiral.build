@@ -27,7 +27,12 @@ export function ExposurePage() {
   const [picked, setPicked] = useState<{ key: string; row: Picked }>();
   const pickedRow = picked?.key === selection.query.toString() ? picked.row : undefined;
   const pick = (row: Picked) => setPicked({ key: selection.query.toString(), row });
-  const isEmpty = exposure && exposure.files.paths.length + exposure.commands.programs.length + exposure.mcp.tools.length === 0;
+  const isEmpty =
+    exposure &&
+    exposure.files.paths.length + exposure.commands.programs.length + exposure.mcp.tools.length === 0 &&
+    !exposure.commands.unrecorded &&
+    exposure.commands.isAvailable &&
+    exposure.mcp.isAvailable;
   return (
     <Page
       layout="workspace"
@@ -76,11 +81,23 @@ const REACH_COLUMNS: readonly SkeletonColumn[] = [
 
 const SKELETONS: readonly { title: string; columns: readonly SkeletonColumn[] }[] = [
   { title: "Files", columns: [{ label: "Path", width: "80%" }, { label: "Reads", isNum: true }, { label: "Searches", isNum: true }, { label: "Edits", isNum: true }, ...REACH_COLUMNS.slice(1)] },
-  { title: "Commands", columns: [{ label: "Program", width: "40%" }, ...REACH_COLUMNS, { label: "Example", width: "80%" }] },
+  { title: "Commands", columns: [{ label: "Program", width: "40%" }, ...REACH_COLUMNS, { label: "Agents", width: "60%" }] },
   { title: "MCP servers", columns: [{ label: "Tool", width: "50%" }, ...REACH_COLUMNS, { label: "Agents", width: "60%" }] },
 ];
 
 const plural = (n: number, one: string, many = `${one}s`) => `${compact(n)} ${n === 1 ? one : many}`;
+
+const when = (at: number) =>
+  new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+
+/** Why a section reads nothing yet: the Project's table has not gained its columns. */
+function NotRecorded({ what }: { what: string }) {
+  return (
+    <p className="at-note">
+      This Project's events table records {what} from its next write on. Tool calls stored before then are not counted here.
+    </p>
+  );
+}
 
 /** A row's sessions and people, in the table's trailing columns. */
 function ReachCells({ reach, withCalls = true }: { reach: Reach; withCalls?: boolean }) {
@@ -191,9 +208,13 @@ function CommandsCard({ commands, patterns, onPick }: {
 }) {
   const classOf = new Map(patterns.map((p) => [p.name, p.class]));
   const flaggedCalls = commands.flagged.reduce((sum, f) => sum + f.calls, 0);
-  const title =
-    commands.programCount === 0
-      ? "No agent ran a shell command in this range"
+  const { unrecorded, recordedFrom } = commands;
+  const title = !commands.isAvailable
+    ? "Shell commands are not recorded yet"
+    : commands.programCount === 0
+      ? unrecorded
+        ? "No shell command was recorded in this range"
+        : "No agent ran a shell command in this range"
       : flaggedCalls
         ? `${plural(flaggedCalls, "command")} matched a destructive or network pattern, across ${plural(commands.programCount, "program")}`
         : `No command matched a destructive or network pattern, across ${plural(commands.programCount, "program")}`;
@@ -207,6 +228,17 @@ function CommandsCard({ commands, patterns, onPick }: {
   return (
     <Card className="at-exposure-card" title={title}>
       {commands.isTruncated && <TruncatedNote />}
+      {!commands.isAvailable && <NotRecorded what="shell commands" />}
+      {unrecorded && (
+        <p className="at-note">
+          {plural(unrecorded.calls, "shell call")} in this range carry no command
+          {recordedFrom === null
+            ? ": they were stored before commands were recorded, or the agent kept its tool input back."
+            : unrecorded.lastSeen < recordedFrom
+              ? `, all from before commands were first recorded here, at ${when(recordedFrom)}.`
+              : `: the agent kept its tool input back, or they were stored before commands were first recorded here, at ${when(recordedFrom)}.`}
+        </p>
+      )}
       {commands.flagged.length > 0 && (
         <div className="at-table-scroll">
           <table className="at-table">
@@ -247,22 +279,16 @@ function CommandsCard({ commands, patterns, onPick }: {
                 <th className="is-num">Sessions</th>
                 <th className="is-num">People</th>
                 <th>Agents</th>
-                <th>Examples</th>
               </tr>
             </thead>
             <tbody>
               {commands.programs.map((p: ProgramRow) => (
-                <tr key={p.program ?? ""}>
+                <tr key={p.program}>
                   <td className="at-mono">
-                    {p.program ? (
-                      <Opens onOpen={() => onPick({ title: p.program!, reach: p, filter: { program: p.program! } })}>{p.program}</Opens>
-                    ) : (
-                      <span className="at-muted">No program read</span>
-                    )}
+                    <Opens onOpen={() => onPick({ title: p.program, reach: p, filter: { program: p.program } })}>{p.program}</Opens>
                   </td>
                   <ReachCells reach={p} />
                   <td>{p.agents.map(agentName).join(", ")}</td>
-                  {examples(p)}
                 </tr>
               ))}
             </tbody>
@@ -291,8 +317,9 @@ function McpCard({ mcp, onPick }: { mcp: Exposure["mcp"]; onPick: (row: Picked) 
   const byServer = new Map<string | null, McpRow[]>();
   for (const t of mcp.tools) byServer.set(t.server, [...(byServer.get(t.server) ?? []), t]);
   const named = [...byServer.keys()].filter((s) => s !== null).length;
-  const title =
-    mcp.tools.length === 0
+  const title = !mcp.isAvailable
+    ? "MCP calls are not recorded yet"
+    : mcp.tools.length === 0
       ? "No agent called an MCP server in this range"
       : named
         ? `Agents called ${plural(mcp.tools.length, "tool")} on ${plural(named, "MCP server")}`
@@ -305,6 +332,7 @@ function McpCard({ mcp, onPick }: { mcp: Exposure["mcp"]; onPick: (row: Picked) 
   return (
     <Card className="at-exposure-card" title={title}>
       {mcp.isTruncated && <TruncatedNote />}
+      {!mcp.isAvailable && <NotRecorded what="MCP servers and tools" />}
       {mcp.tools.length > 0 && (
         <div className="at-exposure-scroll">
           <table className="at-table">
@@ -344,6 +372,10 @@ function McpCard({ mcp, onPick }: { mcp: Exposure["mcp"]; onPick: (row: Picked) 
       )}
       <p className="at-note">
         Claude Code names an MCP call's server and tool only when tool details are on; without them its calls show under Server not reported. Codex and Gemini CLI always name the server.
+        {byServer.has(null) &&
+          (mcp.recordedFrom === null
+            ? " Calls stored before servers were recorded also show under Server not reported."
+            : ` Calls stored before servers were first recorded here, at ${when(mcp.recordedFrom)}, also show under Server not reported.`)}
       </p>
     </Card>
   );

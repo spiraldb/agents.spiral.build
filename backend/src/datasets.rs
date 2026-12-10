@@ -84,13 +84,18 @@ const MAX_NAME: usize = 48;
 const MAX_VALUE: usize = 256;
 const NS_PER_MS: i64 = 1_000_000;
 
-/// The `events` columns a dataset leaves out: the replay's bookkeeping, and `root_session_id`,
-/// which is the row's own `session_id`.
-const EVENT_COLUMNS_LEFT_OUT: [&str; 4] = [
+/// The `events` columns a dataset leaves out: the replay's bookkeeping, `root_session_id`, which
+/// is the row's own `session_id`, and what ingest reads out of a tool call's input and attributes,
+/// which the dataset's events carry.
+const EVENT_COLUMNS_LEFT_OUT: [&str; 8] = [
     "root_session_id",
     "batch_seq",
     "replay_pass",
     "source_session_id",
+    "command",
+    "program",
+    "mcp_server",
+    "mcp_tool",
 ];
 /// The `transcript` columns a message leaves out: its session is the row's, and its agent is in
 /// the session's events.
