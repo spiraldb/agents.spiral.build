@@ -116,9 +116,9 @@ keep in step. The routes, under `/api/projects/{project}`, are:
 - `GET /calls`: the newest rows behind one of the Usage page's figures, without their text: LLM
   calls, tool calls, prompts, errors or failed model requests (`type`), of one agent, model, tool,
   person or repository when the query names one;
-- `GET /fleet`: the prompts, responses, model requests and tool results of the range's 30 most
+- `GET /fleet`: the prompts, responses, model requests and tool results of the range's 15 most
   recently active conversations, with their titles and no other text, for the timeline above the
-  session list. It returns at most 20,000 rows, the newest.
+  session list. It returns at most 10,000 rows, the newest, the most a ScanDAL top-k keeps.
 
 Every read is bounded by `observed_time`: the table is sorted by session and every fold's file
 holds most live sessions, so the time bound is what skips older files.

@@ -27,13 +27,13 @@ use crate::reads::{expression, json_columns, read_table};
 use crate::selection::{Selection, any_of};
 use crate::server::{ApiError, AppState};
 
-/// Conversations the timeline draws, most recently active first.
-const CONVERSATIONS: usize = 30;
-/// The most rows a read returns, newest first. A replayed conversation has at most 800 rows, about
-/// two thirds of them of the kinds read here, so 30 fit within 16,000; the rest is room for longer
-/// sessions of connected agents. At roughly 130 bytes a row as JSON columns, the answer stays near
-/// 2.5 MB. A range that holds more loses its oldest rows first and says so.
-const MOST_ROWS: u32 = 20_000;
+/// Conversations the timeline draws, most recently active first. A replayed conversation has at
+/// most 800 rows, about two thirds of them of the kinds read here, so 15 fit within `MOST_ROWS`.
+const CONVERSATIONS: usize = 15;
+/// The most rows a read returns, newest first: the most a ScanDAL top-k keeps. At roughly 130
+/// bytes a row as JSON columns, the answer stays near 1.3 MB. A range that holds more loses its
+/// oldest rows first and says so.
+const MOST_ROWS: u32 = 10_000;
 /// The kinds that mark what a session was doing: a prompt and the response before it bound a wait
 /// for the user, model requests and tool results carry how long they took.
 const KINDS: [&str; 4] = [PROMPT, RESPONSE, API_REQUEST, TOOL_RESULT];
