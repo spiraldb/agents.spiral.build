@@ -85,8 +85,8 @@ export interface ChartLegend {
 
 /**
  * A chart of one measure per bucket: its name, the range's total beside it, and one bar or line
- * per series. With a `legend`, the chart draws its key below the plot, where each entry opens
- * its series.
+ * per series. With a `legend`, the chart draws its key below the plot, and each entry and each
+ * of the series' marks opens it.
  */
 export function ChartCard({ title, figure, actions, buckets, series, stacked = false, mark = "bar", unit = "number", note, legend, className }: {
   title: string;
@@ -119,7 +119,15 @@ export function ChartCard({ title, figure, actions, buckets, series, stacked = f
       ) : (
         <>
           <div className="at-chart-plot">
-            <BucketView label={title} series={drawn} scale="time" mark={mark} stacked={stacked} legend={!legend && series.length > 1} />
+            <BucketView
+              label={title}
+              series={drawn}
+              scale="time"
+              mark={mark}
+              stacked={stacked}
+              legend={!legend && series.length > 1}
+              onSelectBucket={legend && ((name) => legend.onPick(name)?.())}
+            />
           </div>
           {legend && <Legend series={series} legend={legend} />}
         </>
