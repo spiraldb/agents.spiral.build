@@ -1,3 +1,4 @@
+import { Skeleton } from "@spiraldb/react/controls";
 import { useMemo, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 
@@ -7,7 +8,7 @@ import { useNow } from "../data/now.ts";
 import type { TimeRange } from "../data/selection.ts";
 import { agentName, ago, compact, harnessKey } from "../format.ts";
 import { conversationPath, type ConversationLinkState } from "./ConversationTable.tsx";
-import { LoadState } from "./Dashboard.tsx";
+import { LoadState, staleClass } from "./Dashboard.tsx";
 
 /** How many ticks the axis aims for. */
 const TICKS = 6;
@@ -26,12 +27,13 @@ export function FleetTimeline({ selection, search }: {
   search: string;
 }) {
   const url = fleetUrl(selection.query);
-  const loaded = useLoad(url, () => loadFleet(url));
+  const loaded = useLoad(url, () => loadFleet(url), { keepPrevious: true });
   const fleet = loaded.status === "ready" ? loaded.value : undefined;
   const shown = useMemo(() => (fleet ? fleetRows(fleet) : undefined), [fleet]);
   const navigate = useNavigate();
   const now = useNow(5_000);
   if (loaded.status === "error") return <LoadState loaded={loaded} what="the fleet's activity" />;
+  if (loaded.status === "loading") return <FleetSkeleton />;
   if (!fleet || !shown || shown.rows.length === 0) return null;
 
   const { fromMs, toMs } = selection.range;
@@ -54,7 +56,7 @@ export function FleetTimeline({ selection, search }: {
   };
 
   return (
-    <section className="at-fleet" aria-label="Sessions over time">
+    <section className={["at-fleet", staleClass(loaded)].filter(Boolean).join(" ")} aria-label="Sessions over time">
       <header className="at-fleet-header">
         <h2 className="at-fleet-title">
           {notDrawn === 0 ? `${sessions(drawn)} active` : `The ${compact(drawn)} most recently active ${drawn === 1 ? "session" : "sessions"}`}
@@ -108,6 +110,29 @@ export function FleetTimeline({ selection, search }: {
         </p>
       )}
       {fleet.isTruncated && <p className="at-note">The range holds more activity than one read returns; its earliest is not drawn.</p>}
+    </section>
+  );
+}
+
+/** Rows the placeholder draws while the fleet is read. */
+const SKELETON_ROWS = 8;
+
+/** The timeline while it is read: its title, legend and rows as placeholders. */
+function FleetSkeleton() {
+  return (
+    <section className="at-fleet" aria-busy="true" aria-label="Reading sessions over time">
+      <header className="at-fleet-header">
+        <Skeleton width="320px" />
+      </header>
+      <div className="at-timeline" aria-hidden="true">
+        {Array.from({ length: SKELETON_ROWS }, (_, i) => (
+          <div key={i} className="at-tl-row at-fleet-row">
+            <span className="at-tl-label"><Skeleton width={`${55 + ((i * 23) % 40)}%`} /></span>
+            <span className="at-tl-track"><Skeleton className="at-fleet-skeleton-bar" style={{ marginLeft: `${(i * 37) % 45}%`, width: `${30 + ((i * 29) % 50)}%` }} /></span>
+            <span className="at-tl-meta"><Skeleton width="48px" /></span>
+          </div>
+        ))}
+      </div>
     </section>
   );
 }

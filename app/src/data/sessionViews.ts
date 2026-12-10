@@ -27,57 +27,130 @@ export function toolCallsOf(events: readonly ConversationEvent[]): ToolCall[] {
   return calls;
 }
 
-// ---------- Context curve ----------
+// ---------- Session over time ----------
 
-/** A model request's context: the input it sent, and how much of that was read from the cache. */
-export interface ContextPoint {
-  /** The input it sent: new input and the input read from or written to the cache. */
-  tokens: number;
+/** A model request on the session's clock. */
+export interface Request {
+  /** When it began and returned; without a duration it is a point at its return. */
+  start: number;
+  end: number;
+  model?: string;
+  input: number;
+  output: number;
   cacheRead: number;
+  cacheWrite: number;
+  /** What the band plots: the context sent, or in tokens mode its input and output. */
+  value: number;
   /** Whether the context fell sharply from the request before, as it does when the agent compacts. */
   isCompacted: boolean;
 }
 
-export interface ContextCurve {
-  /** The model the curve follows, when the agent names one. */
-  model?: string;
-  points: ContextPoint[];
+/** A tool call on the session's clock, with the call before it in its own session. */
+export interface LaneCall extends ToolCall {
+  start: number;
+  end: number;
+  /** The label of the call before it in its session, which the transition into it starts from. */
+  previous?: string;
+  /** What it was called on: a file path, a command or a pattern, from its input. */
+  argument?: string;
+}
+
+export interface SessionOverTime {
+  /** `context` plots the input each request sent with its cached share; agents that report no
+   * cache tokens get `tokens`, each request's input and output, since their input alone is only
+   * the new part of the context. */
+  mode: "context" | "tokens";
+  requests: Request[];
   peak: number;
   compactions: number;
-  hasCache: boolean;
+  calls: LaneCall[];
+  /** The tools most called, by name, which take the chart palette; the rest are neutral. */
+  colored: string[];
 }
 
 /** A fall in context larger than this share of the request before marks a compaction. */
 const COMPACTION_DROP = 0.4;
-/** Fewer model requests with usage than this draw no curve. */
-const MIN_REQUESTS = 3;
+/** Tools that take a palette colour; the palette has six. */
+const TOOLS_COLORED = 6;
 
 /**
- * The context each model request of one session sent to its main model, in order. Only one
- * session's requests form a curve: a subagent's start from a context of their own. Requests to
- * another model, such as a small model's side requests, carry a context of their own too.
+ * A session's model requests and the tool calls of it and its subagents, on one clock. The
+ * requests are the top-level session's: a subagent's start from a context of their own, and so do
+ * a small model's side requests, so context mode follows the session's main model.
  */
-export function contextCurve(events: readonly ConversationEvent[]): ContextCurve | undefined {
-  const sent = (e: ConversationEvent) => (e.inputTokens ?? 0) + (e.cacheReadTokens ?? 0) + (e.cacheWriteTokens ?? 0);
-  const requests = events.filter((e) => e.kind !== "session" && sent(e) > 0);
+export function sessionOverTime(sessions: readonly ConversationSession[]): SessionOverTime | undefined {
+  const top = sessions[0];
+  if (!top) return undefined;
+  const withUsage = top.events.filter((e) => e.kind !== "session" && (e.inputTokens ?? 0) + (e.outputTokens ?? 0) + (e.cacheReadTokens ?? 0) + (e.cacheWriteTokens ?? 0) > 0);
+  const mode = withUsage.some((e) => (e.cacheReadTokens ?? 0) + (e.cacheWriteTokens ?? 0) > 0) ? "context" : "tokens";
   const byModel = new Map<string | undefined, number>();
-  for (const e of requests) byModel.set(e.model, (byModel.get(e.model) ?? 0) + 1);
-  const model = [...byModel].sort((a, b) => b[1] - a[1])[0]?.[0];
-  const points: ContextPoint[] = [];
-  for (const e of requests) {
-    if (e.model !== model) continue;
-    const tokens = sent(e);
-    const previous = points[points.length - 1]?.tokens;
-    points.push({ tokens, cacheRead: e.cacheReadTokens ?? 0, isCompacted: previous !== undefined && tokens < previous * (1 - COMPACTION_DROP) });
+  for (const e of withUsage) byModel.set(e.model, (byModel.get(e.model) ?? 0) + 1);
+  const main = [...byModel].sort((a, b) => b[1] - a[1])[0]?.[0];
+  const requests: Request[] = [];
+  for (const e of withUsage) {
+    if (mode === "context" && e.model !== main) continue;
+    const at = e.at ?? e.observedAt;
+    const [input, output, cacheRead, cacheWrite] = [e.inputTokens ?? 0, e.outputTokens ?? 0, e.cacheReadTokens ?? 0, e.cacheWriteTokens ?? 0];
+    const value = mode === "context" ? input + cacheRead + cacheWrite : input + output;
+    const previous = requests[requests.length - 1]?.value;
+    requests.push({ start: at - (e.durationMs ?? 0), end: at, model: e.model, input, output, cacheRead, cacheWrite, value, isCompacted: mode === "context" && previous !== undefined && value < previous * (1 - COMPACTION_DROP) });
   }
-  if (points.length < MIN_REQUESTS) return undefined;
+
+  const calls: LaneCall[] = [];
+  for (const session of sessions) {
+    const results = new Map(session.events.filter((e) => e.kind === "tool_result" && e.toolCallId).map((e) => [e.toolCallId!, e]));
+    let previous: string | undefined;
+    for (const call of toolCallsOf(session.events)) {
+      const e = call.event;
+      const result = e.kind === "tool_call" && e.toolCallId ? results.get(e.toolCallId) : e;
+      const start = e.kind === "tool_call" ? (e.at ?? e.observedAt) : (e.at ?? e.observedAt) - (e.durationMs ?? 0);
+      const end = result ? (result.at ?? result.observedAt) : start;
+      calls.push({ ...call, start, end: Math.max(start, end), previous, argument: keyArgument(e.toolInput ?? result?.toolInput) ?? call.filePath });
+      previous = toolLabel(call);
+    }
+  }
+  calls.sort((a, b) => a.start - b.start);
+  if (requests.length === 0 && calls.length === 0) return undefined;
+
+  const uses = new Map<string, number>();
+  for (const c of calls) uses.set(c.name, (uses.get(c.name) ?? 0) + 1);
+  const colored = [...uses].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, TOOLS_COLORED).map(([name]) => name);
   return {
-    model,
-    points,
-    peak: Math.max(...points.map((p) => p.tokens)),
-    compactions: points.filter((p) => p.isCompacted).length,
-    hasCache: points.some((p) => p.cacheRead > 0),
+    mode,
+    requests,
+    peak: Math.max(0, ...requests.map((r) => r.value)),
+    compactions: requests.filter((r) => r.isCompacted).length,
+    calls,
+    colored,
   };
+}
+
+/** Input keys that name what a tool works on, in the order they are preferred. */
+const ARGUMENT_KEYS = ["file_path", "notebook_path", "path", "absolute_path", "command", "cmd", "pattern", "url", "query", "description", "prompt"];
+
+/** What a tool call works on, from its JSON input: a path, a command or a pattern. */
+export function keyArgument(input: string | undefined): string | undefined {
+  if (!input) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(input);
+  } catch {
+    return oneLine(input);
+  }
+  if (!parsed || typeof parsed !== "object") return oneLine(String(parsed));
+  // Some exports wrap the input as `{"content": ...}`.
+  const object = (parsed as Record<string, unknown>).content && typeof (parsed as Record<string, unknown>).content === "object" ? ((parsed as Record<string, unknown>).content as Record<string, unknown>) : (parsed as Record<string, unknown>);
+  for (const key of ARGUMENT_KEYS) {
+    const value = object[key];
+    if (typeof value === "string" && value.trim()) return oneLine(value);
+    if (Array.isArray(value) && value.length) return oneLine(value.map(String).join(" "));
+  }
+  return undefined;
+}
+
+function oneLine(text: string): string | undefined {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line || undefined;
 }
 
 // ---------- Tool transitions ----------
@@ -100,6 +173,8 @@ export interface Transitions {
   total: number;
   /** The most common transition after a failed call, else the most common of all. */
   finding: { from: string; to: string; count: number; isAfterFailure: boolean };
+  /** The matrix's name for a tool label: the label itself, or "Other". */
+  fold: (label: string) => string;
 }
 
 /**
@@ -145,7 +220,8 @@ export function toolTransitions(sessions: readonly ConversationSession[]): Trans
       total += count;
     }
   }
-  return { tools, counts, max: Math.max(...counts.flat()), total, finding: finding! };
+  const fold = (label: string) => (named.has(label) ? label : OTHER_TOOL);
+  return { tools, counts, max: Math.max(...counts.flat()), total, finding: finding!, fold };
 }
 
 // ---------- Files touched ----------
