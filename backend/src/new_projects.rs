@@ -1,6 +1,6 @@
 //! New Projects from Agents. An Application cannot create a Project itself, so Agents proposes a
 //! Spiral Action that creates one with managed Workers; the viewer approves it in Studio, with
-//! their own authority, and Studio sends them back to the Connect page, where the backend
+//! their own authority, and Studio sends them back to the Setup page, where the backend
 //! connects the new Project. The installation reaches it because it reaches every Project of
 //! the Organization, which Spiral requires of this step.
 
@@ -47,7 +47,7 @@ pub async fn propose(
         .config
         .origin
         .starts_with("https://")
-        .then(|| format!("{}/connect", state.config.origin));
+        .then(|| format!("{}/setup", state.config.origin));
     let request = CreateActionRequest {
         steps: vec![ProposedActionStep {
             id: CREATE_PROJECT.to_owned(),

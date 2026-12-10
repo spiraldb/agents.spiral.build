@@ -1,6 +1,6 @@
 //! Agents' OpenTelemetry export into a tenant Project, and the page that connects them.
 //!
-//! A Project's owner connects it on the Connect page: the backend creates the Project's `events`
+//! A Project's owner connects it on the Setup page: the backend creates the Project's `events`
 //! as its installation and issues ingest keys. An agent's OTLP exporter sends log records to
 //! `/v1/logs` with a key; the key alone names the Project, and lets the bearer only append to it.
 //! Spiral credentials expire within a quarter of an hour, and some agents can only send a fixed

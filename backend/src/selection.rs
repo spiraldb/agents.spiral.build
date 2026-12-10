@@ -1,4 +1,4 @@
-//! What the Overview, Conversations, Models, Tools and Calls pages read: the rows of `events`
+//! What the Sessions and Usage pages read: the rows of `events`
 //! observed in a time range, of one agent when the page picks one, and how those reads count.
 //!
 //! Every read is bounded by `observed_time`. The table is sorted by session and every fold's file

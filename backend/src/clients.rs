@@ -1,5 +1,5 @@
 //! The replay's sessions as the agents' own OpenTelemetry exporters: each pool session becomes the
-//! OTLP log exports its agent sends to `/v1/logs`, with the switches the Connect page turns on.
+//! OTLP log exports its agent sends to `/v1/logs`, with the switches the Setup page turns on.
 //!
 //! - Claude Code, with `OTEL_LOG_USER_PROMPTS` and `OTEL_LOG_TOOL_DETAILS`, exports `user_prompt`,
 //!   `assistant_response`, an `api_request` with each model request's usage, and a `tool_result`
