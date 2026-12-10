@@ -117,6 +117,8 @@ export interface ConversationEvent extends TraceEvent {
   costUsd?: number;
   user?: string;
   repo?: string;
+  /** The file a tool call's input names, where the agent reports tool input. */
+  filePath?: string;
 }
 
 export interface Conversation {
@@ -162,6 +164,7 @@ export async function loadConversation(id: string, url: string): Promise<Convers
       costUsd: num(r.cost_usd),
       user: str(r.user_id),
       repo: str(r.repo),
+      filePath: str(r.file_path),
     }),
   );
   // Rows of one export share their arrival, so the agent's time orders them, then its sequence.

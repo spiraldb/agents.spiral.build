@@ -1,12 +1,13 @@
 import { Page } from "@spiraldb/appkit";
-import { Button, CopyButton, Tabs } from "@spiraldb/react/controls";
+import { Button, CopyButton, Skeleton, Tabs } from "@spiraldb/react/controls";
 import { useMemo } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { callOf, type CallRef, type ConversationLinkState } from "../components/ConversationTable.tsx";
 import { LoadState, ReadTime } from "../components/Dashboard.tsx";
 import { OutcomeCard } from "../components/Outcome.tsx";
-import { ListSkeleton } from "../components/Skeletons.tsx";
+import { SessionSkeleton } from "../components/SessionSkeleton.tsx";
+import { SessionViews } from "../components/SessionViews.tsx";
 import { Timeline } from "../components/Timeline.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
@@ -49,12 +50,12 @@ export function ConversationPage() {
   return (
     <Page
       layout="workspace"
-      title={clipTitle(title)}
+      title={loaded.status === "loading" && !link.title ? <Skeleton width="min(480px, 60%)" /> : clipTitle(title)}
       back={{ label: "Sessions", onClick: () => navigate(`/sessions${link.back ?? ""}`) }}
       actions={conversation && <CopyButton label="Copy the transcript as Markdown" value={transcriptMarkdown(title, sessionsOf(conversation)[0]?.events ?? [])} />}
     >
       <LoadState loaded={loaded} what="the session" />
-      {loaded.status === "loading" && <ListSkeleton rows={6} />}
+      {loaded.status === "loading" && <SessionSkeleton />}
       {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
       <ReadTime loaded={loaded} />
     </Page>
@@ -108,6 +109,7 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
           <Button variant="ghost" size="sm" onClick={readEarlier}>Read a day earlier</Button>
         </p>
       )}
+      <SessionViews sessions={sessions} />
       {conversation.outcome && <OutcomeCard outcome={conversation.outcome} />}
       <Tabs.Root value={view} onValueChange={onView}>
         <Tabs.List aria-label="Session views">
