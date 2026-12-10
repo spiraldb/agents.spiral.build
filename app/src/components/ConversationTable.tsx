@@ -3,8 +3,7 @@ import { useNavigate } from "react-router-dom";
 import type { CallType } from "../data/calls.ts";
 import { useNow } from "../data/now.ts";
 import { conversationTitle, lasted, type ConversationSummary } from "../data/conversations.ts";
-import { shortId } from "../pages/CallsPage.tsx";
-import { agentName, ago, compact, duration, harnessKey, usd } from "../format.ts";
+import { agentName, ago, compact, duration, harnessKey, shortId, usd } from "../format.ts";
 
 /** Tools a row names, most called first. */
 const TOOLS_SHOWN = 2;
@@ -19,7 +18,7 @@ export interface CallRef {
  * in the range arrived. A `call` opens the page's timeline on that call. */
 export function conversationPath(c: Pick<ConversationSummary, "id" | "firstSeen" | "startedAt">, call?: CallRef): string {
   const since = Math.min(c.firstSeen, c.startedAt ?? c.firstSeen);
-  const path = `/conversations/${encodeURIComponent(c.id)}?since=${Math.floor(since)}`;
+  const path = `/sessions/${encodeURIComponent(c.id)}?since=${Math.floor(since)}`;
   return call ? `${path}&call=${call.kind}:${call.at}` : path;
 }
 
@@ -54,7 +53,7 @@ export function ConversationTable({ conversations, search, emptyText }: {
       <table className="at-table at-conversations">
         <thead>
           <tr>
-            <th>Conversation</th>
+            <th>Session</th>
             <th>Agent</th>
             <th>Tools</th>
             <th className="is-num">Last activity</th>
@@ -98,7 +97,7 @@ export function ConversationTable({ conversations, search, emptyText }: {
           {conversations.length === 0 && (
             <tr>
               <td className="at-table-empty" colSpan={withCost ? 10 : 9}>
-                <strong>No conversations.</strong>
+                <strong>No sessions.</strong>
                 {emptyText ?? "Pick a longer range, or another agent."}
               </td>
             </tr>
@@ -113,5 +112,5 @@ export function ConversationTable({ conversations, search, emptyText }: {
 function ConversationName({ conversation: c }: { conversation: ConversationSummary }) {
   const title = conversationTitle(c);
   if (title) return <span className="at-title-text" title={title}>{title}</span>;
-  return <span className="at-title-text at-muted" title="No prompt or title in this range">Conversation {shortId(c.id)}</span>;
+  return <span className="at-title-text at-muted" title="No prompt or title in this range">Session {shortId(c.id)}</span>;
 }

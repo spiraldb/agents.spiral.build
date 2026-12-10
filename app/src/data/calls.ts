@@ -2,11 +2,13 @@ import { api } from "../spiral/session.ts";
 import { num, rowsOf, str } from "./load.ts";
 import { projectApi } from "./projects.ts";
 
-/** An LLM request or a tool's result, as `/calls` sends it. */
+/** A row behind a figure, as `/calls` sends it: an LLM request, a tool's result, a prompt or a
+ * failed model request. */
 export interface Call {
   observedAt: number;
   at?: number;
   durationMs?: number;
+  kind?: string;
   agent?: string;
   sessionId?: string;
   conversationId?: string;
@@ -20,14 +22,20 @@ export interface Call {
   costUsd?: number;
 }
 
+/** The calls a conversation's timeline can open. */
 export type CallType = "llm" | "tool";
 
-export function callsUrl(query: URLSearchParams, type: CallType, filters: { model?: string; tool?: string; failed?: boolean } = {}): string {
+/** What `/calls` lists: LLM calls, tool calls, prompts, errors (failed tool calls and failed model
+ * requests) or failed model requests alone. */
+export type CallsOf = CallType | "prompt" | "error" | "api_error";
+
+/** Columns `/calls` filters on one value of: `agent`, `model`, `tool`, `user` or `repo`. */
+export type CallFilter = Partial<Record<"agent" | "model" | "tool" | "user" | "repo", string>>;
+
+export function callsUrl(query: URLSearchParams, of: CallsOf, filter: CallFilter = {}): string {
   const params = new URLSearchParams(query);
-  params.set("type", type);
-  if (filters.model) params.set("model", filters.model);
-  if (filters.tool) params.set("tool", filters.tool);
-  if (filters.failed) params.set("failed", "true");
+  params.set("type", of);
+  for (const [name, value] of Object.entries(filter)) if (value) params.set(name, value);
   return projectApi(`/calls?${params}`);
 }
 
@@ -37,6 +45,7 @@ export async function loadCalls(url: string): Promise<Call[]> {
     observedAt: num(c.observed_time) ?? 0,
     at: num(c.event_time),
     durationMs: num(c.duration_ms),
+    kind: str(c.kind),
     agent: str(c.agent),
     sessionId: str(c.session_id),
     conversationId: str(c.root_session_id),

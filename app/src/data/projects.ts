@@ -6,6 +6,8 @@ import { api } from "../spiral/session.ts";
 export interface ProjectChoice {
   id: string;
   isDemo: boolean;
+  /** When the Project's keys last delivered an export, in milliseconds; undefined if never. */
+  lastExportAt?: number;
 }
 
 /** Which of the Organization's Projects Agents reaches, and where the Organization changes that. */
@@ -18,15 +20,18 @@ export interface ProjectAccess {
 
 export interface ProjectsState {
   status: "loading" | "ready" | "error";
+  /** The viewer's own Projects, then the demo. */
   projects: ProjectChoice[];
   current?: ProjectChoice;
+  /** Whether the viewer picked `current` themselves, rather than it being the default. */
+  isPicked: boolean;
   access?: ProjectAccess;
   error?: string;
 }
 
 const STORAGE_KEY = "agents.project";
 
-let state: ProjectsState = { status: "loading", projects: [] };
+let state: ProjectsState = { status: "loading", projects: [], isPicked: false };
 const listeners = new Set<() => void>();
 
 function publish(next: ProjectsState) {
@@ -44,14 +49,16 @@ function saved(): string | undefined {
 
 /**
  * Reads the Projects the viewer can pick. Keeps the current choice while it is still listed,
- * else the one picked last, else the demo.
+ * else the one picked last, else the viewer's first own Project, else the demo.
  */
 export async function loadProjects(): Promise<void> {
   try {
-    const got = await api<{ projects: ProjectChoice[]; access: ProjectAccess }>("/api/projects");
-    const find = (id: string | undefined) => got.projects.find((p) => p.id === id);
-    const current = find(state.current?.id) ?? find(saved()) ?? got.projects.find((p) => p.isDemo) ?? got.projects[0];
-    publish({ status: "ready", projects: got.projects, current, access: got.access });
+    const got = await api<{ projects: (ProjectChoice & { lastExportAt: number | null })[]; access: ProjectAccess }>("/api/projects");
+    const projects = got.projects.map((p): ProjectChoice => ({ id: p.id, isDemo: p.isDemo, lastExportAt: p.lastExportAt ?? undefined }));
+    const find = (id: string | undefined) => projects.find((p) => p.id === id);
+    const picked = find(saved());
+    const current = find(state.current?.id) ?? picked ?? projects.find((p) => !p.isDemo) ?? projects[0];
+    publish({ status: "ready", projects, current, isPicked: current !== undefined && current === picked, access: got.access });
   } catch (e) {
     publish({ ...state, status: "error", error: e instanceof Error ? e.message : String(e) });
   }
@@ -65,10 +72,10 @@ export function selectProject(id: string): void {
   } catch {
     // The choice lasts for this page only.
   }
-  publish({ ...state, current });
+  publish({ ...state, current, isPicked: true });
 }
 
-/** `path` in the current Project's API: `/live` becomes `/api/projects/<project>/live`. */
+/** `path` in the current Project's API: `/activity` becomes `/api/projects/<project>/activity`. */
 export function projectApi(path: string): string {
   const id = state.current?.id;
   if (!id) throw new Error("No project is selected.");
@@ -94,5 +101,11 @@ export function useProjects(): ProjectsState {
 
 /** How the dropdown names a Project. */
 export function projectName(project: ProjectChoice): string {
-  return project.isDemo ? "Demo: replayed SWE-chat agents" : project.id;
+  return project.isDemo ? "Sample data" : project.id;
+}
+
+/** Where `/` takes the viewer: the sessions of a Project that has had events, else its setup.
+ * The demo always has sessions. */
+export function homePath(project: ProjectChoice): string {
+  return project.isDemo || project.lastExportAt !== undefined ? "/sessions" : "/setup";
 }

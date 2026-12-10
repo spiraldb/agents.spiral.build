@@ -26,6 +26,42 @@ as a fleet of agents exporting their logs to the app, exactly as connected agent
  /v1/logs ──ingest, per Project──▶ segments ──fold Task──▶ events ──scans──▶ the pages
 ```
 
+## The pages
+
+The app has three pages, each for the Project picked in the top bar:
+
+- **Sessions** (`/sessions`): the sessions with events in the range, a page at a time, in the
+  order the reader picks. A session is a top-level agent session and the subagents it started.
+  `/sessions/:id` shows one: its facts and outcome, its transcript, and its runs on a timeline;
+  `?call=llm:<ms>` or `?call=tool:<ms>` opens the timeline on that call.
+- **Usage** (`/usage`): the range's totals (agent runs, LLM calls, tokens, tool calls, errors, and
+  cost when agents report it). Each total picks the one chart below them, which the reader breaks
+  down by agent, model, tool, person or repository, and tokens also by type. Each entry of the
+  chart's key opens a side panel with the newest rows behind it, each linked to its session, and,
+  for a model or a tool, its figures in the range.
+- **Setup** (`/setup`): creates the Project's tables when the viewer arrives (for a Project they
+  picked; a default selection waits for a click), lists its keys and makes new ones, shows each
+  agent's settings with the key filled in once one is made, and the newest session once the
+  agent's exports arrive. For the sample data it offers the viewer's Projects instead, how to let
+  Agents reach every Project, and a new Project.
+
+`/` opens Sessions when the Project has had events and Setup otherwise; the projects list says
+when each Project's keys last delivered an export, so knowing costs no scan. Sample data always
+opens on Sessions. The Project menu lists the viewer's Projects first and the sample data last;
+it starts on the Project picked last, else the viewer's first own Project, else the sample data.
+Earlier addresses redirect with their query: `/overview`, `/models`, `/tools` and `/calls` to
+`/usage`, `/conversations[/:id]` to `/sessions[/:id]`, and `/connect` to `/setup`. Spiral's
+administrators also find the load generator under Admin.
+
+**Who sees what.** Viewers sign in with their Spiral account. A Project of theirs is read with
+their own credential, so Spiral's permissions decide what they can read there; the app holds no
+access rules of its own. The sample data is read by the app itself, for anyone signed in whose
+Organization has installed it.
+
+**At scale.** The sample data replays thousands of real coding sessions from SWE-chat at once,
+as Claude Code and Codex sending their logs to this app the way a viewer's agents do once set
+up. The load generator shows how many sessions run and how many log records arrive each second.
+
 ## The backend
 
 The backend is a Rust crate on the [Spiral Rust SDK](https://crates.io/crates/spiral-sdk), like
@@ -69,12 +105,16 @@ Every page is a query run when the page opens: there are no rollup tables or in-
 keep in step. The routes, under `/api/projects/{project}`, are:
 
 - `GET /activity`: one aggregate of the range's rows by time bucket, agent, kind, model, tool
-  and whether the tool failed, for the Overview, Models and Tools pages. Only the groups leave
-  ScanDAL;
+  and whether the tool failed, for the Usage page. Only the groups leave ScanDAL. With `by=user`
+  or `by=repo` it groups by the person or repository in place of model and tool, for those
+  breakdowns alone: in the default read they would multiply its groups by the people in each
+  bucket, and a range with many would truncate every total;
 - `GET /conversations`: the conversations (a top-level session and its subagents) with rows in
   the range, a page at a time, ranked first and then added up for the page alone;
 - `GET /conversations/{id}`: one conversation's rows, for its transcript and timeline;
-- `GET /calls`: the newest LLM calls or tool calls in the range, without their text.
+- `GET /calls`: the newest rows behind one of the Usage page's figures, without their text: LLM
+  calls, tool calls, prompts, errors or failed model requests (`type`), of one agent, model, tool,
+  person or repository when the query names one.
 
 Every read is bounded by `observed_time`: the table is sorted by session and every fold's file
 holds most live sessions, so the time bound is what skips older files.
@@ -122,7 +162,7 @@ The source is `recorded_events`: SWE-chat's observations in the order they arriv
   `pool_session` numbers the sessions.
 
 The replayer reads the pool once when it starts and turns each session into what its agent
-would export (`backend/src/clients.rs`), with the logging switches the Connect page turns on:
+would export (`backend/src/clients.rs`), with the logging switches the Setup page turns on:
 
 - **Claude Code** with `OTEL_LOG_USER_PROMPTS` and `OTEL_LOG_TOOL_DETAILS` exports
   `claude_code.user_prompt`, `assistant_response`, an `api_request` per model request, and a
@@ -172,12 +212,12 @@ Fold Tasks run on the Project's Worker pool; without one, ingested rows wait.
 ## Your own agents
 
 Besides the demo, a viewer can send their own agents' telemetry to a Spiral Project of theirs
-and pick it from the Project menu, which lists the demo and the viewer's Projects that the app's
-installation in their Organization reaches. Every page's route names its Project
+and pick it from the Project menu, which lists the viewer's Projects that the app's installation
+in their Organization reaches, then the demo (Sample data). Every page's route names its Project
 (`/api/projects/{project}/...`). Tenant Projects are read with the viewer's own credential;
 the shared demo is read with the server's installation and has the replay's controls.
 
-- **Connect.** On the Connect page, someone who may write to the Project has the backend create
+- **Set up.** On the Setup page, someone who may write to the Project has the backend create
   its `events` table, as the Application's
   installation in the viewer's Organization, and records the Project and its Organization
   (`tenants`): that installation writes the Project from then on. The backend finds each
@@ -189,19 +229,20 @@ the shared demo is read with the server's installation and has the replay's cont
   (protobuf or JSON, gzip or not) with the key in `x-agents-key` or as a bearer token. The key
   alone names the Project. `backend/src/otlp.rs` maps each agent's records to `events` rows
   and leaves out Codex's streamed progress; `/v1/metrics` and `/v1/traces` are accepted and
-  dropped. The Connect page shows each agent's settings with the Project's endpoint.
-- **Write.** The exports that reach a Project within half a second become one batch of `events`
-  (`ingest_batches` numbers them per Project), as described above. A Project needs a Worker pool
+  dropped. The Setup page shows each agent's settings with the Project's endpoint, and Claude
+  Code's managed settings for a whole team.
+- **Write.** The exports that reach a Project within half a second become one batch of `events`,
+  as described above. A Project needs a Worker pool
   to fold and maintain it.
 - **Grant.** The installation must reach the Project. When it reaches only the Projects an
-  Organization picked, the Connect page links to Spiral's page for the installation
+  Organization picked, the Setup page links to Spiral's page for the installation
   (`configurationUrl`), where an owner chooses every Project, including ones created later.
 - **New Project.** An Application cannot create a Project, so once the installation reaches
-  every Project, the Connect page's "Create a Project" has the backend propose a Spiral Action
+  every Project, the Setup page's "Create a Project" has the backend propose a Spiral Action
   (`createProject`, `backend/src/new_projects.rs`) as the installation. The viewer approves the
   new Project and its managed Workers in Studio, with their own permissions, and Studio sends them
-  back to `/connect?request_id=...`, where the backend reads the Action's outcome and connects
-  the Project.
+  back to `/setup?request_id=...` (`/connect` still redirects there), where the backend reads the
+  Action's outcome and connects the Project.
 
 ## Run it on a local stack
 
@@ -267,7 +308,7 @@ project. The scripts use the Python `spiral-sdk` 0.16.67 or later.
    ```
 
 5. Run the app and open http://127.0.0.1:3100. The dev server forwards `/api/`, `/oauth/` and
-   `/v1/` to the backend on 8081. Sign in, then start the replayer from the Overview.
+   `/v1/` to the backend on 8081. Sign in, then start the replayer from Admin › Load generator.
 
    ```bash
    cd app && npm install && npm run dev

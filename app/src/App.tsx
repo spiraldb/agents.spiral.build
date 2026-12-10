@@ -14,18 +14,14 @@ import {
 } from "@spiraldb/appkit";
 import { Button, Callout } from "@spiraldb/react/controls";
 import { useEffect } from "react";
-import { Link, Navigate, Route, Routes, useMatch, useNavigate } from "react-router-dom";
+import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useParams } from "react-router-dom";
 
-import { loadProjects, projectName, selectProject, useProjects } from "./data/projects.ts";
-import { ConnectPage } from "./pages/ConnectPage.tsx";
-import { BuiltOnSpiralPage } from "./pages/BuiltOnSpiralPage.tsx";
-import { CallsPage } from "./pages/CallsPage.tsx";
+import { homePath, loadProjects, projectName, selectProject, useProjects } from "./data/projects.ts";
 import { ConversationPage } from "./pages/ConversationPage.tsx";
 import { ConversationsPage } from "./pages/ConversationsPage.tsx";
 import { LoadGeneratorPage } from "./pages/LoadGeneratorPage.tsx";
-import { ModelsPage } from "./pages/ModelsPage.tsx";
-import { OverviewPage } from "./pages/OverviewPage.tsx";
-import { ToolsPage } from "./pages/ToolsPage.tsx";
+import { SetupPage } from "./pages/SetupPage.tsx";
+import { UsagePage } from "./pages/UsagePage.tsx";
 import { session, useSession, type SessionState } from "./spiral/session.ts";
 
 const PRODUCT = "Agents";
@@ -92,13 +88,9 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
       navigation={
         <>
           <NavList aria-label="Main">
-            <NavRow to="/overview" icon="chart-column">Overview</NavRow>
-            <NavRow to="/conversations" icon="list-ordered">Conversations</NavRow>
-            <NavRow to="/models" icon="compute">Models</NavRow>
-            <NavRow to="/tools" icon="queue">Tools</NavRow>
-            <NavRow to="/calls" icon="table">Calls</NavRow>
-            <NavRow to="/connect" icon="link">Connect an agent</NavRow>
-            <NavRow to="/built-on-spiral" icon="spiral-logo">Built on Spiral</NavRow>
+            <NavRow to="/sessions" icon="list-ordered">Sessions</NavRow>
+            <NavRow to="/usage" icon="chart-column">Usage</NavRow>
+            <NavRow to="/setup" icon="settings">Setup</NavRow>
           </NavList>
           {isAdmin && (
             <>
@@ -112,23 +104,38 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
       }
     >
       <Routes>
-        <Route path="/" element={<Navigate to="/overview" replace />} />
-        <Route path="/overview" element={<OverviewPage />} />
-        <Route path="/conversations" element={<ConversationsPage />} />
-        <Route path="/conversations/:id" element={<ConversationPage />} />
-        <Route path="/models" element={<ModelsPage />} />
-        <Route path="/tools" element={<ToolsPage />} />
-        <Route path="/calls" element={<CallsPage />} />
-        <Route path="/connect" element={<ConnectPage />} />
-        <Route path="/built-on-spiral" element={<BuiltOnSpiralPage />} />
+        <Route path="/" element={<Navigate to={homePath(current)} replace />} />
+        <Route path="/sessions" element={<ConversationsPage />} />
+        <Route path="/sessions/:id" element={<ConversationPage />} />
+        <Route path="/usage" element={<UsagePage />} />
+        <Route path="/setup" element={<SetupPage />} />
         {isAdmin && <Route path="/admin/load-generator" element={<LoadGeneratorPage />} />}
-        <Route path="*" element={<Navigate to="/overview" replace />} />
+        {/* Earlier pages' addresses, which links and bookmarks still hold, and where Studio returns
+            new-Project requests proposed with /connect as their return address. */}
+        {["/overview", "/models", "/tools", "/calls"].map((path) => (
+          <Route key={path} path={path} element={<MovedTo path="/usage" />} />
+        ))}
+        <Route path="/conversations" element={<MovedTo path="/sessions" />} />
+        <Route path="/conversations/:id" element={<MovedSession />} />
+        <Route path="/connect" element={<MovedTo path="/setup" />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
     </AppShell>
   );
 }
 
-/** The Project the pages show: the replayed demo or one of the viewer's own. */
+/** An earlier page's address: the page that took its place, with the same query. */
+function MovedTo({ path }: { path: string }) {
+  return <Navigate to={{ pathname: path, search: useLocation().search }} replace />;
+}
+
+/** An earlier session address, `/conversations/:id`, with its query, such as the call it opens. */
+function MovedSession() {
+  const { id = "" } = useParams();
+  return <MovedTo path={`/sessions/${encodeURIComponent(id)}`} />;
+}
+
+/** The Project the pages show: one of the viewer's own, or the replayed sample data. */
 function ProjectSwitcher() {
   const { projects, current } = useProjects();
   const navigate = useNavigate();
@@ -139,18 +146,18 @@ function ProjectSwitcher() {
       icon="project"
       name={projectName(current)}
       choicesLabel="Projects"
-      choices={projects.map((p) => ({ id: p.id, name: projectName(p), detail: p.isDemo ? "Read-only" : undefined }))}
+      choices={projects.map((p) => ({ id: p.id, name: projectName(p), detail: p.isDemo ? "Replayed sessions, read-only" : undefined }))}
       currentId={current.id}
       onSelect={(id) => {
         selectProject(id);
-        navigate("/overview");
+        navigate("/");
       }}
-      actions={[{ label: "Connect an agent…", icon: "link", onSelect: () => navigate("/connect") }]}
+      actions={[{ label: "Set up agents…", icon: "settings", onSelect: () => navigate("/setup") }]}
     />
   );
 }
 
-/** A sidebar item, current on its page and the pages under it, such as a conversation under Conversations. */
+/** A sidebar item, current on its page and the pages under it, such as a session under Sessions. */
 function NavRow({ to, icon, children }: { to: string; icon: IconName; children: string }) {
   const current = useMatch({ path: to, end: false }) !== null;
   return (

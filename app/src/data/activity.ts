@@ -4,7 +4,8 @@ import { num, rowsOf, str, useLoad } from "./load.ts";
 import { projectApi } from "./projects.ts";
 import { useSelection } from "./selection.ts";
 
-/** The rows of one bucket, agent, kind, model, tool and failure, added up. */
+/** The rows of one bucket, agent, kind, failure and breakdown, added up: model and tool by
+ * default, or the person or repository the read was asked for. */
 export interface ActivityGroup {
   bucket: number;
   agent?: string;
@@ -13,6 +14,10 @@ export interface ActivityGroup {
   /** For tool results only: every agent reports a tool once it returned. */
   tool?: string;
   failed?: boolean;
+  /** In a read by person: the person the agent reports. */
+  user?: string;
+  /** In a read by repository: the repository the agent reports. */
+  repo?: string;
   rows: number;
   /** Rows that report a model request's usage. */
   llmCalls: number;
@@ -37,8 +42,13 @@ export interface Activity {
   buckets: number[];
 }
 
-export function activityUrl(query: URLSearchParams): string {
-  return projectApi(`/activity?${query}`);
+/** What a read groups by besides bucket, agent, kind and failure: model and tool when undefined. */
+export type ActivityBy = "user" | "repo";
+
+export function activityUrl(query: URLSearchParams, by?: ActivityBy): string {
+  const params = new URLSearchParams(query);
+  if (by) params.set("by", by);
+  return projectApi(`/activity?${params}`);
 }
 
 export async function loadActivity(url: string, query: URLSearchParams): Promise<Activity> {
@@ -51,6 +61,8 @@ export async function loadActivity(url: string, query: URLSearchParams): Promise
       model: str(g.model),
       tool: str(g.tool_name),
       failed: typeof g.tool_failed === "boolean" ? g.tool_failed : undefined,
+      user: str(g.user_id),
+      repo: str(g.repo),
       rows: num(g.rows) ?? 0,
       llmCalls: num(g.llm_calls) ?? 0,
       inputTokens: num(g.input_tokens) ?? 0,
@@ -70,7 +82,7 @@ export async function loadActivity(url: string, query: URLSearchParams): Promise
   return { bucketMs: got.bucketMs, isTruncated: got.isTruncated, groups, buckets };
 }
 
-/** What the pages count, the same way on every page. */
+/** What the pages count, the same way on every page and in every read. */
 export const measures = {
   /** An agent run starts with a prompt, the user's or a subagent's. */
   agentRuns: (g: ActivityGroup) => (g.kind === "prompt" ? g.rows : 0),
@@ -78,7 +90,6 @@ export const measures = {
    * of the message the model returned. */
   llmCalls: (g: ActivityGroup) => g.llmCalls,
   /** A model's answer to the user. */
-  responses: (g: ActivityGroup) => (g.kind === "response" ? g.rows : 0),
   toolCalls: (g: ActivityGroup) => (g.kind === "tool_result" ? g.rows : 0),
   toolFailures: (g: ActivityGroup) => (g.kind === "tool_result" && g.failed ? g.rows : 0),
   /** Failed tools and failed model requests. */
@@ -131,14 +142,20 @@ const slots = new Map<string, Map<string, number>>([
 ]);
 
 /** The color of `name` among the names of `family`, such as models or tools: its slot's, or
- * undefined when every slot is taken by another name. */
-function slotColor(family: string, name: string): string | undefined {
+ * undefined when every slot is taken by another name. A name in `drawn`, the names one chart
+ * draws apart, may take the slot of a name that chart does not draw. */
+function slotColor(family: string, name: string, drawn?: ReadonlySet<string>): string | undefined {
   let names = slots.get(family);
   if (!names) slots.set(family, (names = new Map()));
   let slot = names.get(name);
   if (slot === undefined) {
     const used = new Set(names.values());
     slot = Array.from({ length: SLOTS }, (_, i) => i).find((i) => !used.has(i));
+    if (slot === undefined && drawn) {
+      const [other, freed] = [...names].find(([held]) => !drawn.has(held)) ?? [];
+      if (other !== undefined) names.delete(other);
+      slot = freed;
+    }
     if (slot === undefined) return undefined;
     names.set(name, slot);
   }
@@ -153,9 +170,9 @@ export function colorOf(family: string, name: string): string {
 
 /**
  * `measure` per bucket for each name that `nameOf` gives a group, the largest MOST_SERIES apart
- * and the rest under OTHER. A name keeps its color on every chart of its family, so one that
- * finds every color taken by other names adds up under OTHER too. Groups without a name are left
- * out.
+ * and the rest under OTHER. A name keeps its color on every chart of its family for as long as
+ * the charts draw it; one that a chart draws takes over the color of a name that chart does not.
+ * Groups without a name are left out.
  */
 export function seriesBy(
   activity: Activity,
@@ -175,10 +192,11 @@ export function seriesBy(
     values[i] += value;
   }
   const ranked = [...byName].map(([name, values]) => ({ name, values, total: values.reduce((a, b) => a + b, 0) })).sort((a, b) => b.total - a.total);
+  const drawn = new Set(ranked.slice(0, MOST_SERIES).map((r) => r.name));
   const kept: NamedSeries[] = [];
   const rest = new Array<number>(activity.buckets.length).fill(0);
   for (const r of ranked) {
-    const color = kept.length < MOST_SERIES ? slotColor(family, r.name) : undefined;
+    const color = drawn.has(r.name) ? slotColor(family, r.name, drawn) : undefined;
     if (color) kept.push({ ...r, color });
     else r.values.forEach((v, i) => (rest[i] += v));
   }
@@ -198,7 +216,7 @@ export function seriesOf(activity: Activity, name: string, measure: Measure, col
   return { name, values, total: values.reduce((a, b) => a + b, 0), color };
 }
 
-/** Totals per name that `nameOf` gives a group, for a table. */
+/** Totals per name that `nameOf` gives a group. */
 export function totalsBy<T>(
   groups: readonly ActivityGroup[],
   nameOf: (g: ActivityGroup) => string | undefined,
@@ -220,7 +238,7 @@ export function agentsIn(groups: readonly ActivityGroup[]): string[] {
   return [...rows].sort((a, b) => b[1] - a[1]).map(([agent]) => agent);
 }
 
-/** The URL's selection and its activity, read once per range and shared by the pages that chart it. */
+/** The URL's selection and its activity, read once per range and shared by the pages that use it. */
 export function useActivity() {
   const selection = useSelection();
   const url = activityUrl(selection.query);
@@ -228,7 +246,7 @@ export function useActivity() {
   return { selection, loaded, activity: loaded.status === "ready" ? loaded.value : undefined };
 }
 
-/** A group's model as the agent named it, the name the Calls page filters by. Claude Code's
+/** A group's model as the agent named it, the name the calls read filters by. Claude Code's
  * `<synthetic>` placeholder names none. */
 export const modelOf = (g: ActivityGroup) => (g.model && g.model !== "<synthetic>" ? g.model : undefined);
 /** A group's agent by its name. */
