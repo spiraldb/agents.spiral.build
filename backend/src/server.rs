@@ -33,6 +33,7 @@ use crate::log;
 use crate::new_projects;
 use crate::projects;
 use crate::role::ReplayerRole;
+use crate::transcripts;
 
 /// An HTTP error with the `detail` the app shows.
 #[derive(Debug)]
@@ -123,7 +124,10 @@ async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiErro
 async fn no_store(request: Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    // A route that names its own caching, such as an image addressed by its digest, keeps it.
+    if !headers.contains_key(CACHE_CONTROL) {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    }
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
 }
@@ -169,6 +173,14 @@ fn project_routes() -> Router<AppState> {
             "/conversations/{conversation_id}",
             get(conversations::conversation),
         )
+        .route(
+            "/conversations/{conversation_id}/transcript",
+            get(transcripts::transcript),
+        )
+        .route(
+            "/conversations/{conversation_id}/attachments/{digest}",
+            get(transcripts::attachment),
+        )
         .route("/calls", get(calls::calls))
         .route("/fleet", get(fleet::fleet))
         .route(
@@ -188,6 +200,11 @@ fn otlp_routes() -> Router<AppState> {
         .route("/v1/metrics", post(ingest::dropped))
         .route("/v1/traces", post(ingest::dropped))
         .layer(DefaultBodyLimit::max(OTLP_BODY_BYTES))
+        .merge(
+            Router::new()
+                .route("/v1/transcripts", post(transcripts::upload))
+                .layer(DefaultBodyLimit::max(transcripts::UPLOAD_BODY_BYTES)),
+        )
 }
 
 /// Resolves on SIGTERM or Ctrl-C.

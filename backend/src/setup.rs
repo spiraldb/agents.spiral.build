@@ -25,6 +25,7 @@ use crate::platform::{
     FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, automations, create_automation,
     delete_automation, fold_name, has_table, main_head, maintenance_name,
 };
+use crate::transcripts::{self, ATTACHMENTS, TRANSCRIPT};
 
 /// A session's rows sit together, so a scan for one session reads few zones of each file.
 const LIVE_ORDERING: [&str; 2] = ["session_id", "observed_time"];
@@ -199,17 +200,43 @@ async fn create_table_automations(
     Ok(())
 }
 
-/// Create a tenant Project's `events` where it is missing, as the installation: the OTLP
-/// receiver appends to it. An installation can create tables but not Automations, so the
-/// receiver's writers ask for folds as they ingest and the backend asks for maintenance itself
-/// (see `ingest`).
+/// Create a tenant Project's `events` and transcript tables where they are missing, as the
+/// installation: the OTLP receiver appends to `events`, the transcript receiver to the others.
+/// An installation can create tables but not Automations, so the receivers' writers ask for
+/// folds as they ingest and the backend asks for maintenance itself (see `ingest`).
 pub async fn ensure_tenant(client: &Client, project_id: &str) -> Result<()> {
-    if has_table(&main_head(client, project_id).await?, LIVE).await? {
-        return Ok(());
+    if !has_table(&main_head(client, project_id).await?, LIVE).await? {
+        let project = client.project(project_id)?;
+        create_empty(client, &project, project_id, LIVE, events::schema()).await?;
+        order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await?;
     }
+    ensure_transcripts(client, project_id).await
+}
+
+/// Create a tenant Project's `transcript` and `attachments` where they are missing. Both are
+/// sorted by session and look sessions up by a bloom filter, as `events` is.
+pub async fn ensure_transcripts(client: &Client, project_id: &str) -> Result<()> {
+    let head = main_head(client, project_id).await?;
     let project = client.project(project_id)?;
-    create_empty(client, &project, project_id, LIVE, events::schema()).await?;
-    order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
+    for (name, schema, ordering) in [
+        (
+            TRANSCRIPT,
+            transcripts::transcript_schema(),
+            &transcripts::TRANSCRIPT_ORDERING[..],
+        ),
+        (
+            ATTACHMENTS,
+            transcripts::attachments_schema(),
+            &transcripts::ATTACHMENTS_ORDERING[..],
+        ),
+    ] {
+        if has_table(&head, name).await? {
+            continue;
+        }
+        create_empty(client, &project, project_id, name, schema).await?;
+        order(client, project_id, name, ordering, Some(LIVE_LOOKUP)).await?;
+    }
+    Ok(())
 }
 
 /// Create the live table and its Automations where they are missing, after dropping them when

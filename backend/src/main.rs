@@ -33,6 +33,7 @@ mod server;
 mod setup;
 mod slices;
 mod subagents;
+mod transcripts;
 
 use std::process::ExitCode;
 

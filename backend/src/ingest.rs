@@ -54,8 +54,9 @@ use crate::platform::{BRANCH, LIVE, application, installation_in};
 use crate::projects::ProjectScope;
 use crate::reads::read_table;
 use crate::server::{ApiError, AppState};
-use crate::setup::ensure_tenant;
+use crate::setup::{ensure_tenant, ensure_transcripts};
 use crate::slices::{RECORD_BATCH_BYTES, record_batches};
+use crate::transcripts::{ATTACHMENTS, TRANSCRIPT};
 
 /// What a key's secret starts with, so secret scanners and people recognize it.
 const KEY_PREFIX: &str = "agt_";
@@ -96,6 +97,7 @@ pub struct Tenants {
     application: OnceCell<Application>,
     installations: Mutex<HashMap<String, Arc<AsyncMutex<Option<Lookup>>>>>,
     tables: Mutex<HashMap<String, Table>>,
+    transcripts: Mutex<HashMap<String, Table>>,
     writers: Mutex<HashMap<String, mpsc::Sender<Export>>>,
     keys: Mutex<HashMap<[u8; 32], KeyLookup>>,
 }
@@ -178,9 +180,36 @@ impl Tenants {
         Ok(table)
     }
 
+    /// `tenant`'s open `transcript`, whose handle keeps one ingest writer per Project. A Project
+    /// connected before transcripts existed gets its transcript tables here, on its first upload.
+    pub(crate) async fn transcript(&self, config: &Config, tenant: &Tenant) -> Result<Table> {
+        if let Some(table) = self.transcripts.lock().get(&tenant.project) {
+            return Ok(table.clone());
+        }
+        let project = self
+            .installation(config, &tenant.organization)
+            .await?
+            .project(&tenant.project)?;
+        let table = match project.table(BRANCH, TRANSCRIPT).await {
+            Ok(table) => table,
+            Err(_) => {
+                ensure_transcripts(project.client(), &tenant.project).await?;
+                project.table(BRANCH, TRANSCRIPT).await?
+            }
+        };
+        self.transcripts
+            .lock()
+            .insert(tenant.project.clone(), table.clone());
+        Ok(table)
+    }
+
     /// The connected Project of the key the request carries, as `x-agents-key` or as a bearer
     /// token. A lookup serves the same key's requests for `KEY_TTL`.
-    async fn keyed(&self, store: &Store, headers: &HeaderMap) -> Result<Tenant, ApiError> {
+    pub(crate) async fn keyed(
+        &self,
+        store: &Store,
+        headers: &HeaderMap,
+    ) -> Result<Tenant, ApiError> {
         let unauthorized = || {
             ApiError::new(
                 401,
@@ -243,8 +272,9 @@ impl Tenants {
     }
 
     /// Open `project`'s table again on its next write.
-    fn reopen(&self, project: &str) {
+    pub(crate) fn reopen(&self, project: &str) {
         self.tables.lock().remove(project);
+        self.transcripts.lock().remove(project);
     }
 
     /// After a failed write: open `tenant`'s table again on its next write, and look up its
@@ -308,8 +338,12 @@ impl Encoding {
     }
 }
 
-/// `body`, decompressed when `headers` say it is gzip, up to `MAX_EXPORT_BYTES`.
-fn decoded(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, ApiError> {
+/// `body`, decompressed when `headers` say it is gzip, up to `max_bytes`.
+pub(crate) fn decoded(
+    headers: &HeaderMap,
+    body: &Bytes,
+    max_bytes: u64,
+) -> Result<Vec<u8>, ApiError> {
     let gzip = headers
         .get(CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -319,11 +353,11 @@ fn decoded(headers: &HeaderMap, body: &Bytes) -> Result<Vec<u8>, ApiError> {
     }
     let mut out = Vec::new();
     GzDecoder::new(&body[..])
-        .take(MAX_EXPORT_BYTES + 1)
+        .take(max_bytes + 1)
         .read_to_end(&mut out)
         .map_err(|_| ApiError::new(400, "The body is not valid gzip."))?;
-    if out.len() as u64 > MAX_EXPORT_BYTES {
-        return Err(ApiError::new(413, "The export is too large."));
+    if out.len() as u64 > max_bytes {
+        return Err(ApiError::new(413, "The body is too large."));
     }
     Ok(out)
 }
@@ -337,7 +371,7 @@ pub async fn logs(
 ) -> Result<Response, ApiError> {
     let encoding = Encoding::of(&headers)?;
     let tenant = state.tenants.keyed(&state.store, &headers).await?;
-    let bytes = decoded(&headers, &body)?;
+    let bytes = decoded(&headers, &body, MAX_EXPORT_BYTES)?;
     let request = match encoding {
         Encoding::Protobuf => ExportLogsServiceRequest::decode(&bytes[..])
             .map_err(|_| ApiError::new(400, "The body is not an OTLP logs export."))?,
@@ -426,7 +460,7 @@ fn schema_of(batches: &[RecordBatch]) -> Result<arrow_schema::SchemaRef> {
 }
 
 /// Ingest `pieces` as one segment of `table`'s writer, trying again a few times.
-async fn ingest(table: &Table, pieces: &[RecordBatch]) -> Result<Segment> {
+pub(crate) async fn ingest(table: &Table, pieces: &[RecordBatch]) -> Result<Segment> {
     let schema = schema_of(pieces)?;
     let mut attempt = 1;
     loop {
@@ -667,6 +701,16 @@ pub async fn maintain(tenants: Arc<Tenants>, store: Store, config: Arc<Config>) 
             let asked = async {
                 let events = tenants.events(&config, &tenant).await?;
                 events.maintain(Run::Remote).await?;
+                // Projects that never uploaded a transcript have no transcript tables.
+                let project = tenants
+                    .installation(&config, &tenant.organization)
+                    .await?
+                    .project(&tenant.project)?;
+                for name in [TRANSCRIPT, ATTACHMENTS] {
+                    if let Ok(table) = project.table(BRANCH, name).await {
+                        table.maintain(Run::Remote).await?;
+                    }
+                }
                 Ok::<_, anyhow::Error>(())
             };
             if let Err(error) = asked.await {
