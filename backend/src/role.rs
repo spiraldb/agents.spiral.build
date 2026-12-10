@@ -2,16 +2,18 @@
 //! coding agents, each exporting its OpenTelemetry logs to the app's `/v1/logs` (see `engine` and
 //! `clients`). Its sessions reach `events` the way every connected agent's do.
 //!
-//! Only one backend replays the demo at a time: the role holds a PostgreSQL lease, since two would
-//! play every session twice. Taking it first, the role pauses the replay, so a deploy or a restart never
-//! starts sending by itself: an administrator starts it from the load generator. Holding it, the
-//! role connects the demo Project as a user connects theirs and mints an ingest key, revoking the
-//! keys of earlier runs.
+//! The replay plays the demo's pool into one Project at a time: the one whose settings an
+//! administrator started from that Project's load generator, the demo or a connected Project of
+//! theirs. Only one backend replays at a time: the role holds a PostgreSQL lease on the demo, since
+//! two would play every session twice. Taking it first, the role pauses every replay, so a deploy
+//! or a restart never starts sending by itself. Holding it, the role connects the demo Project as
+//! a user connects theirs and revokes the ingest keys of earlier runs; it mints a key in each
+//! Project it plays into, and revokes it when it moves to another.
 //!
 //! Every tick the players send the exports they reached, each as a request of its own, retried as
-//! OTLP exporters retry. Every second the role reads its settings; stopped, it plays nothing, and
-//! started again it plays a new run. Every round it logs and records what it delivered, which the
-//! replayer controls show.
+//! OTLP exporters retry. Every second the role reads which Project runs; none, it plays nothing,
+//! and started again, or moved to another Project, it plays a new run. Every round it logs and
+//! records, for the Project it plays into, what it delivered, which the load generator shows.
 
 use std::io::{self, Write as _};
 use std::sync::Arc;
@@ -105,7 +107,9 @@ impl ReplayerRole {
                     self.config.platform.project
                 );
                 if is_new_holder {
-                    self.pause().await?;
+                    if self.store.pause_all(KEY_CREATOR).await? > 0 {
+                        log!("replayer: paused the replay an earlier backend left running");
+                    }
                     is_new_holder = false;
                 }
                 self.serve(&lease, &mut stopping).await
@@ -134,41 +138,72 @@ impl ReplayerRole {
             pool.exports_per_session_second,
             resident_mb()
         );
-        let key = self.connect().await?;
-        let exporter = Exporter::new(config.otlp_endpoint.clone(), key)?;
+        self.connect().await?;
+        let exporter = Exporter::new(config.otlp_endpoint.clone())?;
         log!("replayer: exporting to {}", config.otlp_endpoint);
         self.replay(lease, &mut replay, &exporter, stopping).await
     }
 
-    /// Pauses a replay an earlier backend left running: a new holder of the lease waits to be
-    /// started.
-    async fn pause(&self) -> Result<()> {
-        let project = &self.config.platform.project;
-        if self.store.settings(project).await?.running {
-            self.store
-                .update_settings(project, KEY_CREATOR, Some(false), None, None)
-                .await?;
-            log!("replayer: paused the replay an earlier backend left running");
+    /// Connects the demo Project as a user connects theirs, and revokes the keys of earlier runs
+    /// in every Project.
+    async fn connect(&self) -> Result<()> {
+        let tenant = Tenant {
+            project: self.config.platform.project.clone(),
+            organization: installation_organization(&self.config.platform).await?,
+        };
+        self.store.connect_tenant(&tenant, KEY_CREATOR).await?;
+        let revoked = self.store.revoke_all_keys_by(KEY_CREATOR).await?;
+        log!("replayer: revoked {revoked} ingest keys of earlier runs");
+        Ok(())
+    }
+
+    /// Follows the settings: stops the run when no Project's replay runs, moves to the Project
+    /// that runs, and plays as many sessions as it asks for.
+    async fn follow(&self, replay: &mut Replay, target: &mut Option<Target>) -> Result<()> {
+        let Some((project, settings)) = self.store.running().await? else {
+            replay.stop();
+            return Ok(());
+        };
+        if target
+            .as_ref()
+            .is_none_or(|target| target.project != project)
+        {
+            replay.stop();
+            *target = self.retarget(target.take(), project).await?;
+        }
+        if target.is_some() && replay.players() != Some(settings.active_sessions) {
+            replay.play(settings.active_sessions, now_ns());
         }
         Ok(())
     }
 
-    /// Connects the demo Project as a user connects theirs, and mints the run's ingest key in
-    /// place of earlier runs'.
-    async fn connect(&self) -> Result<String> {
-        let project = &self.config.platform.project;
-        let tenant = Tenant {
-            project: project.clone(),
-            organization: installation_organization(&self.config.platform).await?,
-        };
-        self.store.connect_tenant(&tenant, KEY_CREATOR).await?;
-        let revoked = self.store.revoke_keys_by(project, KEY_CREATOR).await?;
-        let key = mint_key(&self.store, project, KEY_CREATOR).await?;
+    /// Moves the replay from `previous` to `project`: revokes the key it sent `previous` with and
+    /// mints one in `project`. A Project whose tables were never created takes no events, so its
+    /// replay is paused instead.
+    async fn retarget(&self, previous: Option<Target>, project: String) -> Result<Option<Target>> {
+        if let Some(previous) = previous {
+            self.store
+                .revoke_keys_by(&previous.project, KEY_CREATOR)
+                .await?;
+        }
+        if !self.store.is_tenant(&project).await? {
+            self.store
+                .update_settings(&project, KEY_CREATOR, Some(false), None, None)
+                .await?;
+            log!("replayer: paused {project}: its tables were never created");
+            return Ok(None);
+        }
+        let key = mint_key(&self.store, &project, KEY_CREATOR).await?;
+        let round = self.store.next_round(&project).await?;
         log!(
-            "replayer: minted ingest key {}, revoked {revoked} earlier",
+            "replayer: replaying into {project} with ingest key {}",
             key.prefix
         );
-        Ok(key.secret)
+        Ok(Some(Target {
+            project,
+            key: key.secret.into(),
+            round,
+        }))
     }
 
     /// Plays the replay until the role stops, following the settings every second.
@@ -179,8 +214,7 @@ impl ReplayerRole {
         exporter: &Exporter,
         stopping: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let project = &self.config.platform.project;
-        let mut round = self.store.next_round(project).await?;
+        let mut target: Option<Target> = None;
         let mut ticks = tokio::time::interval(TICK);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let (mut read_at, mut round_at) = (Instant::now() - SETTINGS_EVERY, Instant::now());
@@ -191,27 +225,30 @@ impl ReplayerRole {
             }
             if read_at.elapsed() >= SETTINGS_EVERY {
                 read_at = Instant::now();
-                let settings = self.store.settings(project).await?;
-                match (settings.running, replay.players()) {
-                    (false, Some(_)) => replay.stop(),
-                    (true, players) if players != Some(settings.active_sessions) => {
-                        replay.play(settings.active_sessions, now_ns());
-                    }
-                    _ => {}
-                }
+                self.follow(replay, &mut target).await?;
             }
-            for due in replay.take(now_ns()) {
-                let (request, records) = replay.request(&due);
-                exporter.send(request, records);
+            // Without a target the replay is stopped and nothing is due.
+            let due = replay.take(now_ns());
+            if let Some(target) = &target {
+                for due in due {
+                    let (request, records) = replay.request(&due);
+                    exporter.send(request, records, &target.key);
+                }
             }
             if round_at.elapsed() >= ROUND {
                 round_at = Instant::now();
                 lease.check().await?;
                 let delivered = exporter.tally.take();
+                let Some(target) = &mut target else {
+                    log!("replayer: paused; {} MB resident", resident_mb());
+                    continue;
+                };
                 let players = replay.players().unwrap_or(0);
                 log!(
-                    "replayer: round {round}: {players} sessions delivered {} exports of {} \
+                    "replayer: {} round {}: {players} sessions delivered {} exports of {} \
                      records; {} retried, {} failed{}, {} dropped; {} in flight; {} MB resident",
+                    target.project,
+                    target.round,
                     delivered.exports,
                     delivered.records,
                     delivered.retried,
@@ -233,13 +270,20 @@ impl ReplayerRole {
                     "dropped": delivered.dropped,
                 });
                 self.store
-                    .record_round(project, round, &state, delivered.records)
+                    .record_round(&target.project, target.round, &state, delivered.records)
                     .await?;
-                round += 1;
+                target.round += 1;
             }
         }
         Ok(())
     }
+}
+
+/// The Project the replay plays into, the key it sends with, and the number of its next round.
+struct Target {
+    project: String,
+    key: Arc<str>,
+    round: i64,
 }
 
 /// What the exporter did since the last round.
@@ -273,12 +317,11 @@ impl Tally {
     }
 }
 
-/// Sends exports to the OTLP endpoint as agents' exporters do: protobuf, gzip, the ingest key in
-/// `x-agents-key`.
+/// Sends exports to the OTLP endpoint as agents' exporters do: protobuf, gzip, the ingest key of
+/// the Project in `x-agents-key`.
 struct Exporter {
     http: Http,
     endpoint: Arc<str>,
-    key: Arc<str>,
     in_flight: Arc<Semaphore>,
     tally: Arc<Tally>,
     /// Why the latest export that failed did, for the round's log.
@@ -286,7 +329,7 @@ struct Exporter {
 }
 
 impl Exporter {
-    fn new(endpoint: String, key: String) -> Result<Self> {
+    fn new(endpoint: String) -> Result<Self> {
         Ok(Self {
             // HTTP/1.1, as Claude Code's exporter sends: a connection for each export on its way.
             // One HTTP/2 connection carries every export to a host, and Cloud Run's frontend lets
@@ -296,15 +339,15 @@ impl Exporter {
                 .timeout(ATTEMPT_TIMEOUT)
                 .build()?,
             endpoint: endpoint.into(),
-            key: key.into(),
             in_flight: Arc::new(Semaphore::new(IN_FLIGHT)),
             tally: Arc::default(),
             last_failure: Arc::default(),
         })
     }
 
-    /// Sends `request` on a task of its own, or drops it when too many exports are on their way.
-    fn send(&self, request: ExportLogsServiceRequest, records: usize) {
+    /// Sends `request` with `key` on a task of its own, or drops it when too many exports are on
+    /// their way.
+    fn send(&self, request: ExportLogsServiceRequest, records: usize, key: &Arc<str>) {
         let Ok(permit) = Arc::clone(&self.in_flight).try_acquire_owned() else {
             self.tally.dropped.fetch_add(1, Ordering::Relaxed);
             return;
@@ -312,7 +355,7 @@ impl Exporter {
         let (http, endpoint, key) = (
             self.http.clone(),
             Arc::clone(&self.endpoint),
-            Arc::clone(&self.key),
+            Arc::clone(key),
         );
         let (tally, last_failure) = (Arc::clone(&self.tally), Arc::clone(&self.last_failure));
         tokio::spawn(async move {

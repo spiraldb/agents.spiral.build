@@ -447,7 +447,7 @@ async fn ingest(table: &Table, pieces: &[RecordBatch]) -> Result<Segment> {
 }
 
 /// Whether the viewer may connect `project` and manage its keys.
-async fn may_manage(
+pub(crate) async fn may_manage(
     state: &AppState,
     headers: &HeaderMap,
     project: &str,
@@ -464,7 +464,7 @@ async fn may_manage(
         .is_ok_and(|batch| batch.decisions.first().is_some_and(|d| d.allowed)))
 }
 
-/// The tenant `scope` names, or a 404 for the demo, which only the replay writes.
+/// The tenant `scope` names, or a 404 for the demo, which only the replayer connects and keys.
 fn tenant(scope: &ProjectScope) -> Result<&str, ApiError> {
     if scope.is_demo {
         Err(ApiError::new(404, "Not Found"))

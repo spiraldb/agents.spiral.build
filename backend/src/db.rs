@@ -1,8 +1,9 @@
 //! PostgreSQL: the replayer's settings, its rounds and the lease that lets one backend replay;
 //! connected Projects and their ingest keys.
 //!
-//! The demo has one settings row, one row per replayer round with what it delivered (in
-//! `replayer_batches`), and the backend that holds the replay. Migrations are the SQL files in `migrations/`, applied
+//! Each Project the replay has played into has a settings row, of which at most one runs, and one
+//! row per replayer round with what it delivered (in `replayer_batches`); the demo's row in
+//! `replayer_holders` names the backend that holds the replay. Migrations are the SQL files in `migrations/`, applied
 //! in name order and recorded in `schema_migrations`.
 
 use std::collections::{BTreeSet, HashMap};
@@ -246,6 +247,8 @@ impl Store {
         Ok(Settings::from_row(&row))
     }
 
+    /// Change `project`'s replay settings. Starting one Project's replay pauses every other's in
+    /// the same statement: one replayer plays one Project at a time.
     pub async fn update_settings(
         &self,
         project: &str,
@@ -260,7 +263,10 @@ impl Store {
             .client()
             .await?
             .query_one(
-                "UPDATE replayer_settings SET running = coalesce($1, running), \
+                "WITH paused AS (UPDATE replayer_settings SET running = false, \
+                 revision = revision + 1, updated_at = now(), updated_by = $4 \
+                 WHERE $1::boolean IS TRUE AND running AND project_id <> $5) \
+                 UPDATE replayer_settings SET running = coalesce($1, running), \
                  active_sessions = coalesce($2, active_sessions), \
                  realtime_minutes = coalesce($3, realtime_minutes), revision = revision + 1, \
                  updated_at = now(), updated_by = $4 WHERE project_id = $5 \
@@ -275,6 +281,33 @@ impl Store {
             )
             .await?;
         Ok(Settings::from_row(&row))
+    }
+
+    /// The Project whose replay is running, and its settings; None when every replay is paused.
+    pub async fn running(&self) -> Result<Option<(String, Settings)>> {
+        let row = self
+            .client()
+            .await?
+            .query_opt(
+                "SELECT running, active_sessions, realtime_minutes, revision, project_id \
+                 FROM replayer_settings WHERE running ORDER BY updated_at DESC LIMIT 1",
+                &[],
+            )
+            .await?;
+        Ok(row.map(|row| (row.get(4), Settings::from_row(&row))))
+    }
+
+    /// Pause every Project's replay; how many were running.
+    pub async fn pause_all(&self, user: &str) -> Result<u64> {
+        Ok(self
+            .client()
+            .await?
+            .execute(
+                "UPDATE replayer_settings SET running = false, revision = revision + 1, \
+                 updated_at = now(), updated_by = $1 WHERE running",
+                &[&user],
+            )
+            .await?)
     }
 
     /// The number the role's next round takes: one past the newest recorded.
@@ -317,7 +350,8 @@ impl Store {
         Ok(())
     }
 
-    pub async fn status(&self, project: &str) -> Result<Status> {
+    /// What `project`'s replay delivered, and whether a backend holds `lease_project`'s lease.
+    pub async fn status(&self, project: &str, lease_project: &str) -> Result<Status> {
         let client = self.client().await?;
         let last = client
             .query_opt(
@@ -340,7 +374,7 @@ impl Store {
             .query_opt(
                 "SELECT heartbeat_at > now() - interval '30 seconds' FROM replayer_holders \
                  WHERE project_id = $1",
-                &[&project],
+                &[&lease_project],
             )
             .await?;
         Ok(Status {
@@ -433,6 +467,18 @@ impl Store {
                 "UPDATE ingest_keys SET revoked_at = now() \
                  WHERE project_id = $1 AND created_by = $2 AND revoked_at IS NULL",
                 &[&project, &created_by],
+            )
+            .await?)
+    }
+
+    /// Revoke the keys `created_by` made in every Project; how many it revoked.
+    pub async fn revoke_all_keys_by(&self, created_by: &str) -> Result<u64> {
+        let client = self.client().await?;
+        Ok(client
+            .execute(
+                "UPDATE ingest_keys SET revoked_at = now() \
+                 WHERE created_by = $1 AND revoked_at IS NULL",
+                &[&created_by],
             )
             .await?)
     }

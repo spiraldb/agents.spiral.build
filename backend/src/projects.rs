@@ -4,7 +4,8 @@
 //! Every page's route names its Project (`/api/projects/{project}/...`). Tenant reads use the
 //! viewer's credential; a Project they cannot read answers like a missing one. The shared demo
 //! reads as the app's installation for viewers with an active Agents installation. Only the demo
-//! has the backend's in-memory copies and replay controls; a tenant's pages read its tables.
+//! has the backend's in-memory copies; a tenant's pages read its tables. The load generator
+//! replays into the demo or any connected Project (`control`).
 
 use std::collections::HashMap;
 use std::iter::once;

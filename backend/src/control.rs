@@ -1,10 +1,13 @@
-//! `/api/replayer`: the replayer's settings and status, and changes to them.
+//! `/api/projects/{project}/replayer`: the replay into that Project, its settings and status, and
+//! changes to them. One replayer plays into one Project at a time: starting a Project's replay
+//! pauses the one that ran, which the status names.
 //!
 //! Only the app's administrators, members of the Organization that publishes it, may read them;
-//! to anyone else the route answers like a missing one. Changing them also takes the user's own
-//! authority over the live table: the user must be able to read `events` and hold `table:write`
-//! on its Project, as the platform's permission check reports for that same user. The replayer
-//! itself writes as the installation; these checks decide only who may steer it.
+//! to anyone else the route answers like a missing one, as it does for a Project the administrator
+//! can neither read nor manage. Changing them also takes the user's own authority over the
+//! Project's live table: it must exist, from Setup, and the user must be able to read `events` and
+//! hold `table:write` on the Project, as the platform's permission check reports for that same
+//! user. The replayer itself writes as the installation; these checks decide only who may steer it.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -18,8 +21,10 @@ use serde_json::{Value, json};
 use spiral::api::authorization::PermissionBatchRequest;
 
 use crate::auth::Caller;
+use crate::ingest::may_manage;
 use crate::platform::{BRANCH, LIVE};
 use crate::projects::ProjectScope;
+use crate::reads::read_table;
 use crate::server::{ApiError, AppState};
 
 const PERMISSION: &str = "table:write";
@@ -28,9 +33,9 @@ const MAX_ACTIVE_SESSIONS: u32 = 100_000;
 /// How long a permission decision serves the same user's later status reads.
 const DECISION_TTL: Duration = Duration::from_secs(30);
 
-/// Recent permission decisions by access token.
+/// Recent permission decisions by access token and Project.
 #[derive(Default)]
-pub struct Decisions(Mutex<HashMap<String, (Instant, bool)>>);
+pub struct Decisions(Mutex<HashMap<(String, String), (Instant, bool)>>);
 
 /// A change of the replayer's settings; absent fields stay as they are.
 #[derive(Debug, Default, PartialEq)]
@@ -121,40 +126,54 @@ impl Change {
     }
 }
 
-/// Whether `caller` may change the replayer, from a recent decision unless `fresh`.
-async fn can_change(state: &AppState, caller: &Caller, fresh: bool) -> bool {
+/// Whether `caller` may change the replay into `project`, from a recent decision unless `fresh`.
+async fn can_change(state: &AppState, caller: &Caller, project: &str, fresh: bool) -> bool {
+    let decision = (caller.token.clone(), project.to_owned());
     if !fresh
-        && let Some((until, allowed)) = state.decisions.0.lock().get(&caller.token)
+        && let Some((until, allowed)) = state.decisions.0.lock().get(&decision)
         && *until > Instant::now()
     {
         return *allowed;
     }
-    let allowed = check(state, caller).await;
+    let allowed = check(state, caller, project).await;
     let mut decisions = state.decisions.0.lock();
     if decisions.len() > 1000 {
         decisions.clear();
     }
-    decisions.insert(
-        caller.token.clone(),
-        (Instant::now() + DECISION_TTL, allowed),
-    );
+    decisions.insert(decision, (Instant::now() + DECISION_TTL, allowed));
     allowed
 }
 
-/// Only the demo has a replayer; another Project's answers like a missing route.
-fn demo_only(scope: &ProjectScope) -> Result<(), ApiError> {
+/// Admit an administrator to `scope`'s replay: the demo's as a demo viewer, another Project's
+/// only if they can read or manage it, else 404 like a missing route.
+async fn admit(
+    state: &AppState,
+    scope: &ProjectScope,
+    headers: &HeaderMap,
+) -> Result<Caller, ApiError> {
+    let caller = state.auth.admin(headers).await?;
     if scope.is_demo {
-        Ok(())
+        state.auth.admit_demo(headers).await?;
     } else {
-        Err(ApiError::new(404, "Not Found"))
+        let (readable, manage) = tokio::join!(
+            read_table(state, headers, &scope.id, LIVE),
+            may_manage(state, headers, &scope.id)
+        );
+        if readable.is_err() && !manage? {
+            return Err(ApiError::new(404, "Not Found"));
+        }
     }
+    Ok(caller)
 }
 
-async fn check(state: &AppState, caller: &Caller) -> bool {
+async fn check(state: &AppState, caller: &Caller, project: &str) -> bool {
+    // Only a connected Project's tables take the replay's events; the demo is the replayer's own.
+    if !state.store.is_tenant(project).await.unwrap_or(false) {
+        return false;
+    }
     let Ok(client) = state.auth.client(caller) else {
         return false;
     };
-    let project = &state.config.platform.project;
     // Reading the table first: a hidden table stops here, before any Project probe.
     let Ok(handle) = client.project(project) else {
         return false;
@@ -166,7 +185,7 @@ async fn check(state: &AppState, caller: &Caller) -> bool {
         .authorization()
         .check_permissions(PermissionBatchRequest {
             permission: PERMISSION.to_owned(),
-            resource_ids: vec![project.clone()],
+            resource_ids: vec![project.to_owned()],
         })
         .await
     {
@@ -175,8 +194,7 @@ async fn check(state: &AppState, caller: &Caller) -> bool {
     }
 }
 
-async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> {
-    let project = &state.config.platform.project;
+async fn describe(state: &AppState, caller: &Caller, project: &str) -> Result<Value, ApiError> {
     let settings = state
         .store
         .settings(project)
@@ -184,9 +202,13 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
         .map_err(ApiError::internal)?;
     let status = state
         .store
-        .status(project)
+        .status(project, &state.config.platform.project)
         .await
         .map_err(ApiError::internal)?;
+    let running = state.store.running().await.map_err(ApiError::internal)?;
+    let elsewhere = running
+        .map(|(running, _)| running)
+        .filter(|running| running != project);
     let last_round = status.last_round.map(|last| {
         json!({
             "round": last.round,
@@ -205,7 +227,9 @@ async fn describe(state: &AppState, caller: &Caller) -> Result<Value, ApiError> 
             "lastMinute": status.rows_last_minute as f64 / 60.0,
             "last15Minutes": status.rows_last_15_minutes as f64 / 900.0,
         },
-        "canChange": can_change(state, caller, false).await,
+        // The Project the replay plays into instead of this one, if it plays.
+        "runningElsewhere": elsewhere,
+        "canChange": can_change(state, caller, project, false).await,
     }))
 }
 
@@ -214,10 +238,8 @@ pub async fn get_replayer(
     scope: ProjectScope,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    demo_only(&scope)?;
-    let caller = state.auth.admin(&headers).await?;
-    state.auth.admit_demo(&headers).await?;
-    Ok(Json(describe(&state, &caller).await?))
+    let caller = admit(&state, &scope, &headers).await?;
+    Ok(Json(describe(&state, &caller, &scope.id).await?))
 }
 
 pub async fn put_replayer(
@@ -226,19 +248,18 @@ pub async fn put_replayer(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
-    demo_only(&scope)?;
     let change = Change::parse(&body)?;
     if !state.auth.same_origin(&headers) {
         return Err(ApiError::new(403, "change the replayer from the app"));
     }
-    let caller = state.auth.admin(&headers).await?;
-    if !can_change(&state, &caller, true).await {
+    let caller = admit(&state, &scope, &headers).await?;
+    let project = &scope.id;
+    if !can_change(&state, &caller, project, true).await {
         return Err(ApiError::new(
             404,
             format!("{LIVE} is not writable for you"),
         ));
     }
-    let project = &state.config.platform.project;
     state
         .store
         .update_settings(
@@ -250,7 +271,7 @@ pub async fn put_replayer(
         )
         .await
         .map_err(ApiError::internal)?;
-    Ok(Json(describe(&state, &caller).await?))
+    Ok(Json(describe(&state, &caller, project).await?))
 }
 
 #[cfg(test)]
