@@ -58,7 +58,7 @@ const TOKENS: [&str; 4] = [
     "cache_write_tokens",
 ];
 /// The columns a conversation's transcript and timeline read.
-const CONVERSATION_COLUMNS: [&str; 26] = [
+const CONVERSATION_COLUMNS: [&str; 27] = [
     "observed_time",
     "event_time",
     "duration_ms",
@@ -85,6 +85,7 @@ const CONVERSATION_COLUMNS: [&str; 26] = [
     "response_text",
     "user_id",
     "repo",
+    "file_path",
 ];
 
 /// How the list orders conversations, most first.

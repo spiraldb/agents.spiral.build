@@ -7,6 +7,7 @@ import { callOf, type CallRef, type ConversationLinkState } from "../components/
 import { LoadState, ReadTime } from "../components/Dashboard.tsx";
 import { OutcomeCard } from "../components/Outcome.tsx";
 import { ListSkeleton } from "../components/Skeletons.tsx";
+import { SessionViews } from "../components/SessionViews.tsx";
 import { Timeline } from "../components/Timeline.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
@@ -108,6 +109,7 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
           <Button variant="ghost" size="sm" onClick={readEarlier}>Read a day earlier</Button>
         </p>
       )}
+      <SessionViews sessions={sessions} />
       {conversation.outcome && <OutcomeCard outcome={conversation.outcome} />}
       <Tabs.Root value={view} onValueChange={onView}>
         <Tabs.List aria-label="Session views">
