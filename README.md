@@ -248,6 +248,32 @@ the shared demo is read with the server's installation and has the replay's cont
   back to `/setup?request_id=...` (`/connect` still redirects there), where the backend reads the
   Action's outcome and connects the Project.
 
+## Full transcripts
+
+Neither agent's OpenTelemetry export carries images, and Claude Code's leaves out tool output.
+Claude Code's own session file (`~/.claude/projects/<dir>/<session>.jsonl`) holds everything, so
+a viewer can opt in to uploading it. It is off by default.
+
+- **What is sent.** The whole transcript of every session: prompts, replies, reasoning, tool
+  calls with their full output, and images. That includes the contents of every file the agent
+  read and anything else it saw, secrets included. Subagents' transcripts go too.
+- **How.** A Claude Code hook (`app/src/data/transcriptHook.ts` makes the script and the
+  settings that register it) runs on `Stop` and `SessionEnd`, returns at once, and posts in the
+  background the complete lines written since its last upload, gzip'd, to `/v1/transcripts`
+  with the Project's ingest key. It keeps a byte offset per file under
+  `~/.claude/agents-transcripts/` and advances it only once an upload is stored. Claude Code
+  removes `OTEL_*` variables from the processes it starts, so the script carries the endpoint and
+  key itself; keep it readable only by its owner.
+- **How it is stored.** `backend/src/transcripts.rs` keeps the user and assistant messages in the
+  Project's `transcript` table, through `Table::ingest` like `events`, with each image replaced by
+  its SHA-256 digest. The images, JPEG, PNG, GIF and WebP only, go once per session into
+  `attachments`, as a `spql.Blob` column packed into that table's own storage. Both tables are
+  created when a Project is connected, or on its first upload; the demo has neither.
+- **How it is read.** `GET /api/projects/{project}/conversations/{id}/transcript` returns a
+  conversation's messages and its images' digests, and `.../attachments/{digest}` an image's
+  bytes, read through ScanDAL (`spql.io.fetch`). The conversation's Transcript tab shows the
+  uploaded transcript when there is one, images inline, and the OpenTelemetry events otherwise.
+
 ## Run it on a local stack
 
 You need Rust (`rust-toolchain.toml` pins the version), [uv](https://docs.astral.sh/uv/), Node 20
