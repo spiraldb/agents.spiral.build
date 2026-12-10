@@ -242,7 +242,8 @@ export function agentsIn(groups: readonly ActivityGroup[]): string[] {
 export function useActivity() {
   const selection = useSelection();
   const url = activityUrl(selection.query);
-  const loaded = useLoad(url, () => loadActivity(url, selection.query));
+  // Another range re-reads the same figures: keep the last ones on screen until it arrives.
+  const loaded = useLoad(url, () => loadActivity(url, selection.query), { keepPrevious: true });
   return { selection, loaded, activity: loaded.status === "ready" ? loaded.value : undefined };
 }
 

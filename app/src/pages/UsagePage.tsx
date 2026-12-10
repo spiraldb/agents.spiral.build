@@ -4,7 +4,8 @@ import { useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { conversationPath } from "../components/ConversationTable.tsx";
-import { ChartCard, EmptyRange, LoadState, ReadTime, SelectionBar, TruncatedNote } from "../components/Dashboard.tsx";
+import { ChartCard, EmptyRange, LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
+import { ChartSkeleton, ListSkeleton, TilesSkeleton } from "../components/Skeletons.tsx";
 import {
   OTHER,
   activityUrl,
@@ -182,11 +183,17 @@ export function UsagePage() {
         <ReadTime loaded={loaded} />
       </SelectionBar>
       <LoadState loaded={loaded} what="activity" />
+      {loaded.status === "loading" && (
+        <>
+          <TilesSkeleton count={MEASURES.length - 1} />
+          <ChartSkeleton title={spec.label} className="at-usage-chart" />
+        </>
+      )}
       {activity &&
         (activity.groups.length === 0 ? (
           <EmptyRange what="agent activity" />
         ) : (
-          <>
+          <div className={["at-usage", staleClass(loaded)].filter(Boolean).join(" ")}>
             {(activity.isTruncated || read?.isTruncated) && <TruncatedNote />}
             <div className="at-metrics" role="group" aria-label="Measures">
               {offered.map((m) => (
@@ -224,7 +231,7 @@ export function UsagePage() {
                 />
               }
             />
-          </>
+          </div>
         ))}
     </Page>
   );
@@ -247,7 +254,8 @@ function UsageChart({ spec, split, buckets, loaded, picked, onPick, control }: {
       {control}
     </span>
   );
-  if (loaded && loaded.status !== "ready") {
+  if (loaded?.status === "loading") return <ChartSkeleton title={spec.label} actions={actions} className="at-usage-chart" />;
+  if (loaded?.status === "error") {
     return (
       <Card className="at-chart at-usage-chart" title={spec.label} actions={actions}>
         <LoadState loaded={loaded} what="the breakdown" />
@@ -294,6 +302,7 @@ function RowsPanel({ spec, by, name, activity, selection, rows }: {
       {by === "tool" && name !== MODEL_REQUESTS && <ToolFacts groups={activity.groups.filter((g) => g.kind === "tool_result" && g.tool === name)} />}
       <h3 className="at-panel-heading">Newest {rows.of === "api_error" ? "failed model requests" : spec.rows}</h3>
       <LoadState loaded={loaded} what={spec.rows} />
+      {loaded.status === "loading" && <ListSkeleton rows={8} />}
       {loaded.status === "ready" &&
         (loaded.value.length === 0 ? (
           <p className="at-note">None in this range.</p>

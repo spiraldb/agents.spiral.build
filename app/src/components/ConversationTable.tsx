@@ -1,5 +1,7 @@
 import { useNavigate } from "react-router-dom";
 
+import { SkeletonRows, type SkeletonColumn } from "./Skeletons.tsx";
+
 import type { CallType } from "../data/calls.ts";
 import { useNow } from "../data/now.ts";
 import { conversationTitle, lasted, type ConversationSummary } from "../data/conversations.ts";
@@ -36,16 +38,32 @@ export interface ConversationLinkState {
   back?: string;
 }
 
-/** Conversations, one row each, each opening its conversation's page. */
+/** The columns' bars while the sessions are read: the cost column waits for the answer. */
+const SKELETON_COLUMNS: SkeletonColumn[] = [
+  { label: "Session", width: "80%" },
+  { label: "Agent", width: "88px" },
+  { label: "Tools", width: "110px" },
+  { label: "Last activity", isNum: true, width: "56px" },
+  { label: "Duration", isNum: true, width: "44px" },
+  { label: "LLM calls", isNum: true, width: "32px" },
+  { label: "Tool calls", isNum: true, width: "32px" },
+  { label: "Errors", isNum: true, width: "20px" },
+  { label: "Tokens", isNum: true, width: "40px" },
+];
+/** Skeleton rows the table draws while its first read runs: about one page. */
+const SKELETON_ROWS = 12;
+
+/** Conversations, one row each, each opening its conversation's page; undefined while they are
+ * read, when the table draws skeleton rows under its header. */
 export function ConversationTable({ conversations, search, emptyText }: {
-  conversations: readonly ConversationSummary[];
+  conversations: readonly ConversationSummary[] | undefined;
   /** The list's query, which a conversation's page links back to. */
   search: string;
   emptyText?: string;
 }) {
   const now = useNow(5_000);
   const navigate = useNavigate();
-  const withCost = conversations.some((c) => (c.costUsd ?? 0) > 0);
+  const withCost = conversations?.some((c) => (c.costUsd ?? 0) > 0) ?? false;
   const open = (c: ConversationSummary) =>
     navigate(conversationPath(c), { state: { title: conversationTitle(c), back: search } satisfies ConversationLinkState });
   return (
@@ -66,7 +84,8 @@ export function ConversationTable({ conversations, search, emptyText }: {
           </tr>
         </thead>
         <tbody>
-          {conversations.map((c) => (
+          {!conversations && <SkeletonRows columns={SKELETON_COLUMNS} rows={SKELETON_ROWS} />}
+          {conversations?.map((c) => (
             <tr key={c.id} tabIndex={0} onClick={() => open(c)} onKeyDown={(e) => e.key === "Enter" && open(c)}>
               <td className="is-name at-title-cell">
                 <ConversationName conversation={c} />
@@ -94,7 +113,7 @@ export function ConversationTable({ conversations, search, emptyText }: {
               {withCost && <td className="is-num">{c.costUsd ? usd(c.costUsd) : <span className="at-empty">—</span>}</td>}
             </tr>
           ))}
-          {conversations.length === 0 && (
+          {conversations?.length === 0 && (
             <tr>
               <td className="at-table-empty" colSpan={withCost ? 10 : 9}>
                 <strong>No sessions.</strong>

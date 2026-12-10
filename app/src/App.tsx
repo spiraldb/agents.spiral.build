@@ -12,7 +12,7 @@ import {
   ThemeSwitch,
   type IconName,
 } from "@spiraldb/appkit";
-import { Button, Callout } from "@spiraldb/react/controls";
+import { Button, Callout, Skeleton } from "@spiraldb/react/controls";
 import { useEffect } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useParams } from "react-router-dom";
 
@@ -66,15 +66,16 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
       />
     );
   }
+  // The frame draws at once; until the Projects are read, the switcher is a placeholder and the
+  // page is empty, since which page `/` opens depends on the Project.
   const current = projects.current;
-  if (!current) return <LoadingScreen label="Reading your projects…" />;
   return (
     <AppShell
-      key={current.id}
+      key={current?.id ?? ""}
       product={PRODUCT}
       homeHref="/"
       storageKey={SIDEBAR_STORAGE_KEY}
-      topbar={<ProjectSwitcher />}
+      topbar={current ? <ProjectSwitcher /> : <Skeleton width="180px" className="at-switcher-skeleton" aria-label="Reading your projects" />}
       actions={
         <AccountMenu
           name={account.name ?? account.email ?? "Signed in"}
@@ -103,6 +104,7 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
         </>
       }
     >
+      {current && (
       <Routes>
         <Route path="/" element={<Navigate to={homePath(current)} replace />} />
         <Route path="/sessions" element={<ConversationsPage />} />
@@ -120,6 +122,7 @@ function SignedIn({ account }: { account: Extract<SessionState, { status: "signe
         <Route path="/connect" element={<MovedTo path="/setup" />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
+      )}
     </AppShell>
   );
 }

@@ -1,9 +1,11 @@
 import { DangerButton, List, ListItem, Page, Section } from "@spiraldb/appkit";
-import { Button, Callout, SearchField, Spinner, Status } from "@spiraldb/react/controls";
+import { Button, Callout, SearchField, Skeleton, Spinner, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { AgentSetup } from "./AgentSetup.tsx";
+
+import { ListSkeleton } from "../components/Skeletons.tsx";
 
 import { conversationPath } from "../components/ConversationTable.tsx";
 import { conversationsUrl, conversationTitle, loadConversations, type ConversationSummary } from "../data/conversations.ts";
@@ -304,9 +306,7 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
       description={<p>Send Claude Code, Codex or Gemini CLI telemetry to {project.id}. Agents writes it to the Project's tables, and its pages read it.</p>}
     >
       {error && <Callout tone="error" title="Setup failed">{error}</Callout>}
-      {!status && !error && (
-        <p className="at-note at-loading"><Spinner size="sm" />Reading the Project…</p>
-      )}
+      {!status && !error && <SetupSkeleton />}
       {status && (
         <>
           <Section title={numbered(status.ready ? "Project ready" : "Prepare the Project")}>
@@ -359,6 +359,27 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
         </>
       )}
     </Page>
+  );
+}
+
+/** The steps while the Project's state is read: most viewers who open Setup can manage it. */
+function SetupSkeleton() {
+  return (
+    <>
+      <Section title="1. Project ready">
+        <Skeleton width="40%" />
+      </Section>
+      <Section title="2. Create a key" description="Your agent sends it with each export. A key can only add events to this Project.">
+        <ListSkeleton rows={2} />
+      </Section>
+      <Section title="3. Add it to your agent">
+        <div className="at-code at-code-skeleton" aria-busy="true">
+          {["30%", "70%", "55%", "80%", "62%", "45%"].map((width, i) => (
+            <Skeleton key={i} width={width} />
+          ))}
+        </div>
+      </Section>
+    </>
   );
 }
 
@@ -457,7 +478,16 @@ function FirstSession({ project, lastExport }: { project: string; lastExport: nu
           </Button>
         </div>
       ) : (
-        <p className="at-note at-loading"><Spinner size="sm" />Writing the first events to the table. The session shows here once they are in.</p>
+        <>
+          <div className="at-newest-session" aria-busy="true">
+            <div>
+              <Skeleton width="45%" />
+              <Skeleton width="30%" />
+            </div>
+            <Skeleton width="72px" className="at-skeleton-button" />
+          </div>
+          <p className="at-note">The session shows here once its first events are in the table.</p>
+        </>
       )}
     </div>
   );

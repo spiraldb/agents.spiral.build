@@ -271,3 +271,20 @@
   .at-timeline-layout:has(.at-span-details) { grid-template-columns: minmax(0, 1fr) 400px; }
   .at-span-details { position: sticky; top: 16px; }
 }
+
+/* ---------- Skeletons ---------- */
+/* Placeholders sized like what replaces them (`components/Skeletons.tsx`). */
+.at-tile-skeleton { gap: calc(var(--sp-spacing) * 2); }
+.at-skeleton-figure { height: calc(var(--sp-text-figure) * 1.1); }
+.at-scoreboard .at-skeleton-figure { height: 22px; }
+.at-chart-skeleton { flex-direction: row; align-items: flex-end; gap: 6px; padding: 0 0 0 8px; border-left: 1px solid var(--sp-line-raised); border-bottom: 1px solid var(--sp-line-raised); }
+.at-chart-skeleton > .sp-skeleton { flex: 1; opacity: 0.6; }
+.at-legend-skeleton { display: flex; gap: 16px; padding: 8px 8px 4px; }
+.at-skeleton-row > td { height: 41px; }
+.at-list-skeleton > li { display: grid; gap: 8px; padding: 12px; }
+.at-code-skeleton { display: grid; gap: 9px; }
+.at-skeleton-button { height: 32px; }
+.at-switcher-skeleton { height: 20px; }
+/* A re-read shows the last answer, faded, until the new one arrives. */
+.at-usage, .at-sessions { display: contents; }
+.at-stale > * { opacity: 0.55; transition: opacity 150ms ease; }

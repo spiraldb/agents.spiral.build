@@ -1,6 +1,6 @@
 import { Icon } from "@spiraldb/appkit";
 import { BucketView, plotColumn, type BucketSeries, type NumberUnit } from "@spiraldb/react/charts";
-import { Card, EmptyState, IconButton, NativeSelect, Spinner } from "@spiraldb/react/controls";
+import { Card, EmptyState, IconButton, NativeSelect } from "@spiraldb/react/controls";
 import type { ReactNode } from "react";
 
 import type { NamedSeries } from "../data/activity.ts";
@@ -52,23 +52,19 @@ function rangeLabel(fromMs: number, toMs: number): string {
 
 /** How long a read took, for the reader to see what a page costs. */
 export function ReadTime({ loaded }: { loaded: Loaded<unknown> }) {
-  if (loaded.status !== "ready") return null;
+  if (loaded.status !== "ready" || loaded.isStale) return null;
   return <span className="at-note at-read-time">Read in {(loaded.ms / 1000).toFixed(1)} s</span>;
 }
 
-/** What a page shows while its read runs or after it failed; nothing once it is ready. */
+/** A failed read, where its content would be. A read under way shows its skeleton instead
+ * (`Skeletons.tsx`), and a ready one its content. */
 export function LoadState({ loaded, what }: { loaded: Loaded<unknown>; what: string }) {
-  if (loaded.status === "loading") {
-    return (
-      <p className="at-note at-loading">
-        <Spinner size="sm" />
-        Reading {what} from Spiral…
-      </p>
-    );
-  }
-  if (loaded.status === "error") return <p className="at-error">Cannot read {what}: {loaded.error}</p>;
-  return null;
+  if (loaded.status !== "error") return null;
+  return <p className="at-error">Cannot read {what}: {loaded.error}</p>;
 }
+
+/** Whether a page shows the previous read's content while the next one runs, dimmed. */
+export const staleClass = (loaded: Loaded<unknown>) => (loaded.status === "ready" && loaded.isStale ? "at-stale" : undefined);
 
 /** An empty range: nothing to draw, and what to try. */
 export function EmptyRange({ what }: { what: string }) {

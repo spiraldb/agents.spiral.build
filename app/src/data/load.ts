@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
 
-/** A read a page waits on: what it got, or why it failed, and how long it took. */
+/** A read a page waits on: what it got, or why it failed, and how long it took. A ready read
+ * marked `isStale` is the previous key's answer, shown while the current key's read runs. */
 export type Loaded<T> =
   | { status: "loading" }
-  | { status: "ready"; value: T; ms: number }
+  | { status: "ready"; value: T; ms: number; isStale?: boolean }
   | { status: "error"; error: string };
 
 /** How long a read's answer serves other pages that ask the same, such as Overview, Models and
@@ -25,14 +26,16 @@ function shared<T>(key: string, load: () => Promise<T>): Promise<{ value: T; ms:
 
 /**
  * The answer to `load`, read again whenever `key` changes; pages that ask with the same key within
- * a minute share one read. Undefined `key` reads nothing.
+ * a minute share one read. Undefined `key` reads nothing. With `keepPrevious`, a new key's read
+ * shows the previous answer, marked stale, until it arrives: for a re-read of the same content,
+ * such as another range, not for other content.
  */
-export function useLoad<T>(key: string | undefined, load: () => Promise<T>): Loaded<T> {
+export function useLoad<T>(key: string | undefined, load: () => Promise<T>, { keepPrevious = false } = {}): Loaded<T> {
   const [state, setState] = useState<{ key?: string; loaded: Loaded<T> }>({ loaded: { status: "loading" } });
   useEffect(() => {
     if (key === undefined) return;
     let current = true;
-    setState({ key, loaded: { status: "loading" } });
+    setState((prev) => ({ key, loaded: keepPrevious && prev.loaded.status === "ready" ? { ...prev.loaded, isStale: true } : { status: "loading" } }));
     shared(key, load).then(
       ({ value, ms }) => current && setState({ key, loaded: { status: "ready", value, ms } }),
       (e: unknown) => current && setState({ key, loaded: { status: "error", error: e instanceof Error ? e.message : String(e) } }),
@@ -42,7 +45,8 @@ export function useLoad<T>(key: string | undefined, load: () => Promise<T>): Loa
     };
     // `load` reads what `key` names.
   }, [key]);
-  return state.key === key ? state.loaded : { status: "loading" };
+  if (state.key === key) return state.loaded;
+  return keepPrevious && state.loaded.status === "ready" ? { ...state.loaded, isStale: true } : { status: "loading" };
 }
 
 /** JSON columns, as the backend sends a table, as one object per row. */

@@ -6,6 +6,7 @@ import { useLocation, useNavigate, useParams, useSearchParams } from "react-rout
 import { callOf, type CallRef, type ConversationLinkState } from "../components/ConversationTable.tsx";
 import { LoadState, ReadTime } from "../components/Dashboard.tsx";
 import { OutcomeCard } from "../components/Outcome.tsx";
+import { ListSkeleton } from "../components/Skeletons.tsx";
 import { Timeline } from "../components/Timeline.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
@@ -53,6 +54,7 @@ export function ConversationPage() {
       actions={conversation && <CopyButton label="Copy the transcript as Markdown" value={transcriptMarkdown(title, sessionsOf(conversation)[0]?.events ?? [])} />}
     >
       <LoadState loaded={loaded} what="the session" />
+      {loaded.status === "loading" && <ListSkeleton rows={6} />}
       {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
       <ReadTime loaded={loaded} />
     </Page>
