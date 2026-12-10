@@ -1,9 +1,10 @@
 import { Page } from "@spiraldb/appkit";
 import { Button, Callout, Field, Skeleton, Slider, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useState } from "react";
+import { Link } from "react-router-dom";
 
 import { pollLoop } from "../data/poll.ts";
-import { demoApi } from "../data/projects.ts";
+import { demoApi, projectPath, useProjects } from "../data/projects.ts";
 import { compact } from "../format.ts";
 import { ApiError, api } from "../spiral/session.ts";
 
@@ -48,6 +49,7 @@ const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.
  * sessions join part way through, fewer end those that joined last), and a Start/Pause button.
  */
 export function LoadGeneratorPage() {
+  const demo = useProjects().projects.find((p) => p.isDemo);
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
   /** The number the slider is on while it is dragged or saved. */
@@ -100,7 +102,7 @@ export function LoadGeneratorPage() {
   );
 
   const description =
-    "Sessions from the public SWE-chat dataset, replayed as Claude Code and Codex sending their OpenTelemetry logs to the demo, as connected agents do.";
+    "Sessions from the public SWE-chat dataset, replayed as Claude Code and Codex sending their OpenTelemetry logs to Sample data, as connected agents do.";
   if (!replayer) {
     return (
       <Page layout="document" title="Load generator" description={description}>
@@ -148,6 +150,15 @@ export function LoadGeneratorPage() {
           </dd>
         </div>
       </dl>
+      <p className="at-note">
+        The replay writes to Sample data, not to the Project this page opened in
+        {demo && (
+          <>
+            : <Link to={projectPath("/sessions", demo.id)}>open its sessions</Link>
+          </>
+        )}
+        . A deploy or restart pauses it until it is started again.
+      </p>
       {replayer.canChange && (
         <div className="at-load-generator-controls">
           <Field className="at-rate" label="Concurrent sessions" hint="Changes apply at once.">
