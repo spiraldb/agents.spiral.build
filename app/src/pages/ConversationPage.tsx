@@ -7,12 +7,15 @@ import { callOf, type CallRef, type ConversationLinkState } from "../components/
 import { LoadState, ReadTime } from "../components/Dashboard.tsx";
 import { OutcomeCard } from "../components/Outcome.tsx";
 import { SessionSkeleton } from "../components/SessionSkeleton.tsx";
+import { ListSkeleton } from "../components/Skeletons.tsx";
 import { SessionViews } from "../components/SessionViews.tsx";
 import { Timeline } from "../components/Timeline.tsx";
+import { FullTranscriptView } from "../components/FullTranscript.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
-import { useLoad } from "../data/load.ts";
+import { useLoad, type Loaded } from "../data/load.ts";
 import { isFailure } from "../data/sessionEvents.ts";
+import { loadTranscript, transcriptUrl, type FullTranscript } from "../data/transcript.ts";
 import { agentName, clock, compact, duration, harnessKey, repoName, shortId } from "../format.ts";
 import { promptTitle } from "../sessionTitle.ts";
 
@@ -32,6 +35,8 @@ export function ConversationPage() {
   const fromMs = since === undefined ? undefined : since - LOOKBACK_MS;
   const url = conversationUrl(id, fromMs);
   const loaded = useLoad(url, () => loadConversation(id, url));
+  const fullUrl = transcriptUrl(id);
+  const full = useLoad(fullUrl, () => loadTranscript(fullUrl));
   const conversation = loaded.status === "ready" ? loaded.value : undefined;
   const title = link.title ?? firstTitle(conversation) ?? `Session ${shortId(id)}`;
   const call = callOf(params.get("call"));
@@ -56,14 +61,16 @@ export function ConversationPage() {
     >
       <LoadState loaded={loaded} what="the session" />
       {loaded.status === "loading" && <SessionSkeleton />}
-      {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
+      {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} full={full} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
       <ReadTime loaded={loaded} />
     </Page>
   );
 }
 
-function ConversationBody({ conversation, view, onView, call, readEarlier }: {
+function ConversationBody({ conversation, full, view, onView, call, readEarlier }: {
   conversation: Conversation;
+  /** The read of the conversation's uploaded transcript; an agent that uploads none has no messages in it. */
+  full: Loaded<FullTranscript>;
   view: string;
   onView: (view: string) => void;
   call?: CallRef;
@@ -79,6 +86,7 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
   const errors = toolResults.filter(isFailure).length + events.filter((e) => e.kind === "api_error").length;
   const llmCalls = events.filter((e) => e.kind !== "session" && usageOf(e) > 0);
   const tokens = llmCalls.reduce((sum, e) => sum + usageOf(e), 0);
+  const transcript = full.status === "ready" && full.value.messages.length > 0 ? full.value : undefined;
   const startsWithPrompt = top.events.some((e) => e.kind === "prompt");
   return (
     <>
@@ -101,6 +109,7 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
         <div><dt>Tool calls</dt><dd>{compact(toolResults.length)}</dd></div>
         <div><dt>Errors</dt><dd>{compact(errors)}</dd></div>
         <div><dt>Tokens</dt><dd>{compact(tokens)}</dd></div>
+        {transcript && transcript.attachments.length > 0 && <div><dt>Attachments</dt><dd>{compact(transcript.attachments.length)}</dd></div>}
         {sessions.length > 1 && <div><dt>Subagents</dt><dd>{compact(sessions.length - 1)}</dd></div>}
       </dl>
       {!startsWithPrompt && readEarlier && (
@@ -117,7 +126,16 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
           <Tabs.Trigger value="timeline">Timeline</Tabs.Trigger>
         </Tabs.List>
         <Tabs.Content value="transcript">
-          <Transcript session={top} sessions={byId} origin={origin} />
+          {full.status === "loading" ? (
+            <ListSkeleton rows={6} />
+          ) : transcript ? (
+            <FullTranscriptView conversationId={conversation.id} transcript={transcript} origin={origin} agent={first?.agent} />
+          ) : (
+            <>
+              <LoadState loaded={full} what="the uploaded transcript" />
+              <Transcript session={top} sessions={byId} origin={origin} />
+            </>
+          )}
         </Tabs.Content>
         <Tabs.Content value="timeline">
           <Timeline session={top} sessions={byId} origin={origin} end={end} call={call} />

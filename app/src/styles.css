@@ -361,6 +361,12 @@
 .at-tool-call-row[aria-expanded="true"] .at-disclosure { transform: none; }
 .at-tool-call-io { padding: 0 4px 10px; }
 .at-tool-call-io pre { max-height: 320px; margin: 4px 0 0; padding: 10px 12px; overflow: auto; border-radius: var(--sp-radius); background: var(--sp-surface-shade); color: var(--sp-ink-body); font: 400 12.5px / 1.55 var(--sp-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+/* An uploaded transcript's images under their message or tool call, small enough to read past; each
+   opens at full size. */
+.at-t-images { display: flex; flex-wrap: wrap; gap: 8px; padding: 2px 0 6px; }
+.at-t-image { display: block; border-radius: var(--sp-radius); }
+.at-t-image:focus-visible { outline: 2px solid var(--sp-focus-ring); outline-offset: 2px; }
+.at-t-image img { display: block; max-width: min(480px, 100%); max-height: 240px; height: auto; border: 1px solid var(--sp-line); border-radius: var(--sp-radius); }
 
 .at-nested-run { margin: 4px 0 8px 4px; padding-left: 12px; border-left: 2px solid var(--sp-line); }
 .at-nested-run-head { display: inline-flex; align-items: center; gap: 8px; height: 28px; padding: 0; border: 0; background: none; color: var(--sp-ink-body); font: inherit; font-size: var(--sp-text-small); cursor: pointer; }
