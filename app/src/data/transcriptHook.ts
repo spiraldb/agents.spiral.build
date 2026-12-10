@@ -17,6 +17,10 @@
 /** Where the settings run the script, which the viewer saves with the text `transcriptHookScript` returns. */
 export const TRANSCRIPT_HOOK_PATH = "~/.claude/agents-transcripts/upload.sh";
 
+/** Where an administrator saves the script for every user of a macOS or Linux machine. Each user's
+ * upload offsets stay in their own home. */
+export const MANAGED_TRANSCRIPT_HOOK_PATH = "/usr/local/share/agents-transcripts/upload.sh";
+
 /** The endpoint transcripts go to, on the app's own origin. */
 export function transcriptsEndpoint(origin: string): string {
   return `${origin.replace(/\/+$/, "")}/v1/transcripts`;
@@ -27,7 +31,7 @@ function shellWord(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The hook script, uploading to `endpoint` with ingest key `key`. Save it to `TRANSCRIPT_HOOK_PATH`, readable only by its owner, as it holds the key. */
+/** The hook script, uploading to `endpoint` with ingest key `key`. It holds the key, so only the people whose sessions it uploads should read it. */
 export function transcriptHookScript(endpoint: string, key: string): string {
   return `#!/bin/sh
 # Uploads this Claude Code session's transcript to Agents, a turn at a time: everything the
@@ -108,9 +112,10 @@ exit 0
 `;
 }
 
-/** The `hooks` of Claude Code's settings that run the script on Stop and SessionEnd, to merge into `~/.claude/settings.json`. */
-export function transcriptHookSettings(): { hooks: Record<string, unknown[]> } {
-  const command = { type: "command", command: `sh ${TRANSCRIPT_HOOK_PATH.replace(/^~/, '"$HOME"')}`, timeout: 10 };
+/** The `hooks` of Claude Code's settings that run the script saved at `scriptPath` on Stop and SessionEnd. */
+export function transcriptHookSettings(scriptPath: string): { hooks: Record<string, unknown[]> } {
+  const path = scriptPath.startsWith("~/") ? `"$HOME"/${shellWord(scriptPath.slice(2))}` : shellWord(scriptPath);
+  const command = { type: "command", command: `sh ${path}`, timeout: 10 };
   return {
     hooks: {
       Stop: [{ hooks: [command] }],

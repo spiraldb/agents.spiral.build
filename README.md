@@ -252,7 +252,8 @@ the shared demo is read with the server's installation and has the replay's cont
 
 Neither agent's OpenTelemetry export carries images, and Claude Code's leaves out tool output.
 Claude Code's own session file (`~/.claude/projects/<dir>/<session>.jsonl`) holds everything, so
-a viewer can opt in to uploading it. It is off by default.
+a viewer can opt in to uploading it with the Full transcripts switch on the Setup page's Claude Code
+and Whole team tabs. It is off by default.
 
 - **What is sent.** The whole transcript of every session: prompts, replies, reasoning, tool
   calls with their full output, and images. That includes the contents of every file the agent
@@ -271,7 +272,7 @@ a viewer can opt in to uploading it. It is off by default.
   created when a Project is connected, or on its first upload; the demo has neither.
 - **How it is read.** `GET /api/projects/{project}/conversations/{id}/transcript` returns a
   conversation's messages and its images' digests, and `.../attachments/{digest}` an image's
-  bytes, read through ScanDAL (`spql.io.fetch`). The conversation's Transcript tab shows the
+  bytes, read through ScanDAL (`spql.io.fetch`). A session's Transcript tab shows the
   uploaded transcript when there is one, images inline, and the OpenTelemetry events otherwise.
 
 ## Run it on a local stack

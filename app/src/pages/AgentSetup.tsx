@@ -1,6 +1,14 @@
 import { CopyButton, Switch, Tabs } from "@spiraldb/react/controls";
 import { Fragment, useState, type ReactNode } from "react";
 
+import {
+  MANAGED_TRANSCRIPT_HOOK_PATH,
+  TRANSCRIPT_HOOK_PATH,
+  transcriptHookScript,
+  transcriptHookSettings,
+  transcriptsEndpoint,
+} from "../data/transcriptHook.ts";
+
 /** Stands in for the key until the viewer creates one. */
 const KEY_PLACEHOLDER = "<your agents key>";
 
@@ -25,9 +33,13 @@ interface AgentConfig {
   apply: string;
   /** What `includeContent` changes for this agent. */
   contentNote: string;
+  /** Whether the agent can upload its full transcripts. */
+  hasTranscripts: boolean;
+  /** The hook script that uploads them, when they are on: where it goes and how to save it. */
+  hook?: { path: string; mode: string; text: string };
 }
 
-function agentConfigs(endpoint: string, key: string, includeContent: boolean): AgentConfig[] {
+function agentConfigs(endpoint: string, key: string, includeContent: boolean, fullTranscripts: boolean): AgentConfig[] {
   const base = endpoint.replace(/\/v1\/logs$/, "");
   const claudeEnv: Record<string, string> = {
     CLAUDE_CODE_ENABLE_TELEMETRY: "1",
@@ -47,16 +59,20 @@ function agentConfigs(endpoint: string, key: string, includeContent: boolean): A
     otlpHeaders: { "x-agents-key": key },
   };
   if (!includeContent) gemini.logPrompts = false;
-  const claudeCode = JSON.stringify({ env: claudeEnv }, null, 2);
+  const claudeSettings = (scriptPath: string) =>
+    JSON.stringify(fullTranscripts ? { env: claudeEnv, ...transcriptHookSettings(scriptPath) } : { env: claudeEnv }, null, 2);
+  const script = transcriptHookScript(transcriptsEndpoint(base), key);
   return [
     {
       id: "claude-code",
       name: "Claude Code",
       where: <MergeInto file="~/.claude/settings.json" readers="Claude Code reads it in the Claude desktop app, the CLI and the IDE extensions." />,
       file: "~/.claude/settings.json",
-      text: claudeCode,
+      text: claudeSettings(TRANSCRIPT_HOOK_PATH),
       apply: "Start a new session. Sessions already open keep their old settings.",
       contentNote: "Prompts and tool inputs, such as commands and file paths.",
+      hasTranscripts: true,
+      hook: fullTranscripts ? { path: TRANSCRIPT_HOOK_PATH, mode: "700", text: script } : undefined,
     },
     {
       id: "codex",
@@ -70,6 +86,7 @@ function agentConfigs(endpoint: string, key: string, includeContent: boolean): A
       ].join("\n"),
       apply: "Quit and reopen Codex.",
       contentNote: "Prompts. Codex always sends tool calls and their output.",
+      hasTranscripts: false,
     },
     {
       id: "gemini-cli",
@@ -79,6 +96,7 @@ function agentConfigs(endpoint: string, key: string, includeContent: boolean): A
       text: JSON.stringify({ telemetry: gemini }, null, 2),
       apply: "Start Gemini CLI again.",
       contentNote: "Prompts.",
+      hasTranscripts: false,
     },
     {
       id: "team",
@@ -104,9 +122,11 @@ function agentConfigs(endpoint: string, key: string, includeContent: boolean): A
           </p>
         </>
       ),
-      text: claudeCode,
+      text: claudeSettings(MANAGED_TRANSCRIPT_HOOK_PATH),
       apply: "Each session that starts after the file arrives sends its events.",
       contentNote: "Prompts and tool inputs, such as commands and file paths.",
+      hasTranscripts: true,
+      hook: fullTranscripts ? { path: MANAGED_TRANSCRIPT_HOOK_PATH, mode: "755", text: script } : undefined,
     },
   ];
 }
@@ -125,7 +145,8 @@ function MergeInto({ file, readers }: { file: string; readers: string }) {
  * a placeholder stands where it goes. */
 export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey: string | undefined }) {
   const [includeContent, setIncludeContent] = useState(true);
-  const configs = agentConfigs(endpoint, agentKey ?? KEY_PLACEHOLDER, includeContent);
+  const [fullTranscripts, setFullTranscripts] = useState(false);
+  const configs = agentConfigs(endpoint, agentKey ?? KEY_PLACEHOLDER, includeContent, fullTranscripts);
   return (
     <div className="at-agent-setup">
       <Switch
@@ -147,13 +168,32 @@ export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey:
           <Tabs.Content key={config.id} value={config.id} className="at-agent-config">
             {config.where}
             {includeContent && <p className="at-note">Sends: {config.contentNote}</p>}
+            {config.hasTranscripts && (
+              <Switch checked={fullTranscripts} onCheckedChange={setFullTranscripts} label="Full transcripts" />
+            )}
+            {config.hook && (
+              <>
+                <p className="at-note">
+                  Sends each session's full transcript, with file contents, tool output and images, which can include
+                  secrets the agent read.
+                </p>
+                <p>
+                  Save this script as <code>{config.hook.path}</code>, then run{" "}
+                  <code>chmod {config.hook.mode} {config.hook.path}</code>. The settings below run it after every turn.
+                </p>
+                <div className="at-snippet">
+                  <pre className="at-code"><code>{agentKey ? <WithKeyMarked text={config.hook.text} agentKey={agentKey} /> : config.hook.text}</code></pre>
+                  <CopyButton value={config.hook.text} label="Copy the transcript script" />
+                </div>
+              </>
+            )}
             <div className="at-snippet">
               <pre className="at-code"><code>{agentKey ? <WithKeyMarked text={config.text} agentKey={agentKey} /> : config.text}</code></pre>
               <CopyButton value={config.text} label={`Copy the ${config.name} settings`} />
             </div>
             {config.file && (
               <p className="at-note at-copy-prompt">
-                <CopyButton value={setupPrompt(config.file, config.text)} label={`Copy a prompt that asks ${config.name} to add them`} />
+                <CopyButton value={setupPrompt(config.file, config.text, config.hook)} label={`Copy a prompt that asks ${config.name} to add them`} />
                 Or copy a prompt and ask {config.name} to add the settings itself.
               </p>
             )}
@@ -175,7 +215,10 @@ function WithKeyMarked({ text, agentKey }: { text: string; agentKey: string }) {
   ));
 }
 
-/** A prompt that has the agent merge its own settings into `file`, keeping the rest of it. */
-function setupPrompt(file: string, text: string): string {
-  return `Add these settings to ${file}, merging them into what the file already has and keeping every other setting. Create the file if it does not exist.\n\n${text}\n`;
+/** A prompt that has the agent merge its own settings into `file`, keeping the rest of it, and
+ * save the transcript script when there is one. */
+function setupPrompt(file: string, text: string, hook: AgentConfig["hook"]): string {
+  const settings = `Add these settings to ${file}, merging them into what the file already has and keeping every other setting. Create the file if it does not exist.\n\n${text}\n`;
+  if (!hook) return settings;
+  return `${settings}\nThen save this script as ${hook.path}, creating its folder, and run \`chmod ${hook.mode} ${hook.path}\`.\n\n${hook.text}`;
 }
