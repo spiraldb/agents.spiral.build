@@ -925,7 +925,6 @@ pub async fn save(
             Ok(version) => {
                 return Ok(Json(json!({
                     "name": version.name,
-                    "table": table_name(&version.name),
                     "saved": version.json(),
                 })));
             }
@@ -1014,7 +1013,6 @@ pub async fn list(
         .map(|latest| {
             json!({
                 "name": latest.name,
-                "table": table_name(&latest.name),
                 "versions": counts[latest.name.as_str()],
                 "latest": latest.json(),
             })
@@ -1044,7 +1042,6 @@ pub async fn dataset(
     }
     Ok(Json(json!({
         "name": name,
-        "table": table_name(&name),
         "versions": versions,
     })))
 }
@@ -1324,7 +1321,25 @@ mod tests {
         let table = write.finish().await.unwrap();
         let scan = table.scan(ScanOptions::default()).await.unwrap();
         let read = read_all(scan).await.unwrap();
+
+        // A later save's version holds only its own selection.
+        let emptied = table.delete_rows(None).await.unwrap().table;
+        let mut next = emptied.writer().await.unwrap();
+        next.append(shape(&ids(&["c"]), &events(), None, None).unwrap())
+            .await
+            .unwrap();
+        let next = next.finish().await.unwrap();
+        let replaced = read_all(next.scan(ScanOptions::default()).await.unwrap())
+            .await
+            .unwrap();
         std::fs::remove_dir_all(&directory).unwrap();
+        assert_eq!(
+            strings(column(&replaced, "session_id").unwrap().as_ref())
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
+            vec![Some("c")]
+        );
         assert_eq!(read.num_rows(), 2);
         assert_eq!(
             listed(&read, "events", 0, "tool_name"),

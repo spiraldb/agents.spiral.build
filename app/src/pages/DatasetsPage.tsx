@@ -5,6 +5,7 @@ import { Link } from "react-router-dom";
 
 import { ListSkeleton } from "../components/Skeletons.tsx";
 import {
+  datasetTable,
   isDatasetName,
   loadDataset,
   loadDatasets,
@@ -207,7 +208,8 @@ function Versions({ project, name }: { project: string; name: string }) {
   const now = useNow();
   if (loaded.status === "loading") return <ListSkeleton rows={2} />;
   if (loaded.status === "error") return <p className="at-error">Cannot read {name}: {loaded.error}</p>;
-  const { table, versions } = loaded.value;
+  const { versions } = loaded.value;
+  const table = datasetTable(name);
   const newest = versions[0];
   const snippet = pythonSnippet(project, table, newest.version);
   return (

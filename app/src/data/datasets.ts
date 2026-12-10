@@ -28,8 +28,6 @@ export interface DatasetVersion {
 
 export interface DatasetSummary {
   name: string;
-  /** The dataset's table in the Project. */
-  table: string;
   versions: number;
   latest: DatasetVersion;
 }
@@ -42,7 +40,6 @@ export interface DatasetList {
 
 export interface DatasetVersions {
   name: string;
-  table: string;
   versions: DatasetVersion[];
 }
 
@@ -52,10 +49,13 @@ export const loadDataset = (name: string) => api<DatasetVersions>(projectApi(`/d
 
 /** Save the sessions `filter` picks as dataset `name`'s next version. */
 export const saveDataset = (name: string, filter: DatasetFilter) =>
-  api<{ name: string; table: string; saved: DatasetVersion }>(projectApi("/datasets"), {
+  api<{ name: string; saved: DatasetVersion }>(projectApi("/datasets"), {
     method: "POST",
     body: JSON.stringify({ name, filter }),
   });
+
+/** Dataset `name`'s table in the Project, as the backend names it. */
+export const datasetTable = (name: string) => `dataset_${name}`;
 
 /** Whether `name` can name a dataset, as the backend checks it. */
 export const isDatasetName = (name: string) => /^[a-z][a-z0-9_]{0,47}$/.test(name);
