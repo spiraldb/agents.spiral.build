@@ -78,7 +78,7 @@ export function isFailure(result: TraceEvent | undefined): boolean {
 
 /**
  * What a marker event says, for the two kinds of event a transcript marks: a summary that replaced
- * a compacted stretch of the conversation, and a prompt the user queued while the agent worked.
+ * a compacted stretch of the conversation, and a prompt the developer queued while the agent worked.
  */
 export function markerText(event: TraceEvent): { label: string; text: string } | undefined {
   if (event.kind === "compaction" && event.response) return { label: "context summary", text: event.response };

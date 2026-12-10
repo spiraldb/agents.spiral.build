@@ -6,7 +6,8 @@ import { projectApi } from "./projects.ts";
 /** Session rows the fleet timeline draws at most. */
 export const FLEET_ROWS = 30;
 
-/** What a session was doing over a stretch of time. */
+/** What a session was doing over a stretch of time: `waiting` is human wait, the agent waiting on
+ * its developer. */
 export type SegmentKind = "model" | "tool" | "failed" | "waiting";
 
 export interface Segment {
@@ -87,7 +88,7 @@ export async function loadFleet(url: string): Promise<Fleet> {
 
 /**
  * A session's events as segments: each model request and tool call over the time it took, and
- * each wait from a response to the user's next prompt when nothing ran between them. A model
+ * each human wait, from a response to the developer's next prompt when nothing ran between them. A model
  * request without a duration answers the prompt or tool result before it. A request and the
  * response it returned can share a time, so neither depends on which of the two comes first.
  */
@@ -181,7 +182,7 @@ export function fleetRows(fleet: Fleet, limit = FLEET_ROWS): { rows: FleetRow[];
   return { rows, drawn, notDrawn: counted === undefined ? undefined : Math.max(0, counted - drawn) };
 }
 
-/** How the drawn rows spent their time in the range: model requests, tools and waits, in ms. */
+/** How the drawn rows spent their time in the range: model requests, tools and human waits, in ms. */
 export function timeSpent(rows: readonly FleetRow[], fromMs: number, toMs: number): Record<"model" | "tool" | "waiting", number> {
   const spent = { model: 0, tool: 0, waiting: 0 };
   for (const row of rows) {

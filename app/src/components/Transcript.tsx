@@ -84,7 +84,7 @@ function order(item: Item): number {
 function Message({ event: e, origin }: { event: ConversationEvent; origin: number }) {
   const marker = markerText(e);
   const isUser = e.kind === "prompt" || e.kind === "queued_prompt";
-  const author: ReactNode = marker ? marker.label.replace(/^./, (c) => c.toUpperCase()) : isUser ? "You" : agentName(e.agent);
+  const author: ReactNode = marker ? marker.label.replace(/^./, (c) => c.toUpperCase()) : isUser ? "Developer" : agentName(e.agent);
   const tokens = usageOf(e);
   const meta = !isUser && !marker ? [modelName(e.model), tokens > 0 ? `${compact(tokens)} tokens` : undefined].filter(Boolean).join(" · ") : undefined;
   return (

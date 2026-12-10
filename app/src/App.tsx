@@ -26,7 +26,7 @@ import { session, useSession, type SessionState } from "./spiral/session.ts";
 
 const PRODUCT = "Agents";
 const SIDEBAR_STORAGE_KEY = "agent-traces.sidebar";
-const LEDE = "See what your coding agents do, from the OpenTelemetry logs they send to Spiral.";
+const LEDE = "See what a team's coding agents do and cost, from the OpenTelemetry logs they send to Spiral.";
 
 export function App() {
   const state = useSession();

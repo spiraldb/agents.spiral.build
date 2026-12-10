@@ -56,7 +56,7 @@ export function Clamped({ children }: { children: ReactNode }) {
   );
 }
 
-/** A message: who wrote it and when on one muted line, then its text. The user's sit on a subtle
+/** A message: who wrote it and when on one muted line, then its text. The developer's sit on a subtle
  * surface; the agent's on the page. */
 export function MessageBlock({ author, at, meta, isUser, children }: {
   author: ReactNode;
