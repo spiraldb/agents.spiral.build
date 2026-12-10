@@ -1,13 +1,27 @@
 import { Page, PagePanel } from "@spiraldb/appkit";
-import { Card, DescriptionItem, DescriptionList } from "@spiraldb/react/controls";
-import { Fragment, useState, type ReactNode } from "react";
+import { Card, DescriptionItem, DescriptionList, Metric, SearchField } from "@spiraldb/react/controls";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useSearchParams } from "react-router-dom";
 
-import { EmptyRange, LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
-import { ListSkeleton, TableSkeleton, type SkeletonColumn } from "../components/Skeletons.tsx";
+import { LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
+import { ListSkeleton, TableSkeleton, TilesSkeleton, type SkeletonColumn } from "../components/Skeletons.tsx";
 import { callsUrl, loadCalls, type CallFilter } from "../data/calls.ts";
-import { agentsOf, useExposure, type CommandClass, type Exposure, type FlagRow, type McpRow, type PathRow, type ProgramRow, type Reach } from "../data/exposure.ts";
-import { useLoad } from "../data/load.ts";
-import type { Selection } from "../data/selection.ts";
+import {
+  VIEWS,
+  useExposureTotals,
+  useExposureView,
+  type CommandClass,
+  type ExposureTotals,
+  type McpRow,
+  type PathRow,
+  type ProgramRow,
+  type Reach,
+  type RiskyRow,
+  type ViewId,
+  type ViewRows,
+} from "../data/exposure.ts";
+import { useLoad, type Loaded } from "../data/load.ts";
+import { useSelection, type Selection } from "../data/selection.ts";
 import { agentName, ago, compact, count, repoName } from "../format.ts";
 import { CallRow } from "./UsagePage.tsx";
 
@@ -18,26 +32,55 @@ interface Picked {
   filter: CallFilter;
 }
 
+/** What each view is called, what its rows are, and what its total counts. */
+const VIEW_SPECS: Record<ViewId, { label: string; rows: [string, string]; what: string }> = {
+  sensitive: { label: "Sensitive files", rows: ["sensitive path", "sensitive paths"], what: "tool calls that named a sensitive path" },
+  files: { label: "Files", rows: ["path", "paths"], what: "tool calls that named a path" },
+  risky: { label: "Risky commands", rows: ["pattern", "patterns"], what: "shell commands that matched a destructive or network pattern" },
+  commands: { label: "Commands", rows: ["program", "programs"], what: "shell commands" },
+  mcp: { label: "MCP servers", rows: ["MCP tool", "MCP tools"], what: "MCP calls" },
+};
+
 const CLASS_LABELS: Record<CommandClass, string> = { destructive: "Destructive", egress: "Network" };
 
-/** What the agents' tools touched across the team in the range: files, shell commands and MCP
- * servers, each row opening the newest tool calls behind it. */
+/** How long the search box waits for typing to stop before it reads. */
+const SEARCH_AFTER_MS = 300;
+
+const plural = (n: number, [one, many]: [string, string]) => `${compact(n)} ${n === 1 ? one : many}`;
+
+const when = (at: number) =>
+  new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
+
+/** What the agents' tools touched across the team in the range: a total per view, each the
+ * selector of one table of its most used rows, each row opening the newest tool calls behind it. */
 export function ExposurePage() {
-  const { selection, loaded, exposure } = useExposure();
+  const selection = useSelection();
+  const [params, setParams] = useSearchParams();
+  const view: ViewId = VIEWS.find((v) => v === params.get("view")) ?? VIEWS[0];
+  const q = params.get("q") ?? "";
+  const totals = useExposureTotals(selection);
+  const loaded = useExposureView(selection, view, q);
   const [picked, setPicked] = useState<{ key: string; row: Picked }>();
-  const pickedRow = picked?.key === selection.query.toString() ? picked.row : undefined;
-  const pick = (row: Picked) => setPicked({ key: selection.query.toString(), row });
-  const isEmpty =
-    exposure &&
-    exposure.files.paths.length + exposure.commands.programs.length + exposure.mcp.tools.length === 0 &&
-    !exposure.commands.unrecorded &&
-    exposure.commands.isAvailable &&
-    exposure.mcp.isAvailable;
+  const pickKey = `${view}/${q}/${selection.query}`;
+  const pickedRow = picked?.key === pickKey ? picked.row : undefined;
+  const set = (name: "view" | "q", value: string | undefined) =>
+    setParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (value) next.set(name, value);
+        else next.delete(name);
+        if (name === "view") next.delete("q");
+        return next;
+      },
+      { replace: true },
+    );
+  const page = loaded.status === "ready" ? loaded.value : undefined;
+  const agents = [...new Set((page?.rows ?? []).flatMap((r) => r.agents))].sort();
   return (
     <Page
       layout="workspace"
       title="Exposure"
-      description="The files, shell commands and MCP servers your agents' tools reached in the range."
+      description="The files, shell commands and MCP servers your agents' tools reached in the range. Each total counts tool calls; each table shows the most used rows, by sessions then calls."
       panel={
         pickedRow && (
           <PagePanel title={pickedRow.title} onClose={() => setPicked(undefined)}>
@@ -46,60 +89,146 @@ export function ExposurePage() {
         )
       }
     >
-      <SelectionBar selection={selection} agents={agentsOf(exposure)}>
+      <SelectionBar selection={selection} agents={agents}>
         <ReadTime loaded={loaded} />
       </SelectionBar>
-      <LoadState loaded={loaded} what="what the agents touched" />
-      {loaded.status === "loading" && (
-        <div className="at-exposure">
-          {SKELETONS.map(({ title, columns }) => (
-            <Card key={title} title={title} aria-busy="true">
-              <TableSkeleton columns={columns} rows={6} />
-            </Card>
-          ))}
-        </div>
+      <LoadState loaded={totals} what="the totals" />
+      {totals.status === "loading" ? (
+        <TilesSkeleton count={VIEWS.length} />
+      ) : (
+        totals.status === "ready" && <Tiles totals={totals.value} view={view} onSelect={(v) => set("view", v === VIEWS[0] ? undefined : v)} />
       )}
-      {exposure &&
-        (isEmpty ? (
-          <EmptyRange what="tool calls that name a file, command or MCP server" />
-        ) : (
-          <div className={["at-exposure", staleClass(loaded)].filter(Boolean).join(" ")}>
-            <FilesCard files={exposure.files} patterns={exposure.patterns.paths} onPick={pick} />
-            <CommandsCard commands={exposure.commands} patterns={exposure.patterns.commands} onPick={pick} />
-            <McpCard mcp={exposure.mcp} onPick={pick} />
-          </div>
-        ))}
+      <ViewCard
+        key={view}
+        view={view}
+        q={q}
+        onSearch={(value) => set("q", value || undefined)}
+        loaded={loaded}
+        totals={totals.status === "ready" ? totals.value : undefined}
+        onPick={(row) => setPicked({ key: pickKey, row })}
+      />
     </Page>
   );
 }
 
-const REACH_COLUMNS: readonly SkeletonColumn[] = [
+function Tiles({ totals, view, onSelect }: { totals: ExposureTotals; view: ViewId; onSelect: (view: ViewId) => void }) {
+  return (
+    <div className="at-metrics" role="group" aria-label="Views">
+      {VIEWS.map((v) => {
+        const calls = totals.calls[v];
+        return (
+          <Metric
+            key={v}
+            className="at-tile"
+            label={VIEW_SPECS[v].label}
+            value={calls === null ? "—" : compact(calls)}
+            unit={calls === null ? undefined : calls === 1 ? "call" : "calls"}
+            title={calls === null ? "Not recorded for this Project yet" : `${count(calls)} ${VIEW_SPECS[v].what}`}
+            role="button"
+            tabIndex={0}
+            aria-pressed={v === view}
+            onClick={() => onSelect(v)}
+            onKeyDown={(e) => {
+              if (e.key !== "Enter" && e.key !== " ") return;
+              e.preventDefault();
+              onSelect(v);
+            }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
+/** A search box that reads once typing stops. */
+function Search({ q, label, onSearch }: { q: string; label: string; onSearch: (value: string) => void }) {
+  const [value, setValue] = useState(q);
+  const search = useRef(onSearch);
+  search.current = onSearch;
+  useEffect(() => setValue(q), [q]);
+  useEffect(() => {
+    if (value.trim() === q) return;
+    const timer = setTimeout(() => search.current(value.trim()), SEARCH_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [value, q]);
+  return <SearchField label={label} value={value} onValueChange={setValue} />;
+}
+
+const SEARCH_LABELS: Record<ViewId, string> = {
+  sensitive: "Search paths",
+  files: "Search paths",
+  risky: "Search commands",
+  commands: "Search programs",
+  mcp: "Search servers and tools",
+};
+
+/** The selected view's table: its most used rows, how many there are, and why it may hold fewer. */
+function ViewCard<V extends ViewId>({ view, q, onSearch, loaded, totals, onPick }: {
+  view: V;
+  q: string;
+  onSearch: (value: string) => void;
+  loaded: Loaded<{ isAvailable: boolean; isTruncated: boolean; total: number; rows: ViewRows[V][] }>;
+  totals: ExposureTotals | undefined;
+  onPick: (row: Picked) => void;
+}) {
+  const spec = VIEW_SPECS[view];
+  const page = loaded.status === "ready" ? loaded.value : undefined;
+  const title = !page
+    ? spec.label
+    : page.total === 0
+      ? q
+        ? `No ${spec.rows[1]} contain “${q}”`
+        : `No ${spec.rows[1]} in this range`
+      : page.rows.length < page.total
+        ? `${compact(page.rows.length)} of ${plural(page.total, spec.rows)}, by sessions`
+        : `${plural(page.total, spec.rows)}, by sessions`;
+  return (
+    <Card className="at-exposure-card" title={title} actions={<Search q={q} label={SEARCH_LABELS[view]} onSearch={onSearch} />}>
+      <LoadState loaded={loaded} what={spec.label.toLowerCase()} />
+      {loaded.status === "loading" && <TableSkeleton columns={SKELETONS[view]} rows={10} />}
+      {page && (
+        <div className={staleClass(loaded)}>
+          {page.isTruncated && <TruncatedNote />}
+          {!page.isAvailable && (
+            <p className="at-note">This Project's events table records {spec.label.toLowerCase()} from its next write on. Tool calls stored before then are not counted here.</p>
+          )}
+          {page.rows.length > 0 && <Rows view={view} rows={page.rows} onPick={onPick} />}
+          <Notes view={view} totals={totals} rows={page.rows} />
+        </div>
+      )}
+    </Card>
+  );
+}
+
+function Rows<V extends ViewId>({ view, rows, onPick }: { view: V; rows: ViewRows[V][]; onPick: (row: Picked) => void }) {
+  switch (view) {
+    case "sensitive":
+    case "files":
+      return <PathTable rows={rows as PathRow[]} isSensitive={view === "sensitive"} onPick={onPick} />;
+    case "risky":
+      return <RiskyTable rows={rows as RiskyRow[]} onPick={onPick} />;
+    case "commands":
+      return <ProgramTable rows={rows as ProgramRow[]} onPick={onPick} />;
+    default:
+      return <McpTable rows={rows as McpRow[]} onPick={onPick} />;
+  }
+}
+
+const REACH: readonly SkeletonColumn[] = [
   { label: "Calls", isNum: true },
   { label: "Sessions", isNum: true },
   { label: "People", isNum: true },
 ];
 
-const SKELETONS: readonly { title: string; columns: readonly SkeletonColumn[] }[] = [
-  { title: "Files", columns: [{ label: "Path", width: "80%" }, { label: "Reads", isNum: true }, { label: "Searches", isNum: true }, { label: "Edits", isNum: true }, ...REACH_COLUMNS.slice(1)] },
-  { title: "Commands", columns: [{ label: "Program", width: "40%" }, ...REACH_COLUMNS, { label: "Agents", width: "60%" }] },
-  { title: "MCP servers", columns: [{ label: "Tool", width: "50%" }, ...REACH_COLUMNS, { label: "Agents", width: "60%" }] },
-];
+const SKELETONS: Record<ViewId, readonly SkeletonColumn[]> = {
+  sensitive: [{ label: "Path", width: "80%" }, { label: "Matched", width: "60%" }, ...REACH],
+  files: [{ label: "Path", width: "80%" }, { label: "Reads", isNum: true }, { label: "Searches", isNum: true }, { label: "Edits", isNum: true }, ...REACH.slice(1)],
+  risky: [{ label: "Pattern", width: "40%" }, { label: "Matched", width: "40%" }, ...REACH, { label: "Examples", width: "80%" }],
+  commands: [{ label: "Program", width: "40%" }, ...REACH, { label: "Agents", width: "60%" }],
+  mcp: [{ label: "Server", width: "40%" }, { label: "Tool", width: "50%" }, ...REACH, { label: "Agents", width: "60%" }],
+};
 
-const plural = (n: number, one: string, many = `${one}s`) => `${compact(n)} ${n === 1 ? one : many}`;
-
-const when = (at: number) =>
-  new Date(at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false });
-
-/** Why a section reads nothing yet: the Project's table has not gained its columns. */
-function NotRecorded({ what }: { what: string }) {
-  return (
-    <p className="at-note">
-      This Project's events table records {what} from its next write on. Tool calls stored before then are not counted here.
-    </p>
-  );
-}
-
-/** A row's sessions and people, in the table's trailing columns. */
+/** A row's calls, sessions and people. */
 function ReachCells({ reach, withCalls = true }: { reach: Reach; withCalls?: boolean }) {
   return (
     <>
@@ -122,262 +251,199 @@ function Opens({ children, onOpen, className }: { children: ReactNode; onOpen: (
 
 const Count = ({ n }: { n: number }) => (n ? <>{compact(n)}</> : <span className="at-empty">—</span>);
 
-function FilesCard({ files, patterns, onPick }: {
-  files: Exposure["files"];
-  patterns: Exposure["patterns"]["paths"];
-  onPick: (row: Picked) => void;
-}) {
-  const sensitive = files.paths.filter((p) => p.sensitive);
-  const others = files.paths.filter((p) => !p.sensitive);
-  const byRepo = new Map<string | null, PathRow[]>();
-  for (const p of others) byRepo.set(p.repo, [...(byRepo.get(p.repo) ?? []), p]);
-  const title =
-    files.pathCount === 0
-      ? "No tool named a file in this range"
-      : sensitive.length
-        ? `Agents opened ${plural(sensitive.length, "sensitive path")} among the ${plural(files.pathCount, "path")} their tools named`
-        : `Agents' tools named ${plural(files.pathCount, "path")}, none of them sensitive`;
-  const open = (p: PathRow) => () => onPick({ title: p.path, reach: p, filter: { file: p.path } });
-  const row = (p: PathRow, isNested: boolean) => (
-    <tr key={`${p.repo}\u0000${p.path}`}>
-      <td className={`at-mono at-exposure-path${isNested ? " is-nested" : ""}`}>
-        <Opens onOpen={open(p)}>{p.path}</Opens>
-        {p.sensitive && <span className="at-exposure-flag is-destructive">{p.sensitive}</span>}
-      </td>
-      <td className="is-num"><Count n={p.reads} /></td>
-      <td className="is-num"><Count n={p.searches} /></td>
-      <td className="is-num"><Count n={p.edits} /></td>
-      <ReachCells reach={p} withCalls={false} />
-    </tr>
-  );
+/** `path` from its repository's root when the path names the repository's directory, else whole. */
+function shownPath(repo: string | null, path: string): string {
+  const name = repo?.replace(/\/+$/, "").replace(/\.git$/, "").split("/").pop();
+  if (!name) return path;
+  const at = path.indexOf(`/${name}/`);
+  return at < 0 ? path : path.slice(at + name.length + 2);
+}
+
+function PathTable({ rows, isSensitive, onPick }: { rows: PathRow[]; isSensitive: boolean; onPick: (row: Picked) => void }) {
+  const hasRepo = rows.some((r) => r.repo);
   return (
-    <Card className="at-exposure-card" title={title}>
-      {files.isTruncated && <TruncatedNote />}
-      {files.pathCount > 0 && (
-        <div className="at-exposure-scroll">
-          <table className="at-table">
-            <thead>
-              <tr>
-                <th>Path</th>
-                <th className="is-num">Reads</th>
-                <th className="is-num">Searches</th>
-                <th className="is-num">Edits</th>
-                <th className="is-num">Sessions</th>
-                <th className="is-num">People</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sensitive.length > 0 && (
-                <>
-                  <tr className="at-files-dir"><td colSpan={6}>Sensitive</td></tr>
-                  {sensitive.map((p) => row(p, true))}
-                </>
-              )}
-              {[...byRepo].map(([repo, paths]) => (
-                <Fragment key={repo ?? ""}>
-                  <tr className="at-files-dir"><td colSpan={6}>{repo ? (repoName(repo) ?? repo) : "Repository not reported"}</td></tr>
-                  {paths.map((p) => row(p, true))}
-                </Fragment>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      <p className="at-note">
-        {files.paths.length < files.pathCount && `The ${compact(files.paths.length)} most used of ${compact(files.pathCount)} paths. `}
-        Claude Code reports the paths its file tools read, search and edit when tool details are on (<code>OTEL_LOG_TOOL_DETAILS=1</code>), and Gemini CLI always does. Codex reads and edits through shell commands and patches, so its files show only under Commands. Agents report the repository only when configured to.
-      </p>
-      <details className="at-exposure-patterns">
-        <summary className="at-note">What counts as sensitive</summary>
-        <ul>
-          {patterns.map((p) => (
-            <li key={p.name}>
-              {p.name} <code className="at-muted">{p.pattern}</code>
-            </li>
-          ))}
-        </ul>
-      </details>
-    </Card>
+    <table className="at-table at-exposure-table">
+      <thead>
+        <tr>
+          <th>Path</th>
+          {hasRepo && <th>Repository</th>}
+          {isSensitive && <th>Matched</th>}
+          <th className="is-num">Reads</th>
+          <th className="is-num">Searches</th>
+          <th className="is-num">Edits</th>
+          <th className="is-num">Sessions</th>
+          <th className="is-num">People</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((p) => (
+          <tr key={`${p.repo}\u0000${p.path}`}>
+            <td className="at-mono at-exposure-name" title={p.path}>
+              <Opens onOpen={() => onPick({ title: p.path, reach: p, filter: { file: p.path } })}>{shownPath(p.repo, p.path)}</Opens>
+            </td>
+            {hasRepo && <td className="at-muted at-exposure-name">{p.repo ? (repoName(p.repo) ?? p.repo) : ""}</td>}
+            {isSensitive && <td className="at-muted">{p.matched}</td>}
+            <td className="is-num"><Count n={p.reads} /></td>
+            <td className="is-num"><Count n={p.searches} /></td>
+            <td className="is-num"><Count n={p.edits} /></td>
+            <ReachCells reach={p} withCalls={false} />
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 
-function CommandsCard({ commands, patterns, onPick }: {
-  commands: Exposure["commands"];
-  patterns: Exposure["patterns"]["commands"];
-  onPick: (row: Picked) => void;
-}) {
-  const classOf = new Map(patterns.map((p) => [p.name, p.class]));
-  const flaggedCalls = commands.flagged.reduce((sum, f) => sum + f.calls, 0);
-  const { unrecorded, recordedFrom } = commands;
-  const title = !commands.isAvailable
-    ? "Shell commands are not recorded yet"
-    : commands.programCount === 0
-      ? unrecorded
-        ? "No shell command was recorded in this range"
-        : "No agent ran a shell command in this range"
-      : flaggedCalls
-        ? `${plural(flaggedCalls, "command")} matched a destructive or network pattern, across ${plural(commands.programCount, "program")}`
-        : `No command matched a destructive or network pattern, across ${plural(commands.programCount, "program")}`;
-  const examples = (row: { examples: string[] }) => (
-    <td className="at-mono at-exposure-examples">
-      {row.examples.map((e) => (
-        <div key={e}>{e}</div>
-      ))}
-    </td>
-  );
+function RiskyTable({ rows, onPick }: { rows: RiskyRow[]; onPick: (row: Picked) => void }) {
   return (
-    <Card className="at-exposure-card" title={title}>
-      {commands.isTruncated && <TruncatedNote />}
-      {!commands.isAvailable && <NotRecorded what="shell commands" />}
-      {unrecorded && (
-        <p className="at-note">
-          {plural(unrecorded.calls, "shell call")} in this range carry no command
-          {recordedFrom === null
-            ? ": they were stored before commands were recorded, or the agent kept its tool input back."
-            : unrecorded.lastSeen < recordedFrom
-              ? `, all from before commands were first recorded here, at ${when(recordedFrom)}.`
-              : `: the agent kept its tool input back, or they were stored before commands were first recorded here, at ${when(recordedFrom)}.`}
-        </p>
-      )}
-      {commands.flagged.length > 0 && (
-        <div className="at-table-scroll">
-          <table className="at-table">
-            <thead>
-              <tr>
-                <th>Flagged</th>
-                <th className="is-num">Calls</th>
-                <th className="is-num">Sessions</th>
-                <th className="is-num">People</th>
-                <th>Examples</th>
-              </tr>
-            </thead>
-            <tbody>
-              {commands.flagged.map((f: FlagRow) => {
-                const kind = classOf.get(f.flag);
-                return (
-                  <tr key={f.flag}>
-                    <td>
-                      <Opens className="at-mono" onOpen={() => onPick({ title: f.flag, reach: f, filter: { flag: f.flag } })}>{f.flag}</Opens>
-                      {kind && <span className={`at-exposure-flag is-${kind}`}>{CLASS_LABELS[kind]}</span>}
-                    </td>
-                    <ReachCells reach={f} />
-                    {examples(f)}
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {commands.programs.length > 0 && (
-        <div className="at-exposure-scroll">
-          <table className="at-table">
-            <thead>
-              <tr>
-                <th>Program</th>
-                <th className="is-num">Calls</th>
-                <th className="is-num">Sessions</th>
-                <th className="is-num">People</th>
-                <th>Agents</th>
-              </tr>
-            </thead>
-            <tbody>
-              {commands.programs.map((p: ProgramRow) => (
-                <tr key={p.program}>
-                  <td className="at-mono">
-                    <Opens onOpen={() => onPick({ title: p.program, reach: p, filter: { program: p.program } })}>{p.program}</Opens>
-                  </td>
-                  <ReachCells reach={p} />
-                  <td>{p.agents.map(agentName).join(", ")}</td>
-                </tr>
+    <table className="at-table at-exposure-table">
+      <thead>
+        <tr>
+          <th>Pattern</th>
+          <th>Matched</th>
+          <th className="is-num">Calls</th>
+          <th className="is-num">Sessions</th>
+          <th className="is-num">People</th>
+          <th>Examples</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((f) => (
+          <tr key={f.flag}>
+            <td className="at-mono">
+              <Opens onOpen={() => onPick({ title: f.flag, reach: f, filter: { flag: f.flag } })}>{f.flag}</Opens>
+            </td>
+            <td className="at-muted">
+              {f.class === "destructive" && <span className="at-exposure-dot" aria-hidden="true" />}
+              {f.class && CLASS_LABELS[f.class]}
+            </td>
+            <ReachCells reach={f} />
+            <td className="at-mono at-exposure-examples">
+              {f.examples.map((e) => (
+                <div key={e}>{e}</div>
               ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      <p className="at-note">
-        {commands.programs.length < commands.programCount && `The ${compact(commands.programs.length)} most used of ${compact(commands.programCount)} programs. `}
-        Claude Code reports its Bash commands when tool details are on; Codex and Gemini CLI always report theirs. A command is flagged by the first pattern it matches anywhere in it, destructive patterns first.
-      </p>
-      <details className="at-exposure-patterns">
-        <summary className="at-note">What is flagged</summary>
-        <ul>
-          {patterns.map((p) => (
-            <li key={p.name}>
-              <span className={`at-exposure-flag is-${p.class}`}>{CLASS_LABELS[p.class]}</span> {p.name}
-            </li>
-          ))}
-        </ul>
-      </details>
-    </Card>
+            </td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
   );
 }
 
-function McpCard({ mcp, onPick }: { mcp: Exposure["mcp"]; onPick: (row: Picked) => void }) {
-  const byServer = new Map<string | null, McpRow[]>();
-  for (const t of mcp.tools) byServer.set(t.server, [...(byServer.get(t.server) ?? []), t]);
-  const named = [...byServer.keys()].filter((s) => s !== null).length;
-  const title = !mcp.isAvailable
-    ? "MCP calls are not recorded yet"
-    : mcp.tools.length === 0
-      ? "No agent called an MCP server in this range"
-      : named
-        ? `Agents called ${plural(mcp.tools.length, "tool")} on ${plural(named, "MCP server")}`
-        : `Agents called MCP tools, but reported no server`;
+function ProgramTable({ rows, onPick }: { rows: ProgramRow[]; onPick: (row: Picked) => void }) {
+  return (
+    <table className="at-table at-exposure-table">
+      <thead>
+        <tr>
+          <th>Program</th>
+          <th className="is-num">Calls</th>
+          <th className="is-num">Sessions</th>
+          <th className="is-num">People</th>
+          <th>Agents</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((p) => (
+          <tr key={p.program}>
+            <td className="at-mono at-exposure-name">
+              <Opens onOpen={() => onPick({ title: p.program, reach: p, filter: { program: p.program } })}>{p.program}</Opens>
+            </td>
+            <ReachCells reach={p} />
+            <td>{p.agents.map(agentName).join(", ")}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function McpTable({ rows, onPick }: { rows: McpRow[]; onPick: (row: Picked) => void }) {
   const filterOf = (t: McpRow): CallFilter | undefined => {
     if (t.server) return t.tool ? { mcp_server: t.server, mcp_tool: t.tool } : { mcp_server: t.server };
     // Claude Code's calls whose server it keeps back.
     return t.tool ? undefined : { tool: "mcp_tool" };
   };
   return (
-    <Card className="at-exposure-card" title={title}>
-      {mcp.isTruncated && <TruncatedNote />}
-      {!mcp.isAvailable && <NotRecorded what="MCP servers and tools" />}
-      {mcp.tools.length > 0 && (
-        <div className="at-exposure-scroll">
-          <table className="at-table">
-            <thead>
-              <tr>
-                <th>Tool</th>
-                <th className="is-num">Calls</th>
-                <th className="is-num">Sessions</th>
-                <th className="is-num">People</th>
-                <th>Agents</th>
-                <th className="is-num">Last called</th>
-              </tr>
-            </thead>
-            <tbody>
-              {[...byServer].map(([server, tools]) => (
-                <Fragment key={server ?? ""}>
-                  <tr className="at-files-dir"><td colSpan={6}>{server ?? "Server not reported"}</td></tr>
-                  {tools.map((t) => {
-                    const filter = filterOf(t);
-                    const name = t.tool ?? "Tool not reported";
-                    return (
-                      <tr key={`${server}\u0000${t.tool}`}>
-                        <td className="at-mono is-nested">
-                          <Opens onOpen={filter && (() => onPick({ title: server ? `${server} · ${name}` : name, reach: t, filter }))}>{name}</Opens>
-                        </td>
-                        <ReachCells reach={t} />
-                        <td>{t.agents.map(agentName).join(", ")}</td>
-                        <td className="is-num">{ago(t.lastSeen, Date.now())}</td>
-                      </tr>
-                    );
-                  })}
-                </Fragment>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      <p className="at-note">
-        Claude Code names an MCP call's server and tool only when tool details are on; without them its calls show under Server not reported. Codex and Gemini CLI always name the server.
-        {byServer.has(null) &&
-          (mcp.recordedFrom === null
-            ? " Calls stored before servers were recorded also show under Server not reported."
-            : ` Calls stored before servers were first recorded here, at ${when(mcp.recordedFrom)}, also show under Server not reported.`)}
-      </p>
-    </Card>
+    <table className="at-table at-exposure-table">
+      <thead>
+        <tr>
+          <th>Server</th>
+          <th>Tool</th>
+          <th className="is-num">Calls</th>
+          <th className="is-num">Sessions</th>
+          <th className="is-num">People</th>
+          <th>Agents</th>
+          <th className="is-num">Last called</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((t) => {
+          const filter = filterOf(t);
+          const name = t.tool ?? "Not reported";
+          return (
+            <tr key={`${t.server}\u0000${t.tool}`}>
+              <td className={t.server ? "at-mono at-exposure-name" : "at-muted"}>{t.server ?? "Not reported"}</td>
+              <td className={t.tool ? "at-mono at-exposure-name" : "at-muted"}>
+                <Opens onOpen={filter && (() => onPick({ title: t.server ? `${t.server} · ${name}` : name, reach: t, filter }))}>{name}</Opens>
+              </td>
+              <ReachCells reach={t} />
+              <td>{t.agents.map(agentName).join(", ")}</td>
+              <td className="is-num">{ago(t.lastSeen, Date.now())}</td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
+  );
+}
+
+/** What a view counts, what agents report, and from when the newer columns were found. */
+function Notes({ view, totals, rows }: { view: ViewId; totals: ExposureTotals | undefined; rows: ViewRows[ViewId][] }) {
+  const notes: ReactNode[] = [];
+  if (view === "sensitive" || view === "files") {
+    notes.push(
+      "Claude Code reports the paths its file tools read, search and edit when tool details are on (OTEL_LOG_TOOL_DETAILS=1), and Gemini CLI always does. Codex reads and edits through shell commands and patches, so its files show only under Commands.",
+    );
+  }
+  if (view === "sensitive" && totals) {
+    notes.push(`A path is sensitive when it matches one of: ${totals.patterns.paths.map((p) => p.name).join(", ")}. Templates such as .env.example or secrets.sample.yaml are not.`);
+  }
+  if ((view === "risky" || view === "commands") && totals) {
+    const { unrecorded, recordedFrom } = totals.commands;
+    notes.push("Claude Code reports its Bash commands when tool details are on; Codex and Gemini CLI always report theirs.");
+    if (view === "risky") {
+      notes.push(`A command matches the first pattern it contains anywhere, destructive patterns first: ${totals.patterns.commands.map((p) => p.name).join(", ")}.`);
+    }
+    if (unrecorded) {
+      const calls = plural(unrecorded.calls, ["shell call", "shell calls"]);
+      notes.push(
+        recordedFrom === null
+          ? `${calls} in this range carry no command: they were stored before commands were recorded, or the agent kept its tool input back.`
+          : unrecorded.lastSeen !== null && unrecorded.lastSeen < recordedFrom
+            ? `${calls} in this range carry no command, all from before commands were first recorded here, at ${when(recordedFrom)}.`
+            : `${calls} in this range carry no command: the agent kept its tool input back, or they were stored before commands were first recorded here, at ${when(recordedFrom)}.`,
+      );
+    }
+  }
+  if (view === "mcp") {
+    notes.push("Claude Code names an MCP call's server and tool only when tool details are on; Codex and Gemini CLI always name the server.");
+    if (totals && rows.some((r) => (r as McpRow).server === null)) {
+      const from = totals.mcp.recordedFrom;
+      notes.push(
+        from === null
+          ? "Calls stored before servers were recorded also show without a server."
+          : `Calls stored before servers were first recorded here, at ${when(from)}, also show without a server.`,
+      );
+    }
+  }
+  return (
+    <>
+      {notes.map((note, i) => (
+        <p key={i} className="at-note">
+          {note}
+        </p>
+      ))}
+    </>
   );
 }
 

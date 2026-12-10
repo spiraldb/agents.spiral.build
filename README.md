@@ -49,18 +49,19 @@ The app has five pages, each for the Project picked in the top bar:
   repository, a table lists each one's sessions, cost, tokens and tool failure rate; below the
   chart, failure rates by tool and by model. The page opens on cost while list prices cover at
   least half the range's tokens, and on tokens otherwise.
-- **Exposure** (`/exposure`): what the agents' tools reached across the team in the range: the
-  paths they read, searched and edited, by repository, with sensitive paths (environment files,
-  keys, cloud and registry credentials, kube configs, shell history) first; shell commands by the
-  program they start, with those that match a destructive or network pattern first; and the MCP
-  servers and tools they called. Each row counts its calls, sessions and people, and opens the
-  newest calls behind it. The patterns are one list each in `backend/src/exposure.rs`. Claude Code
-  reports paths, commands and MCP servers only with `OTEL_LOG_TOOL_DETAILS=1`; Codex reports
-  commands and MCP servers but no paths, since it reads and edits through the shell and patches.
-  The receiver reads each shell call's command and program, and each MCP call's server and tool,
-  into columns of their own, so the page never parses tool input; a Project's table gains those
-  columns on its first write after they were added, and the page says from when in the range it
-  found them.
+- **Exposure** (`/exposure`): what the agents' tools reached across the team in the range. A
+  row of totals, each the range's tool calls behind one view, selects a table: sensitive files
+  (environment files, keys, cloud and registry credentials, kube configs, shell history, files
+  named as secrets; templates such as `.env.example` are not), all files, risky commands (those
+  that match a destructive or network pattern), commands by the program they start, and MCP
+  servers and tools. A table holds its 50 most used rows, by sessions then calls, with how many
+  there are and a search for the rest; each row opens the newest calls behind it. The patterns
+  are one list each in `backend/src/exposure.rs`. Claude Code reports paths, commands and MCP
+  servers only with `OTEL_LOG_TOOL_DETAILS=1`; Codex reports commands and MCP servers but no
+  paths, since it reads and edits through the shell and patches. The receiver reads each shell
+  call's command and program, and each MCP call's server and tool, into columns of their own, so
+  the page never parses tool input; a Project's table gains those columns on its first write
+  after they were added, and the page says from when in the range it found them.
 - **Datasets** (`/datasets`): saves the sessions a filter picks as a named, versioned table of
   the Project, for evals and replay, and lists each dataset's versions with how to read them in
   Python. See [Datasets](#datasets).

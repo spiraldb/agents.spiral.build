@@ -172,7 +172,8 @@ fn project_routes() -> Router<AppState> {
             get(conversations::conversation),
         )
         .route("/calls", get(calls::calls))
-        .route("/exposure", get(exposure::exposure))
+        .route("/exposure", get(exposure::totals))
+        .route("/exposure/{view}", get(exposure::view))
         .route("/datasets", get(datasets::list).post(datasets::save))
         .route("/datasets/{name}", get(datasets::dataset))
         .route("/fleet", get(fleet::fleet))

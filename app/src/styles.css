@@ -371,26 +371,16 @@
 .at-reliability-tables { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 0 32px; }
 
 /* Exposure */
-.at-exposure { display: grid; gap: 16px; }
-.at-exposure-scroll { max-height: 480px; overflow: auto; }
-.at-exposure-card .at-table td { height: 28px; }
-.at-exposure-card td.is-nested { padding-left: 24px; }
-.at-exposure-card td.at-exposure-path, .at-exposure-card td.at-exposure-examples { white-space: normal; overflow-wrap: anywhere; }
-.at-exposure-examples { min-width: 320px; padding-block: 4px; color: var(--sp-ink-body); }
-.at-exposure-card td.at-exposure-path { min-width: 360px; }
-.at-exposure-card .is-num { width: 1%; }
-.at-exposure-card .at-table-scroll + .at-exposure-scroll { margin-top: 16px; }
-.at-exposure-open { padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.at-exposure-card { margin-top: 16px; }
+.at-exposure-table + .at-note { margin-top: 12px; }
+.at-exposure-table td { height: 28px; vertical-align: top; padding-block: 6px; }
+.at-exposure-table td.at-exposure-name, .at-exposure-table td.at-exposure-examples { white-space: normal; overflow-wrap: anywhere; }
+.at-exposure-table td.at-exposure-examples { min-width: 320px; color: var(--sp-ink-body); }
+.at-exposure-table .is-num { width: 1%; white-space: nowrap; }
+.at-exposure-open { padding: 0; border: 0; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; overflow-wrap: anywhere; }
 .at-exposure-open:hover { text-decoration: underline; }
 .at-exposure-open:focus-visible { outline: 2px solid var(--sp-accent-edge); outline-offset: 2px; }
-.at-exposure-flag { display: inline-block; margin-left: 8px; padding: 0 6px; border-radius: var(--sp-radius); font: 400 11px/18px var(--sp-font-sans); white-space: nowrap; vertical-align: middle; }
-.at-exposure-flag.is-destructive { background: color-mix(in srgb, var(--sp-error-ink) 12%, transparent); color: var(--sp-error-ink); }
-.at-exposure-flag.is-egress { background: var(--sp-surface-shade); color: var(--sp-ink-body); }
-.at-exposure-patterns summary { cursor: pointer; }
-.at-exposure-patterns ul { margin: 8px 0 0; padding: 0; list-style: none; columns: 2 240px; font-size: var(--sp-text-small); color: var(--sp-ink-body); }
-.at-exposure-patterns .at-exposure-flag { margin: 0 6px 0 0; }
-.at-exposure-patterns code { overflow-wrap: anywhere; font: 400 11px / 1.4 var(--sp-font-mono); }
-.at-exposure-patterns li { break-inside: avoid; margin-bottom: 4px; }
+.at-exposure-dot { display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--sp-error-ink); vertical-align: middle; }
 
 /* ---------- Datasets ---------- */
 .at-dataset-form { display: grid; gap: 16px; }
