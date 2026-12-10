@@ -179,7 +179,7 @@ export function AgentSetup({ endpoint, agentKey }: { endpoint: string; agentKey:
                 </p>
                 <p>
                   Save this script as <code>{config.hook.path}</code>, then run{" "}
-                  <code>chmod {config.hook.mode} {config.hook.path}</code>. The settings below run it after every turn.
+                  <code>chmod {config.hook.mode} {config.hook.path}</code>. The settings below run it after every turn. It needs a POSIX shell with curl and gzip, so it runs on macOS, Linux and WSL, not native Windows.
                 </p>
                 <div className="at-snippet">
                   <pre className="at-code"><code>{agentKey ? <WithKeyMarked text={config.hook.text} agentKey={agentKey} /> : config.hook.text}</code></pre>
