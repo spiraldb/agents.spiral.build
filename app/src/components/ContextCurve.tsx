@@ -1,7 +1,7 @@
 import { Card } from "@spiraldb/react/controls";
 
 import type { ContextCurve as Curve } from "../data/sessionViews.ts";
-import { compact } from "../format.ts";
+import { compact, modelName } from "../format.ts";
 
 /** The drawing's own units; the plot stretches them to its box. */
 const W = 1_000;
@@ -25,7 +25,7 @@ export function ContextCurve({ curve }: { curve: Curve }) {
     <Card
       className="at-view at-context"
       title={`Context peaked at ${compact(peak)} tokens`}
-      description={`${compact(points.length)} model requests of the top-level session${curve.compactions ? `, ${curve.compactions === 1 ? "one compaction" : `${curve.compactions} compactions`}` : ""}`}
+      description={`${compact(points.length)} requests${curve.model && modelName(curve.model) ? ` to ${modelName(curve.model)}` : ""} in the top-level session${curve.compactions ? `, ${curve.compactions === 1 ? "one compaction" : `${curve.compactions} compactions`}` : ""}`}
     >
       <div className="at-context-chart">
         <span className="at-context-axis">{compact(peak)}</span>

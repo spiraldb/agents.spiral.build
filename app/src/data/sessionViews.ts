@@ -39,6 +39,8 @@ export interface ContextPoint {
 }
 
 export interface ContextCurve {
+  /** The model the curve follows, when the agent names one. */
+  model?: string;
   points: ContextPoint[];
   peak: number;
   compactions: number;
@@ -51,20 +53,26 @@ const COMPACTION_DROP = 0.4;
 const MIN_REQUESTS = 3;
 
 /**
- * The context each model request of one session sent, in order. Only one session's requests form
- * a curve: a subagent's requests start from a context of their own.
+ * The context each model request of one session sent to its main model, in order. Only one
+ * session's requests form a curve: a subagent's start from a context of their own. Requests to
+ * another model, such as a small model's side requests, carry a context of their own too.
  */
 export function contextCurve(events: readonly ConversationEvent[]): ContextCurve | undefined {
+  const sent = (e: ConversationEvent) => (e.inputTokens ?? 0) + (e.cacheReadTokens ?? 0) + (e.cacheWriteTokens ?? 0);
+  const requests = events.filter((e) => e.kind !== "session" && sent(e) > 0);
+  const byModel = new Map<string | undefined, number>();
+  for (const e of requests) byModel.set(e.model, (byModel.get(e.model) ?? 0) + 1);
+  const model = [...byModel].sort((a, b) => b[1] - a[1])[0]?.[0];
   const points: ContextPoint[] = [];
-  for (const e of events) {
-    if (e.kind === "session") continue;
-    const tokens = (e.inputTokens ?? 0) + (e.cacheReadTokens ?? 0) + (e.cacheWriteTokens ?? 0);
-    if (tokens <= 0) continue;
+  for (const e of requests) {
+    if (e.model !== model) continue;
+    const tokens = sent(e);
     const previous = points[points.length - 1]?.tokens;
     points.push({ tokens, cacheRead: e.cacheReadTokens ?? 0, isCompacted: previous !== undefined && tokens < previous * (1 - COMPACTION_DROP) });
   }
   if (points.length < MIN_REQUESTS) return undefined;
   return {
+    model,
     points,
     peak: Math.max(...points.map((p) => p.tokens)),
     compactions: points.filter((p) => p.isCompacted).length,
@@ -169,7 +177,8 @@ export interface FilesTouched {
   /** The directory every path shares, left out of the directories' names. */
   root: string;
   directories: DirectoryTouches[];
-  files: number;
+  /** Files read or edited; a search's path may be a directory. */
+  opened: number;
   edited: number;
   hasSearches: boolean;
 }
@@ -192,10 +201,13 @@ export function filesTouched(sessions: readonly ConversationSession[]): FilesTou
   }
   if (byPath.size === 0) return undefined;
 
-  const root = sharedDirectory([...byPath.keys()]);
+  // A search's path is often the repository itself, which would leave every path whole.
+  const opened = [...byPath.values()].filter((f) => f.reads + f.edits > 0);
+  const root = sharedDirectory((opened.length ? opened : [...byPath.values()]).map((f) => f.path));
+  const startsUnder = (path: string) => path === root || path.startsWith(`${root}/`);
   const byDirectory = new Map<string, DirectoryTouches>();
   for (const file of byPath.values()) {
-    const relative = root ? file.path.slice(root.length).replace(/^\//, "") : file.path;
+    const relative = root && startsUnder(file.path) ? file.path.slice(root.length).replace(/^\//, "") : file.path;
     const cut = relative.lastIndexOf("/");
     const directory = cut < 0 ? "" : relative.slice(0, cut);
     file.name = cut < 0 ? relative || file.path : relative.slice(cut + 1);
@@ -212,7 +224,7 @@ export function filesTouched(sessions: readonly ConversationSession[]): FilesTou
   return {
     root,
     directories,
-    files: files.length,
+    opened: opened.length,
     edited: files.filter((f) => f.edits > 0).length,
     hasSearches: files.some((f) => f.searches > 0),
   };

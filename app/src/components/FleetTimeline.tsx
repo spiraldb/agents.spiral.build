@@ -42,6 +42,7 @@ export function FleetTimeline({ selection, search }: {
   const at = (ms: number) => ((Math.min(Math.max(ms, fromMs), toMs) - fromMs) / width) * TRACK_UNITS;
   const spent = timeSpent(shown.rows, fromMs, toMs);
   const busy = spent.model + spent.tool + spent.waiting;
+  const hidden = shown.hiddenConversations;
   const harnesses = [...new Set(shown.rows.map((r) => harnessKey(r.agent)))];
   const firstOf = new Map<string, number>();
   for (const r of shown.rows) firstOf.set(r.rootId, Math.min(firstOf.get(r.rootId) ?? Infinity, r.startedAt));
@@ -50,13 +51,12 @@ export function FleetTimeline({ selection, search }: {
     const title = shown.rows.find((r) => r.rootId === row.rootId && r.isTitled)?.label;
     navigate(conversationPath({ id: row.rootId, firstSeen: since, startedAt: since }), { state: { title, back: search } satisfies ConversationLinkState });
   };
-  const hidden = shown.hiddenConversations;
 
   return (
     <section className="at-fleet" aria-label="Sessions over time">
       <header className="at-fleet-header">
         <h2 className="at-fleet-title">
-          {compact(shown.rows.length)} {shown.rows.length === 1 ? "session" : "sessions"} active
+          {hidden === 0 ? `${compact(shown.rows.length)} ${shown.rows.length === 1 ? "session" : "sessions"} active` : `The ${compact(shown.rows.length)} most recently active sessions`}
           {busy > 0 && `; ${Math.round((spent.waiting / busy) * 100)}% of their time was waiting for you`}
         </h2>
         <ul className="at-legend">

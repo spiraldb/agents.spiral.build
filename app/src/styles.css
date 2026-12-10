@@ -302,8 +302,10 @@
 .at-legend-key.is-failed, .at-fleet-failed { background: var(--sp-error-ink); fill: var(--sp-error-ink); }
 .at-legend-key.is-waiting { height: 3px; background: var(--at-run); }
 .at-fleet-waiting { fill: var(--at-run); }
-/* Ticks fall on the clock, so the gridlines start at the first tick rather than the track's edge. */
-.at-fleet .at-tl-track { background-position: var(--tl-offset, 0) 0; }
+/* Ticks fall on the clock, so the gridlines are a layer as wide as the track that starts at the
+   first tick, clipped to the track. */
+.at-fleet-row .at-tl-track { overflow: hidden; background: none; }
+.at-fleet-row .at-tl-track::before { content: ""; position: absolute; top: 0; bottom: 0; left: var(--tl-offset, 0); width: 100%; background: repeating-linear-gradient(to right, var(--at-tl-grid) 0 1px, transparent 1px var(--tl-step, 100%)); }
 .at-fleet-row .at-tl-label { display: flex; align-items: center; }
 .at-fleet-row .at-tl-label > span:not(.at-subagent-tag) { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .at-fleet-track { position: absolute; inset: 0; width: 100%; height: 100%; }
@@ -311,7 +313,7 @@
 /* ---------- Session views ---------- */
 /* A conversation's context curve, tool transitions and files: two columns on wide screens; a
    card left alone in the last row takes both. */
-.at-session-views { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.at-session-views { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (min-width: 1100px) {
   .at-session-views { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .at-session-views > :last-child:nth-child(odd) { grid-column: 1 / -1; }

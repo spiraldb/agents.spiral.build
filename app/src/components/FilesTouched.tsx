@@ -6,9 +6,12 @@ import { compact } from "../format.ts";
 
 /** The files the session's tools read, searched and edited, by directory, the most edited first. */
 export function FilesTouched({ files }: { files: Touched }) {
+  const plural = (n: number) => `${compact(n)} ${n === 1 ? "file" : "files"}`;
   const title = files.edited
-    ? `Edited ${compact(files.edited)} of ${compact(files.files)} ${files.files === 1 ? "file" : "files"} touched`
-    : `Read ${compact(files.files)} ${files.files === 1 ? "file" : "files"}, edited none`;
+    ? `Edited ${plural(files.edited)} of the ${plural(files.opened)} its tools opened`
+    : files.opened
+      ? `Read ${plural(files.opened)}, edited none`
+      : "Searched, but read or edited no file";
   return (
     <Card className="at-view at-files-touched" title={title} description={files.root ? <span className="at-mono">{files.root}</span> : undefined}>
       <div className="at-files-scroll">
