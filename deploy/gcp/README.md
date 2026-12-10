@@ -122,5 +122,5 @@ the tag, so the old revision scales to zero.
 It then releases `<GCP_CLOUD_RUN_SERVICE>-replayer` the same way, after its own preflight, with the
 backend image alone,
 probing its `/api/readiness`. Once its old revision scales to zero and gives up the PostgreSQL
-lease, the new revision's replayer, which waited for it, takes over and starts a new run of the
-replay. Without that service, the app's service runs the replayer, as before the split.
+lease, the new revision's replayer, which waited for it, takes over and pauses the replay: start
+it again from Admin › Load generator. Without that service, the app's service runs the replayer, as before the split.

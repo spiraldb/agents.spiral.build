@@ -3,8 +3,10 @@
 //! `clients`). Its sessions reach `events` the way every connected agent's do.
 //!
 //! Only one backend replays the demo at a time: the role holds a PostgreSQL lease, since two would
-//! play every session twice. Holding it, the role connects the demo Project as a user connects
-//! theirs and mints an ingest key, revoking the keys of earlier runs.
+//! play every session twice. Taking it first, the role pauses the replay, so a deploy or a restart never
+//! starts sending by itself: an administrator starts it from the load generator. Holding it, the
+//! role connects the demo Project as a user connects theirs and mints an ingest key, revoking the
+//! keys of earlier runs.
 //!
 //! Every tick the players send the exports they reached, each as a request of its own, retried as
 //! OTLP exporters retry. Every second the role reads its settings; stopped, it plays nothing, and
@@ -87,6 +89,8 @@ impl ReplayerRole {
     }
 
     pub async fn run(self, mut stopping: watch::Receiver<bool>) {
+        // Only this process's first lease pauses: a retry after an error resumes what it played.
+        let mut is_new_holder = true;
         while !*stopping.borrow() {
             let served = async {
                 let Some(lease) = self
@@ -100,6 +104,10 @@ impl ReplayerRole {
                     "replayer: holding the lease for {}",
                     self.config.platform.project
                 );
+                if is_new_holder {
+                    self.pause().await?;
+                    is_new_holder = false;
+                }
                 self.serve(&lease, &mut stopping).await
             }
             .await;
@@ -130,6 +138,19 @@ impl ReplayerRole {
         let exporter = Exporter::new(config.otlp_endpoint.clone(), key)?;
         log!("replayer: exporting to {}", config.otlp_endpoint);
         self.replay(lease, &mut replay, &exporter, stopping).await
+    }
+
+    /// Pauses a replay an earlier backend left running: a new holder of the lease waits to be
+    /// started.
+    async fn pause(&self) -> Result<()> {
+        let project = &self.config.platform.project;
+        if self.store.settings(project).await?.running {
+            self.store
+                .update_settings(project, KEY_CREATOR, Some(false), None, None)
+                .await?;
+            log!("replayer: paused the replay an earlier backend left running");
+        }
+        Ok(())
     }
 
     /// Connects the demo Project as a user connects theirs, and mints the run's ingest key in

@@ -16,7 +16,7 @@ import {
 } from "../data/datasets.ts";
 import { useLoad } from "../data/load.ts";
 import { useNow } from "../data/now.ts";
-import { useProjects } from "../data/projects.ts";
+import { projectPath, useProjects } from "../data/projects.ts";
 import { agentName, ago, count } from "../format.ts";
 
 /** The ranges a dataset picks sessions from, each up to when it is saved. */
@@ -41,7 +41,7 @@ export function DatasetsPage() {
     return (
       <Page layout="workspace" title="Datasets">
         <Callout tone="info" title="Datasets are saved in your own Projects">
-          <p>Pick one of your Projects, or <Link to="/setup">set one up</Link> and send it your agents' sessions.</p>
+          <p>Pick one of your Projects, or <Link to={projectPath("/setup")}>set one up</Link> and send it your agents' sessions.</p>
         </Callout>
       </Page>
     );
