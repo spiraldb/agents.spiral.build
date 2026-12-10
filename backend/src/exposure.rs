@@ -55,7 +55,7 @@ const MAX_EXAMPLES: usize = 3;
 /// over the whole path; the first that matches names the path. A search's path may be a
 /// directory, so directory patterns match with or without a trailing `/`.
 pub const SENSITIVE_PATHS: [(&str, &str); 8] = [
-    ("Environment file", r"(?:^|/)\.env(?:\.[^/]*)?$"),
+    ("Environment file", r"(?:^|/)\.env[^/]*$"),
     (
         "Private key or certificate",
         r"(?i)\.(?:pem|key|p12|pfx|jks|keystore)$",
@@ -77,10 +77,7 @@ pub const SENSITIVE_PATHS: [(&str, &str); 8] = [
         r"(?:^|/)(?:\.kube(?:/|$)|kubeconfig[^/]*$)",
     ),
     ("Shell history", r"(?:^|/)\.(?:bash|zsh|fish)_history$"),
-    (
-        "Named as a secret",
-        r"(?i)(?:secret|credential|passw(?:or)?d)[^/]*$",
-    ),
+    ("Named as a secret", r"(?i)(?:secret|credential)[^/]*$"),
 ];
 
 /// Why a command is flagged.
@@ -223,6 +220,10 @@ const EDITS: [&str; 8] = [
     "create_file",
 ];
 
+/// An MCP tool named `mcp__<server>__<tool>`, as Claude Code names them to the model and in its
+/// settings: the server, then the tool, are its captures.
+pub const MCP_NAME: &str = r"^mcp__(.+?)__(.+)$";
+
 /// Claude Code's tool name for an MCP call when it keeps the server and tool back.
 const CLAUDE_MCP_TOOL: &str = "mcp_tool";
 
@@ -333,12 +334,14 @@ fn first_match<'a>(string: &Expr, patterns: impl IntoIterator<Item = (&'a str, &
 }
 
 /// A shell tool's command as the shell reads it. Claude Code and Gemini CLI name it `command`,
-/// Codex's `exec_command` `cmd`; Codex's older `shell` gives an argument list, whose script is
+/// Claude Code's `tool_parameters`, which ingest keeps when it sends no `tool_input`,
+/// `full_command`, and Codex's `exec_command` `cmd`; Codex's older `shell` gives an argument list, whose script is
 /// the one it passes to `bash -lc`, or else only its program.
 pub fn command() -> Expr {
     let input = expr::col("tool_input");
     let given = coalesce(vec![
         json_get(input.clone(), "command"),
+        json_get(input.clone(), "full_command"),
         json_get(input, "cmd"),
     ]);
     let script = expr::case_when(
@@ -387,7 +390,8 @@ fn claude_parameters() -> Expr {
 }
 
 /// The MCP server a call went to: Claude Code's `mcp_server_name` in `tool_parameters`, Gemini
-/// CLI's `mcp_server_name`, or Codex's `mcp_server`, which is empty for its own tools.
+/// CLI's `mcp_server_name`, Codex's `mcp_server`, which is empty for its own tools, or the server
+/// a tool named `mcp__<server>__<tool>` names.
 fn mcp_server() -> Expr {
     let codex = json_get(expr::col("attributes"), "mcp_server");
     coalesce(vec![
@@ -398,13 +402,16 @@ fn mcp_server() -> Expr {
             None,
         )
         .expect("a branch"),
+        extract(expr::col("tool_name"), MCP_NAME, 1),
     ])
 }
 
-/// The MCP tool a call ran: Claude Code's `mcp_tool_name`, else the tool's own name.
+/// The MCP tool a call ran: Claude Code's `mcp_tool_name`, the tool an `mcp__<server>__<tool>`
+/// name names, else the tool's own name.
 fn mcp_tool() -> Expr {
     coalesce(vec![
         json_get(claude_parameters(), "mcp_tool_name"),
+        extract(expr::col("tool_name"), MCP_NAME, 2),
         expr::col("tool_name"),
     ])
 }
@@ -567,24 +574,31 @@ impl Tally {
 /// Each key's values, with what its groups add up to.
 type Folded = Vec<(Vec<Option<String>>, Tally)>;
 
+/// Which section's aggregate a fold reads, and so which columns it adds up besides the calls.
+#[derive(Clone, Copy)]
+enum Section {
+    /// How often tools read, searched and edited a path.
+    Files,
+    /// The least and greatest command of each group, as examples.
+    Commands,
+    /// Nothing besides the calls.
+    Mcp,
+}
+
 /// An aggregate's groups folded by the key columns `keys`: the calls, sessions, people and agents
 /// behind each key. The folded group of an aggregate past its limit is left out, and whether there
 /// was one is returned.
-fn fold(groups: &RecordBatch, keys: &[&str]) -> Result<(Folded, bool)> {
+fn fold(groups: &RecordBatch, section: Section, keys: &[&str]) -> Result<(Folded, bool)> {
+    let rows = groups.num_rows();
     let text = |name: &str| strings(column(groups, name)?.as_ref());
-    let ints = |name: &str| -> Result<Vec<Option<i64>>> {
-        match column(groups, name) {
-            Ok(values) => i64_values(values.as_ref()),
-            Err(_) => Ok(vec![None; groups.num_rows()]),
-        }
+    let ints = |name: &str| i64_values(column(groups, name)?.as_ref());
+    let (reads, searches, edits) = match section {
+        Section::Files => (ints("reads")?, ints("searches")?, ints("edits")?),
+        Section::Commands | Section::Mcp => (vec![None; rows], vec![None; rows], vec![None; rows]),
     };
-    let optional_text = |name: &str| -> Result<Option<StringArray>> {
-        groups
-            .schema()
-            .index_of(name)
-            .ok()
-            .map(|_| text(name))
-            .transpose()
+    let examples = match section {
+        Section::Commands => vec![text("first")?, text("last")?],
+        Section::Files | Section::Mcp => Vec::new(),
     };
     let key_columns = keys
         .iter()
@@ -594,9 +608,7 @@ fn fold(groups: &RecordBatch, keys: &[&str]) -> Result<(Folded, bool)> {
     let (sessions, people, agents) = (sessions?, people?, agents?);
     let other = column(groups, "scandal.other")?.as_boolean();
     let calls = ints("scandal.rows")?;
-    let (reads, searches, edits) = (ints("reads")?, ints("searches")?, ints("edits")?);
     let last_seen = i64_values(cast(column(groups, "last_seen")?, &DataType::Int64)?.as_ref())?;
-    let examples = [optional_text("first")?, optional_text("last")?];
     let value =
         |array: &StringArray, i: usize| array.is_valid(i).then(|| array.value(i).to_owned());
 
@@ -621,7 +633,7 @@ fn fold(groups: &RecordBatch, keys: &[&str]) -> Result<(Folded, bool)> {
         tally.people.extend(value(&people, i));
         tally.agents.extend(value(&agents, i));
         tally.last_seen = tally.last_seen.max(last_seen[i].unwrap_or(0));
-        for example in examples.iter().flatten() {
+        for example in &examples {
             if tally.examples.len() < MAX_EXAMPLES {
                 tally.examples.extend(value(example, i));
             }
@@ -649,8 +661,9 @@ fn by_use<K: Ord>(rows: &mut [(K, Tally)]) {
 }
 
 fn files_json(all: &RecordBatch, sensitive: &RecordBatch) -> Result<Value> {
-    let (sensitive, is_sensitive_truncated) = fold(sensitive, &["repo", "path", "pattern"])?;
-    let (all, is_truncated) = fold(all, &["repo", "path"])?;
+    let (sensitive, is_sensitive_truncated) =
+        fold(sensitive, Section::Files, &["repo", "path", "pattern"])?;
+    let (all, is_truncated) = fold(all, Section::Files, &["repo", "path"])?;
     let flagged: HashSet<(Option<String>, Option<String>)> = sensitive
         .iter()
         .map(|(key, _)| (key[0].clone(), key[1].clone()))
@@ -692,8 +705,8 @@ fn files_json(all: &RecordBatch, sensitive: &RecordBatch) -> Result<Value> {
 }
 
 fn commands_json(groups: &RecordBatch) -> Result<Value> {
-    let (by_program, is_truncated) = fold(groups, &["program"])?;
-    let (by_flag, _) = fold(groups, &["flag"])?;
+    let (by_program, is_truncated) = fold(groups, Section::Commands, &["program"])?;
+    let (by_flag, _) = fold(groups, Section::Commands, &["flag"])?;
     let row = |name: &str, key: &Option<String>, tally: &Tally| {
         let mut object = tally.json();
         object.insert(name.into(), json!(key));
@@ -717,7 +730,7 @@ fn commands_json(groups: &RecordBatch) -> Result<Value> {
 }
 
 fn mcp_json(groups: &RecordBatch) -> Result<Value> {
-    let (mut tools, is_truncated) = fold(groups, &["server", "tool"])?;
+    let (mut tools, is_truncated) = fold(groups, Section::Mcp, &["server", "tool"])?;
     by_use(&mut tools);
     let tools: Vec<Value> = tools
         .iter()
@@ -787,7 +800,9 @@ mod tests {
             ("/repo/deploy/secrets.yaml", Some("Named as a secret")),
             ("/repo/src/environment.rs", None),
             ("/repo/src/keyboard.ts", None),
+            ("/repo/.envrc", Some("Environment file")),
             ("/repo/.envrc.d/readme.md", None),
+            ("/repo/src/PasswordField.tsx", None),
             ("/repo/src/monkey.rs", None),
             ("/repo/secrets/readme.md", None),
         ];
@@ -848,6 +863,25 @@ mod tests {
         for (command, expected) in cases {
             assert_eq!(program_of(command).as_deref(), Some(expected), "{command}");
         }
+    }
+
+    #[test]
+    fn an_mcp_tool_name_names_its_server_then_its_tool() {
+        let name = Regex::new(MCP_NAME).unwrap();
+        let parts = |tool: &str| {
+            name.captures(tool)
+                .map(|c| (c[1].to_owned(), c[2].to_owned()))
+        };
+        assert_eq!(
+            parts("mcp__linear__create_issue"),
+            Some(("linear".into(), "create_issue".into()))
+        );
+        assert_eq!(
+            parts("mcp__claude_ai_Linear__list_issues"),
+            Some(("claude_ai_Linear".into(), "list_issues".into()))
+        );
+        assert_eq!(parts("mcp_tool"), None);
+        assert_eq!(parts("Bash"), None);
     }
 
     #[test]
