@@ -129,7 +129,7 @@ export function Timeline({ session, sessions, origin, end, call }: { session: Co
   const shown = spans.find((s) => s.key === picked);
   return (
     <div className="at-timeline-layout">
-      <div className="at-timeline" ref={rows}>
+      <div className="at-timeline" ref={rows} style={{ "--tl-step": `${(step / width) * 100}%` } as CSSProperties}>
         <div className="at-tl-axis" aria-hidden="true">
           <span className="at-tl-label" />
           <span className="at-tl-track">
