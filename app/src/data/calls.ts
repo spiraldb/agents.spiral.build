@@ -19,7 +19,6 @@ export interface Call {
   outputTokens?: number;
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
-  costUsd?: number;
 }
 
 /** The calls a conversation's timeline can open. */
@@ -56,6 +55,5 @@ export async function loadCalls(url: string): Promise<Call[]> {
     outputTokens: num(c.output_tokens),
     cacheReadTokens: num(c.cache_read_tokens),
     cacheWriteTokens: num(c.cache_write_tokens),
-    costUsd: num(c.cost_usd),
   }));
 }

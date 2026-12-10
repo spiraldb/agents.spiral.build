@@ -217,7 +217,7 @@ export function UsagePage() {
           <EmptyRange what="agent activity" />
         ) : (
           <div className={["at-usage", staleClass(loaded)].filter(Boolean).join(" ")}>
-            {(activity.isTruncated || read?.isTruncated) && <TruncatedNote />}
+            {(activity.isTruncated || read?.isTruncated || peopleRead?.isTruncated) && <TruncatedNote />}
             <div className="at-metrics" role="group" aria-label="Measures">
               {MEASURES.map((m) => (
                 <Metric

@@ -28,7 +28,7 @@ use crate::server::{ApiError, AppState};
 
 /// Calls a read returns, newest first.
 const NEWEST: u32 = 200;
-const COLUMNS: [&str; 17] = [
+const COLUMNS: [&str; 16] = [
     "observed_time",
     "event_time",
     "duration_ms",
@@ -45,7 +45,6 @@ const COLUMNS: [&str; 17] = [
     "cache_read_tokens",
     "cache_write_tokens",
     "reasoning_tokens",
-    "cost_usd",
 ];
 
 /// `GET /calls?type=llm|tool|prompt|error|api_error&from_ms=&to_ms=&agent=&model=&tool=&user=&repo=&failed=`:

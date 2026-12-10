@@ -97,7 +97,10 @@ const fn cached_input(input: f64, output: f64, cache_read: f64) -> Price {
     }
 }
 
-/// Every priced model by its ID, as the providers name them.
+/// Every priced model by its ID. The pricing pages name models, not IDs: the IDs of Claude Fable
+/// 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5 are from Anthropic's models overview, and the other
+/// Claude IDs follow its pattern (`claude-<line>-<major>[-<minor>]`, dated before 4.6). An ID that
+/// is wrong leaves its model unpriced, never priced as another.
 const PRICES: &[(&str, Price)] = &[
     // Anthropic.
     ("claude-fable-5-2", claude(8.0, 40.0, 0.20)),
@@ -150,6 +153,7 @@ const PRICES: &[(&str, Price)] = &[
     ("gpt-4.1", cached_input(2.0, 8.0, 0.50)),
     ("o3", cached_input(2.0, 8.0, 0.50)),
     // Google.
+    // Both double from 2027-01-01: $1.50 input, $7.50 output, $0.15 cache reads.
     ("gemini-3.8-flash", cached_input(0.75, 3.75, 0.075)),
     ("gemini-3.6-flash", cached_input(0.75, 3.75, 0.075)),
     ("gemini-3.5-flash-lite", cached_input(0.30, 2.50, 0.03)),
