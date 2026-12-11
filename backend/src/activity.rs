@@ -15,8 +15,10 @@
 //! can be priced. It adds up its buckets in runs, a scan each, short enough to stay under the
 //! limit, and reads a run that passes it again in halves; a group's bucket puts it in one run, so
 //! the runs' groups together are the range's. It also counts each person's or repository's sessions
-//! (conversations), with a second aggregate by that column and conversation, which passes the
-//! limit on more sessions than it keeps and then reports `isTruncated` like any other.
+//! (conversations), with a second aggregate by that column alone: a group per conversation would
+//! pass the limit, as the demo's hundreds of thousands an hour do, so it estimates each group's
+//! distinct conversations from a HyperLogLog sketch, within about 2% and nearly exact below a
+//! few hundred.
 //!
 //! Where the activity rollups serve the range (`rollups`), the same aggregates add up their
 //! partial rows, a bucket of a group each, in place of the events: the activity rollup for
@@ -37,7 +39,7 @@ use spiral::emit::{Aggregate, Emit};
 use spiral::expr::{self, Expr};
 use spiral::{Rollup, ScanOptions, Table};
 
-use crate::arrow_util::{column as column_of, read_all, strings};
+use crate::arrow_util::{column as column_of, i64_values, read_all, strings};
 use crate::events::TOOL_RESULT;
 use crate::platform::LIVE;
 use crate::prices::{CHECKED, with_estimated_cost};
@@ -45,8 +47,8 @@ use crate::projects::ProjectScope;
 use crate::reads::{SCAN_LANES, expression, named, read_head, table_at};
 use crate::rollups::{self, ACTIVITY, PEOPLE_ACTIVITY, SESSIONS};
 use crate::selection::{
-    BucketRun, Selection, count, groups_json, is_truncated, llm_call, max, on_kind, sum, usage,
-    when,
+    BucketRun, Selection, count, distinct, groups_json, is_truncated, llm_call, max, on_kind, sum,
+    usage, when,
 };
 use crate::server::{ApiError, AppState};
 
@@ -201,7 +203,8 @@ pub(crate) async fn read(
     }))
 }
 
-/// The selection's conversations by `column` and conversation, a group each.
+/// Each value of `column` among the selection's rows, with an estimate of its distinct
+/// conversations (`sessions`).
 async fn sessions(source: &Source, selection: &Selection, column: &str) -> Result<RecordBatch> {
     let (table, filter) = match source {
         Source::Events(table) => (table.as_ref(), selection.filter()?),
@@ -215,8 +218,8 @@ async fn sessions(source: &Source, selection: &Selection, column: &str) -> Resul
             ]),
             filter: Some(expression(filter)?),
             emit: Some(Emit::Aggregate(Aggregate {
-                aggregates: vec![],
-                groups: vec![column.to_owned(), "root_session_id".to_owned()],
+                aggregates: vec![distinct("sessions", "root_session_id")],
+                groups: vec![column.to_owned()],
                 max_groups: Some(MAX_GROUPS),
                 order_by: None,
                 limit: None,
@@ -228,21 +231,20 @@ async fn sessions(source: &Source, selection: &Selection, column: &str) -> Resul
     read_all(scan).await
 }
 
-/// How many conversations each value of `column` has among `groups`, a group per value and
-/// conversation, as JSON columns: `column` and `sessions`. Rows without a value count under null.
+/// The values of `column` with conversations among `groups`, and their estimated conversations,
+/// as JSON columns: `column` and `sessions`. Rows without a value count under null.
 fn session_counts(groups: &RecordBatch, column: &str) -> Result<Value> {
     let values = strings(column_of(groups, column)?.as_ref())?;
-    let roots = strings(column_of(groups, "root_session_id")?.as_ref())?;
+    let estimates = i64_values(column_of(groups, "sessions")?.as_ref())?;
     let other = is_other(groups)?;
-    let mut counts: HashMap<Option<&str>, u64> = HashMap::new();
-    for i in (0..groups.num_rows()).filter(|i| roots.is_valid(*i) && !other[*i]) {
-        *counts
-            .entry(values.is_valid(i).then(|| values.value(i)))
-            .or_default() += 1;
-    }
-    let (names, sessions): (Vec<Value>, Vec<Value>) = counts
-        .into_iter()
-        .map(|(name, count)| (json!(name), json!(count)))
+    let (names, sessions): (Vec<Value>, Vec<Value>) = (0..groups.num_rows())
+        .filter_map(|i| {
+            let sessions = estimates[i].filter(|sessions| *sessions > 0 && !other[i])?;
+            Some((
+                json!(values.is_valid(i).then(|| values.value(i))),
+                json!(sessions),
+            ))
+        })
         .unzip();
     Ok(json!({ column: names, "sessions": sessions }))
 }
@@ -415,4 +417,83 @@ async fn event_groups(
         })
         .await?;
     read_all(scan).await
+}
+
+#[cfg(test)]
+mod tests {
+    use reqwest_middleware::reqwest::Url;
+    use spiral::scandal::ScandalConfig;
+    use spiral::{Client, TableRoot, TableWrite};
+
+    use super::*;
+    use crate::otlp;
+
+    /// A Claude Code prompt record per `(session, person)`, received at one second.
+    fn prompts(records: &[(&str, &str)]) -> RecordBatch {
+        let records: Vec<Value> = records
+            .iter()
+            .map(|(session, person)| {
+                json!({"attributes": [
+                    {"key": "event.name", "value": {"stringValue": "user_prompt"}},
+                    {"key": "session.id", "value": {"stringValue": session}},
+                    {"key": "user.id", "value": {"stringValue": person}},
+                ]})
+            })
+            .collect();
+        let request = serde_json::from_value(json!({"resourceLogs": [{
+            "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+            "scopeLogs": [{"logRecords": records}],
+        }]}))
+        .unwrap();
+        otlp::rows(&request, 1_000_000_000).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_read_by_person_counts_each_ones_conversations_once() {
+        let directory =
+            std::env::temp_dir().join(format!("agents-activity-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let root = TableRoot::directory(&Url::from_directory_path(&directory).unwrap()).unwrap();
+        let client = Client::builder()
+            .api_url("http://control-plane.invalid/")
+            .embedded_scandal(ScandalConfig {
+                local_files: true,
+                ..ScandalConfig::default()
+            })
+            .build()
+            .unwrap();
+        let mut write = TableWrite::create_at(&client, &root, crate::events::schema()).unwrap();
+        write
+            .append(prompts(&[("s1", "ana"), ("s1", "ana"), ("s2", "ana")]))
+            .await
+            .unwrap();
+        write
+            .append(prompts(&[("s2", "ana"), ("s3", "ana"), ("s4", "bo")]))
+            .await
+            .unwrap();
+        let table = write.finish().await.unwrap();
+        let selection = Selection {
+            from_ms: 0,
+            to_ms: 60_000,
+            ..Selection::default()
+        };
+        let read = read(
+            &Source::Events(Box::new(table)),
+            &selection,
+            Breakdown::User,
+        )
+        .await
+        .unwrap();
+        let people = read["sessions"]["user_id"].as_array().unwrap();
+        let sessions = read["sessions"]["sessions"].as_array().unwrap();
+        let mut counts: Vec<(&str, u64)> = people
+            .iter()
+            .zip(sessions)
+            .map(|(person, sessions)| (person.as_str().unwrap(), sessions.as_u64().unwrap()))
+            .collect();
+        counts.sort();
+        assert_eq!(counts, [("ana", 3), ("bo", 1)]);
+        assert_eq!(read["isTruncated"], false);
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
 }

@@ -10,7 +10,10 @@ use anyhow::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
 use serde_json::Value;
-use spiral::emit::{AggregateFunction, ColumnAggregate, CountAggregate, NamedAggregate};
+use spiral::emit::{
+    AggregateFunction, ApproxCountDistinctAggregate, ColumnAggregate, CountAggregate,
+    NamedAggregate,
+};
 use spiral::expr::{self, Expr};
 
 use crate::arrow_util::{column, without};
@@ -239,6 +242,18 @@ pub fn count(name: &str, column: &str) -> NamedAggregate {
         name,
         AggregateFunction::Count(CountAggregate {
             column: Some(column.to_owned()),
+        }),
+    )
+}
+
+/// The estimated number of distinct non-null values of `column`, from a HyperLogLog sketch at
+/// ScanDAL's default precision: a relative standard error of 1.6%, nearly exact below 384.
+pub fn distinct(name: &str, column: &str) -> NamedAggregate {
+    aggregate(
+        name,
+        AggregateFunction::ApproxCountDistinct(ApproxCountDistinctAggregate {
+            column: column.to_owned(),
+            precision: None,
         }),
     )
 }
