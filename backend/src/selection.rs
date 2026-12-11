@@ -16,18 +16,16 @@ use spiral::expr::{self, Expr};
 use crate::arrow_util::{column, without};
 use crate::events::SESSION;
 use crate::reads::{json_columns, timestamp_literal};
+use crate::rollups::GRAINS;
 use crate::server::{ApiError, query_int};
 
 const NS_PER_MS: i64 = 1_000_000;
 /// The range a read takes when it names none.
 const DEFAULT_SPAN_MS: i64 = 15 * 60_000;
-/// Bucket widths in seconds of a range up to an hour, up to a day and longer. The two wider ones
-/// are multiples of the rollups' grain, so ranges longer than an hour read rollups.
-const HOUR_BUCKET_SECONDS: u64 = 30;
-const DAY_BUCKET_SECONDS: u64 = 600;
-const LONG_BUCKET_SECONDS: u64 = 4 * 3_600;
 /// The most buckets a range longer than a day is cut into: 30 days of 4 h buckets.
 const MAX_BUCKETS: u64 = 180;
+const HOUR_SECONDS: u64 = 3_600;
+const DAY_SECONDS: u64 = 86_400;
 
 /// Rows observed from `from_ms` up to, not including, `to_ms`, and of `agent`, the person `user`
 /// and the repository `repo` when they are given. Agents put the person and the repository on
@@ -99,17 +97,18 @@ impl Selection {
         Ok(expr::and_collect(terms.into_iter().flatten()).expect("a time range"))
     }
 
-    /// The bucket width, in seconds: 30 s for a range of up to an hour, 10 min for one of up to a
-    /// day and 4 h for a longer one, widened past 30 days to the whole multiple of 4 h that cuts
-    /// it into at most `MAX_BUCKETS`.
+    /// The bucket width, in seconds, of a rollup tier: 30 s for a range of up to an hour, 10 min
+    /// for one of up to a day and 4 h for a longer one, widened past 30 days to the whole
+    /// multiple of 4 h that cuts it into at most `MAX_BUCKETS`.
     pub fn bucket_seconds(&self) -> u64 {
         let span_seconds = (self.to_ms - self.from_ms).unsigned_abs().div_ceil(1_000);
-        if span_seconds <= 3_600 {
-            HOUR_BUCKET_SECONDS
-        } else if span_seconds <= 86_400 {
-            DAY_BUCKET_SECONDS
+        let [short, medium, long] = GRAINS.map(|grain| grain.seconds);
+        if span_seconds <= HOUR_SECONDS {
+            short
+        } else if span_seconds <= DAY_SECONDS {
+            medium
         } else {
-            LONG_BUCKET_SECONDS * span_seconds.div_ceil(LONG_BUCKET_SECONDS * MAX_BUCKETS)
+            long * span_seconds.div_ceil(long * MAX_BUCKETS)
         }
     }
 }
@@ -230,12 +229,13 @@ mod tests {
     }
 
     #[test]
-    fn ranges_take_the_bucket_width_of_their_length() {
+    fn ranges_take_the_bucket_width_of_a_rollup_tier() {
         const HOUR_MS: i64 = 3_600_000;
         const DAY_MS: i64 = 24 * HOUR_MS;
         assert_eq!(range(15 * 60_000).bucket_seconds(), 30);
         assert_eq!(range(HOUR_MS).bucket_seconds(), 30);
         assert_eq!(range(HOUR_MS + 1_000).bucket_seconds(), 600);
+        assert_eq!(range(6 * HOUR_MS).bucket_seconds(), 600);
         assert_eq!(range(DAY_MS).bucket_seconds(), 600);
         assert_eq!(range(7 * DAY_MS).bucket_seconds(), 4 * 3_600);
         assert_eq!(range(30 * DAY_MS).bucket_seconds(), 4 * 3_600);

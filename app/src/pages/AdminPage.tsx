@@ -10,7 +10,7 @@ export function AdminPage() {
     <Page layout="document" title="Admin">
       <Section
         title="Rollups"
-        description="Usage and Sessions read ranges longer than an hour from rollups of the events. Turn them off to add up the events instead, in this tab only, and compare."
+        description="Usage and Sessions read every range from rollups of the events, kept at 30 s, 10 min and 4 h. Turn them off to add up the events instead, in this tab only, and compare."
       >
         <Switch
           label="Read rollups"

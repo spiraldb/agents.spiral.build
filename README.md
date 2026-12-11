@@ -272,15 +272,16 @@ Fold Tasks run on the Project's Worker pool; without one, ingested rows wait.
 ## Reading long ranges through rollups
 
 Every read adds up the events in its range, so a day of the demo's replay took over a minute and
-a week passed the proxy's 120 s timeout. For the demo, `setup` also creates four rollups of
-`events` ([rollups.rs](backend/src/rollups.rs)): Tables of partial totals per five minutes that
-Spiral refreshes as folds append rows. One holds the Usage page's groups, one the same per person
-and repository, one each session's figures per model, and one each session's tool calls, titles
-and first prompt. A range cut into buckets of five minutes or more (6 h and longer) reads them in
-place of `events`: the same aggregates add up their partial rows, so each answer keeps its shape
-and its group limit. Such a read starts at the five-minute bucket its range starts in and misses
-the rows folded since the last refresh. Shorter ranges read `events`, as does Exposure, which
-classifies paths and commands as it reads them. Tenant Projects have no rollups, since their
+a week passed the proxy's 120 s timeout. For the demo, `setup` also creates rollups of `events`
+([rollups.rs](backend/src/rollups.rs)): Tables of partial totals per bucket that Spiral refreshes
+as folds append rows. One holds the Usage page's groups, one the same per person and repository,
+one each session's figures per model, and one each session's tool calls, titles and first prompt,
+and each is kept at the three bucket widths a range is cut into: 30 s for up to an hour, 10 min
+for up to a day and 4 h for longer. Every range reads the tier of its bucket width in place of
+`events`: the same aggregates add up their partial rows, so each answer keeps its shape and its
+group limit. Such a read starts at the bucket its range starts in and misses the rows folded since
+the last refresh. Exposure reads `events`, since it classifies paths and commands as it reads
+them. Tenant Projects have no rollups, since their
 installation cannot create the refresh Triggers.
 
 ## Connecting a team's agents

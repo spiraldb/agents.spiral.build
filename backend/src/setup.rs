@@ -236,5 +236,5 @@ pub async fn ensure_live(
     }
     create_table(client, platform).await?;
     create_table_automations(client, &platform.project, LIVE, intervals).await?;
-    rollups::ensure(&main_head(client, &platform.project).await?).await
+    rollups::ensure(main_head(client, &platform.project).await?).await
 }

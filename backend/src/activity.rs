@@ -17,7 +17,7 @@
 //! people or repositories, and when it does, it reports `isTruncated` like any other.
 //!
 //! Where the activity rollups serve the range (`rollups`), the same aggregates add up their
-//! partial rows, five minutes of a group each, in place of the events: the activity rollup for
+//! partial rows, a bucket of a group each, in place of the events: the activity rollup for
 //! models and tools, the people rollup for a read by person or repository or filtered to one.
 
 use std::collections::HashMap;

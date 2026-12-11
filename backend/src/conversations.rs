@@ -295,7 +295,7 @@ pub async fn list(
 }
 
 /// What the list adds up conversations from: the rows of `events`, or the rollups that hold each
-/// conversation's figures per five minutes.
+/// conversation's figures per bucket.
 pub(crate) enum Source {
     Events(Box<Table>),
     Rollups {
