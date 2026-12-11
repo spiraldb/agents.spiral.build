@@ -89,6 +89,9 @@ const MODEL_REQUESTS = "\u0000model-requests";
 /** One measure split by one breakdown: the series, how they read, and the rows behind each. */
 interface Breakdown {
   series: NamedSeries[];
+  /** The bucket starts of the read the series come from, one per value. While another range
+   * loads, the page's read and a breakdown's own read may each still hold the previous range. */
+  buckets: readonly number[];
   label: (name: string) => string;
   /** The rows behind a series; undefined for one that names no one thing, such as Other. */
   rowsOf: (name: string) => { of: CallsOf; filter: CallFilter } | undefined;
@@ -101,9 +104,11 @@ function breakdown(spec: MeasureSpec, by: ById, activity: Activity, read: Activi
   // The chart names agents as people read them; the calls read filters by the agent's own name.
   const rawAgents = new Map(activity.groups.filter((g) => g.agent).map((g) => [agentOf(g), g.agent!]));
   const agentRows = (name: string) => (rawAgents.has(name) ? one(name, { agent: rawAgents.get(name) }) : undefined);
+  const readBuckets = read?.buckets ?? activity.buckets;
   if (spec.id === "people") {
     return {
       series: read ? peopleBy(read, "agents", (g) => (g.agent ? agentOf(g) : undefined)) : [],
+      buckets: readBuckets,
       label: plain,
       rowsOf: agentRows,
       note: "Each bar counts the people with activity in its bucket; each key entry, the people in the whole range.",
@@ -111,14 +116,25 @@ function breakdown(spec: MeasureSpec, by: ById, activity: Activity, read: Activi
   }
   switch (by) {
     case "agent":
-      return { series: seriesBy(activity, "agents", (g) => (g.agent ? agentOf(g) : undefined), spec.measure), label: plain, rowsOf: agentRows };
+      return {
+        series: seriesBy(activity, "agents", (g) => (g.agent ? agentOf(g) : undefined), spec.measure),
+        buckets: activity.buckets,
+        label: plain,
+        rowsOf: agentRows,
+      };
     case "model":
-      return { series: seriesBy(activity, "models", modelOf, spec.measure), label: plain, rowsOf: (name) => one(name, { model: name }) };
+      return {
+        series: seriesBy(activity, "models", modelOf, spec.measure),
+        buckets: activity.buckets,
+        label: plain,
+        rowsOf: (name) => one(name, { model: name }),
+      };
     case "tool": {
       // Failed model requests are errors of no tool.
       const toolOf = (g: ActivityGroup) => (spec.id === "errors" && g.kind === "api_error" ? MODEL_REQUESTS : g.tool);
       return {
         series: seriesBy(activity, "tools", toolOf, spec.measure),
+        buckets: activity.buckets,
         label: (name) => (name === MODEL_REQUESTS ? "Model requests" : name),
         rowsOf: (name) => (name === MODEL_REQUESTS ? { of: "api_error", filter: {} } : one(name, { tool: name })),
       };
@@ -129,6 +145,7 @@ function breakdown(spec: MeasureSpec, by: ById, activity: Activity, read: Activi
       const valueOf = (g: ActivityGroup) => (isUser ? g.user : g.repo);
       return {
         series: read ? seriesBy(read, isUser ? "people" : "repos", (g) => valueOf(g) ?? NOT_REPORTED, spec.measure) : [],
+        buckets: readBuckets,
         label: (name) => (name === NOT_REPORTED ? "Not reported" : isUser ? personName(name) : (repoName(name) ?? name)),
         rowsOf: (name) => (name === NOT_REPORTED ? undefined : one(name, isUser ? { user: name } : { repo: name })),
         note: isUser ? undefined : "Agents send the repository only when it is configured to, so most rows may report none.",
@@ -142,6 +159,7 @@ function breakdown(spec: MeasureSpec, by: ById, activity: Activity, read: Activi
           seriesOf(activity, "Cache read", measures.cacheReadTokens, "var(--sp-chart-3)"),
           seriesOf(activity, "Cache write", measures.cacheWriteTokens, "var(--sp-chart-4)"),
         ].filter((s) => s.total > 0),
+        buckets: activity.buckets,
         label: plain,
         rowsOf: () => undefined,
         note: "Tokens counts input and output; cache reads and writes are counted apart.",
@@ -241,7 +259,6 @@ export function UsagePage() {
             <UsageChart
               spec={spec}
               split={split!}
-              buckets={activity.buckets}
               loaded={readLoaded}
               picked={pickedName}
               onPick={(name) => setPicked({ key: pickKey, name })}
@@ -297,10 +314,9 @@ function peopleBy(read: Activity, family: string, nameOf: (g: ActivityGroup) => 
 }
 
 /** The chart of the picked measure, split as the reader asked, with a key that opens each part. */
-function UsageChart({ spec, split, buckets, loaded, picked, onPick, control }: {
+function UsageChart({ spec, split, loaded, picked, onPick, control }: {
   spec: MeasureSpec;
   split: Breakdown;
-  buckets: readonly number[];
   /** The breakdown's own read, when it needs one. */
   loaded: Loaded<Activity> | undefined;
   picked: string | undefined;
@@ -327,7 +343,7 @@ function UsageChart({ spec, split, buckets, loaded, picked, onPick, control }: {
         className="at-usage-chart"
         title={spec.label}
         actions={actions || undefined}
-        buckets={buckets}
+        buckets={split.buckets}
         series={split.series}
         // One person may use two agents in a bucket, so people per agent are not stacked.
         stacked={spec.id !== "people"}
