@@ -74,11 +74,12 @@ const DOCUMENT_LIST_ITEMS: usize = 20;
 const DOCUMENT_COMMAND_CHARS: usize = 120;
 
 /// The `events` columns a trace is cut and described from.
-const ROW_COLUMNS: [&str; 20] = [
+const ROW_COLUMNS: [&str; 21] = [
     "observed_time",
     "event_time",
     "root_session_id",
     "session_id",
+    "sequence",
     "parent_session_id",
     "prompt_id",
     "kind",
@@ -134,6 +135,8 @@ pub struct Row {
     pub happened_ns: i64,
     pub root_session_id: String,
     pub session_id: String,
+    /// Claude Code's number for the record among its process's.
+    pub sequence: Option<i64>,
     /// Whether the row is the top-level session's own, not a subagent's.
     pub is_top_level: bool,
     pub prompt_id: Option<String>,
@@ -209,6 +212,23 @@ impl Trace<'_> {
 pub fn closed_traces(rows: &[Row], now_ns: i64) -> Vec<Trace<'_>> {
     let mut ordered: Vec<&Row> = rows.iter().collect();
     ordered.sort_by_key(|row| (row.happened_ns, row.observed_ns));
+    // An exporter that resends a batch it timed out on stores its records again, so a trace
+    // keeps each record's first arrival. Claude Code numbers its records; other agents' are told
+    // apart by what they hold.
+    let mut seen = HashSet::new();
+    ordered.retain(|row| {
+        seen.insert((
+            &row.session_id,
+            row.happened_ns,
+            row.sequence,
+            &row.kind,
+            &row.event_name,
+            &row.prompt_id,
+            &row.tool_name,
+            &row.command,
+            &row.file_path,
+        ))
+    });
     let mut turns: Vec<Vec<&Row>> = Vec::new();
     for row in ordered {
         match turns.last_mut() {
@@ -601,6 +621,7 @@ fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
     let text = |name: &str| -> Result<StringArray> { strings(column(batch, name)?.as_ref()) };
     let observed = i64_values(column(batch, "observed_time")?.as_ref())?;
     let happened = i64_values(column(batch, "event_time")?.as_ref())?;
+    let sequence = i64_values(column(batch, "sequence")?.as_ref())?;
     let root = text("root_session_id")?;
     let session = text("session_id")?;
     let parent = text("parent_session_id")?;
@@ -652,6 +673,7 @@ fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
             happened_ns: happened[i].unwrap_or(observed_ns),
             root_session_id: root.value(i).to_owned(),
             session_id: value(&session, i).unwrap_or_default(),
+            sequence: sequence[i],
             is_top_level: !parent.is_valid(i),
             prompt_id,
             kind: kind.unwrap_or_default(),
@@ -810,6 +832,35 @@ mod tests {
             "fix the flaky test\n\nAnswer: It passes now.\n\nTools: Bash, Read\n\n\
              Commands: cargo test\n\nFiles: src/a.rs"
         );
+    }
+
+    #[test]
+    fn a_resent_record_joins_the_trace_once_even_when_prompts_share_a_time() {
+        let first = prompt(0, "a");
+        let second = Row {
+            observed_ns: first.observed_ns + 1,
+            ..prompt(0, "b")
+        };
+        let call = Row {
+            tool_name: Some("Bash".to_owned()),
+            ..row(1, TOOL_RESULT)
+        };
+        let resent = |row: &Row| Row {
+            observed_ns: row.observed_ns + 5 * NS_PER_S,
+            ..row.clone()
+        };
+        let rows = [
+            first.clone(),
+            second.clone(),
+            call.clone(),
+            resent(&first),
+            resent(&second),
+            resent(&call),
+        ];
+        let traces = closed_traces(&rows, 20 * MIN);
+        let ids: Vec<&str> = traces.iter().map(|trace| trace.id.as_str()).collect();
+        assert_eq!(ids, ["a", "b"]);
+        assert_eq!(traces[1].rows.len(), 2);
     }
 
     #[test]
