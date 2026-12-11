@@ -43,6 +43,13 @@ const READ_AHEAD_BYTES: u64 = 64 << 20;
 const ENTRY_SALT: u64 = 0x5EED_0FE2_7E00_0000;
 /// How many base-36 digits of the run's salt name it in session IDs.
 const RUN_DIGITS: usize = 5;
+/// Begins the suffix a player gives a pool session's IDs.
+const PLAYED: char = '~';
+
+/// The pool session a played session's ID names, if it is one.
+pub fn played_from(session_id: &str) -> Option<&str> {
+    session_id.split_once(PLAYED).map(|(pool, _)| pool)
+}
 
 pub fn now_ns() -> i64 {
     SystemTime::now()
@@ -265,6 +272,11 @@ impl Replay {
         self.pool.size()
     }
 
+    /// The pool's sessions as their agents export them.
+    pub fn sessions(&self) -> &[SessionExports] {
+        &self.pool.sessions
+    }
+
     /// The players playing, or None when the replay is stopped.
     pub fn players(&self) -> Option<u32> {
         self.run.as_ref().map(|run| run.cast.players())
@@ -314,7 +326,10 @@ impl Replay {
     pub fn request(&self, due: &Due) -> (ExportLogsServiceRequest, usize) {
         let export = &self.pool.sessions[due.turn.session].exports[due.export];
         let run = self.run.as_ref().map(Run::name).unwrap_or_default();
-        let suffix = format!("~{run}p{}g{}k{}", due.player, due.group, due.turn.turn);
+        let suffix = format!(
+            "{PLAYED}{run}p{}g{}k{}",
+            due.player, due.group, due.turn.turn
+        );
         (export.request(due.turn.start, &suffix), export.records())
     }
 

@@ -15,13 +15,15 @@
 //! exactly the traces that closed after the last cycle's `T` and by its own, and a restart
 //! resumes from the newest closing time in `traces`. Rows of a trace that arrive after it closed
 //! are left out of it. A turn that began more than `LOOKBACK` before it closed is not indexed.
+//!
+//! A trace of a session the replay plays takes the embedding of the pool trace it copies, where
+//! `pool_traces` holds one, rather than being embedded again.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
 use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
@@ -35,10 +37,11 @@ use tokio::sync::watch;
 use crate::arrow_util::{column, i64_values, read_all, strings};
 use crate::config::Config;
 use crate::db::Store;
-use crate::embedder::{DIMENSIONS, Embedder};
+use crate::embedder::{Embedder, embedding_column, embedding_type};
 use crate::events::{INTERACTION, PROMPT, TOOL_RESULT};
 use crate::log;
 use crate::platform::{LIVE, embedded_installation_client, has_table, main_head};
+use crate::pool_traces::{POOL_TRACES, PoolVectors};
 use crate::reads::{expression, named, timestamp_literal};
 use crate::selection::{any_of, max, min};
 
@@ -102,10 +105,6 @@ const ROW_COLUMNS: [&str; 21] = [
 pub fn schema() -> SchemaRef {
     let time = DataType::Timestamp(TimeUnit::Nanosecond, None);
     let text = |name: &str| Field::new(name, DataType::Utf8, true);
-    let embedding = DataType::FixedSizeList(
-        Arc::new(Field::new("item", DataType::Float32, true)),
-        DIMENSIONS as i32,
-    );
     Arc::new(Schema::new(vec![
         Field::new("trace_id", DataType::Utf8, false),
         Field::new("root_session_id", DataType::Utf8, false),
@@ -122,7 +121,7 @@ pub fn schema() -> SchemaRef {
         Field::new("tool_calls", DataType::Int64, false),
         Field::new("tool_failures", DataType::Int64, false),
         text("source_session_id"),
-        Field::new("embedding", embedding, false),
+        Field::new("embedding", embedding_type(), false),
     ]))
 }
 
@@ -182,12 +181,12 @@ pub struct Trace<'a> {
 }
 
 impl Trace<'_> {
-    fn prompt(&self) -> &Row {
+    pub fn prompt(&self) -> &Row {
         self.rows[0]
     }
 
     /// The turn's prompts: the one that started it and those queued while it ran.
-    fn prompts(&self) -> String {
+    pub fn prompts(&self) -> String {
         distinct(&self.rows, |row| {
             row.starts_trace()
                 .then_some(row.prompt_text.as_deref())
@@ -350,16 +349,21 @@ pub async fn run(config: Arc<Config>, store: Store, mut stopping: watch::Receive
             };
             log!("indexer: holding the lease for {project}");
             let client = embedded_installation_client(&config.platform).await?;
+            let pool = PoolVectors::read(&main_head(&client, &project).await?).await?;
+            log!("indexer: read {} embeddings of {POOL_TRACES}", pool.len());
             let mut indexer = Indexer {
                 client,
                 project: project.clone(),
                 embedder: Embedder::from_env()?,
+                pool,
                 indexed_through: None,
             };
             loop {
-                let written = indexer.cycle().await?;
-                if written > 0 {
-                    log!("indexer: wrote {written} traces");
+                let Written { traces, pooled } = indexer.cycle().await?;
+                if traces > 0 {
+                    log!(
+                        "indexer: wrote {traces} traces, {pooled} with their pool trace's embedding"
+                    );
                 }
                 if wait(&mut stopping, EVERY).await {
                     return Ok(());
@@ -388,13 +392,21 @@ struct Indexer {
     client: Client,
     project: String,
     embedder: Embedder,
+    pool: PoolVectors,
     /// The arrival up to which every closed trace is in `traces`.
     indexed_through: Option<i64>,
 }
 
+/// The traces a cycle wrote, and how many of them copy a pool trace's embedding.
+#[derive(Default)]
+struct Written {
+    traces: usize,
+    pooled: usize,
+}
+
 impl Indexer {
-    /// Write the traces that closed since the last cycle; how many.
-    async fn cycle(&mut self) -> Result<usize> {
+    /// Write the traces that closed since the last cycle.
+    async fn cycle(&mut self) -> Result<Written> {
         let head = main_head(&self.client, &self.project).await?;
         if !has_table(&head, TRACES).await? {
             return Err(anyhow!("{TRACES} is missing; run setup"));
@@ -407,9 +419,10 @@ impl Indexer {
             }),
         };
         let Some(Due { now, conversations }) = due(&events, since).await? else {
-            return Ok(0);
+            return Ok(Written::default());
         };
         let mut rows = Vec::new();
+        let mut pooled = 0;
         for ids in conversations.chunks(CONVERSATIONS_PER_READ) {
             let read = conversation_rows(&events, ids, now).await?;
             // A trace whose agent kept its prompt back, and that answered and called nothing, has
@@ -425,7 +438,9 @@ impl Indexer {
                 .filter(|(_, document)| !document.is_empty())
                 .collect();
             if !closing.is_empty() {
-                rows.push(self.trace_rows(closing).await?);
+                let (batch, from_pool) = self.trace_rows(closing).await?;
+                rows.push(batch);
+                pooled += from_pool;
             }
         }
         let written = rows.iter().map(RecordBatch::num_rows).sum();
@@ -436,14 +451,35 @@ impl Indexer {
             publish(commit).await?;
         }
         self.indexed_through = Some(now);
-        Ok(written)
+        Ok(Written {
+            traces: written,
+            pooled,
+        })
     }
 
-    /// `traces` and their documents as rows of `traces`, embedded.
-    async fn trace_rows(&self, traces: Vec<(Trace<'_>, String)>) -> Result<RecordBatch> {
+    /// `traces` and their documents as rows of `traces`, embedded, and how many took their pool
+    /// trace's embedding.
+    async fn trace_rows(&self, traces: Vec<(Trace<'_>, String)>) -> Result<(RecordBatch, usize)> {
         let (traces, documents): (Vec<Trace<'_>>, Vec<String>) = traces.into_iter().unzip();
-        let vectors = self.embedder.embed_documents(&documents).await?;
-        trace_batch(&traces, documents, &vectors)
+        let pooled: Vec<Option<&[f32]>> =
+            traces.iter().map(|trace| self.pool.vector(trace)).collect();
+        let unpooled: Vec<String> = pooled
+            .iter()
+            .zip(&documents)
+            .filter(|(vector, _)| vector.is_none())
+            .map(|(_, document)| document.clone())
+            .collect();
+        let mut embedded = self.embedder.embed_documents(&unpooled).await?.into_iter();
+        let vectors = pooled
+            .iter()
+            .map(|vector| match vector {
+                Some(vector) => Some(vector.to_vec()),
+                None => embedded.next(),
+            })
+            .collect::<Option<Vec<_>>>()
+            .context("Vertex AI returned fewer embeddings than documents")?;
+        let from_pool = traces.len() - unpooled.len();
+        Ok((trace_batch(&traces, documents, &vectors)?, from_pool))
     }
 }
 
@@ -471,12 +507,6 @@ fn trace_batch(
                 .collect::<Vec<_>>(),
         ))
     };
-    let mut embeddings = FixedSizeListBuilder::new(Float32Builder::new(), DIMENSIONS as i32)
-        .with_field(Arc::new(Field::new("item", DataType::Float32, true)));
-    for vector in vectors {
-        embeddings.values().append_slice(vector);
-        embeddings.append(true);
-    }
     let columns: Vec<ArrayRef> = vec![
         text(|trace| Some(trace.id.clone())),
         text(|trace| Some(trace.prompt().root_session_id.clone())),
@@ -500,7 +530,7 @@ fn trace_batch(
         count(|row| row.kind == TOOL_RESULT),
         count(|row| row.kind == TOOL_RESULT && row.tool_failed),
         text(|trace| trace.prompt().source_session_id.clone()),
-        Arc::new(embeddings.finish()),
+        embedding_column(vectors),
     ];
     Ok(RecordBatch::try_new(schema(), columns)?)
 }
@@ -617,7 +647,7 @@ fn arrived_after(nanos: i64) -> Result<Expr> {
 }
 
 /// `batch`'s rows of `ROW_COLUMNS`, without those of no conversation.
-fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
+pub fn rows_of(batch: &RecordBatch) -> Result<Vec<Row>> {
     let text = |name: &str| -> Result<StringArray> { strings(column(batch, name)?.as_ref()) };
     let observed = i64_values(column(batch, "observed_time")?.as_ref())?;
     let happened = i64_values(column(batch, "event_time")?.as_ref())?;

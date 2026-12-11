@@ -157,7 +157,7 @@ pub async fn add_missing_columns(
     bail!("could not add columns to {name}")
 }
 
-async fn create_empty(
+pub async fn create_empty(
     client: &Client,
     project: &spiral::Project,
     project_id: &str,

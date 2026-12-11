@@ -1,9 +1,13 @@
 //! Embeddings from Vertex AI's `gemini-embedding-001` of traces' documents (`traces`), as the
 //! service account the app runs as.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
+use arrow_array::ArrayRef;
+use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
+use arrow_schema::{DataType, Field};
 use reqwest_middleware::ClientWithMiddleware;
 use serde_json::{Value, json};
 
@@ -13,6 +17,25 @@ pub const DIMENSIONS: usize = 768;
 /// The most texts, and characters across them, one request embeds.
 const BATCH_TEXTS: usize = 64;
 const BATCH_CHARS: usize = 40_000;
+
+/// The type of a column of embeddings.
+pub fn embedding_type() -> DataType {
+    DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Float32, true)),
+        DIMENSIONS as i32,
+    )
+}
+
+/// `vectors` as a column of `embedding_type`.
+pub fn embedding_column(vectors: &[Vec<f32>]) -> ArrayRef {
+    let mut embeddings = FixedSizeListBuilder::new(Float32Builder::new(), DIMENSIONS as i32)
+        .with_field(Arc::new(Field::new("item", DataType::Float32, true)));
+    for vector in vectors {
+        embeddings.values().append_slice(vector);
+        embeddings.append(true);
+    }
+    Arc::new(embeddings.finish())
+}
 
 /// Embeds texts with Vertex AI.
 pub struct Embedder {
