@@ -1,11 +1,12 @@
 //! The replay pool's traces, embedded once: `embed-pool` plays each pool session as its agent
 //! exports it, cuts it into traces as the indexer does, and keeps each trace's embedding in
-//! `pool_traces`. The indexer gives a trace of a played session the embedding of the pool trace
-//! it copies, so the replay's many copies of a trace are not embedded again.
+//! `pool_traces`. The indexer reads them when it starts and gives a trace of a played session the
+//! embedding of the pool trace it copies: the replay's copies are never embedded themselves.
 //!
-//! A pool trace is known by its session and its prompts. A played copy matches it when it holds
-//! the same prompts, whatever rows it lost or gained on the way; a session that asks the same
-//! thing twice with different outcomes has no pool trace for it, and its copies are embedded.
+//! A pool trace is known by its session, its prompts and its document. A played copy takes the
+//! pool trace with its own session, prompts and document; where it lost or gained rows on the way,
+//! one with its session and prompts. A copy whose prompts its pool session never asked has no
+//! embedding.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -45,14 +46,15 @@ fn schema() -> SchemaRef {
     ]))
 }
 
-/// What identifies a pool trace: its session and its prompts.
+/// A digest of a pool trace's session and prompts, and of its document where it has one.
 type Key = [u8; 32];
 
-fn key(session_id: &str, prompts: &str) -> Key {
+fn key(parts: &[&str]) -> Key {
     let mut hasher = Sha256::new();
-    hasher.update(session_id);
-    hasher.update([0]);
-    hasher.update(prompts);
+    for part in parts {
+        hasher.update(part);
+        hasher.update([0]);
+    }
     hasher.finalize().into()
 }
 
@@ -65,14 +67,29 @@ struct PoolTrace {
 
 impl PoolTrace {
     fn key(&self) -> Key {
-        key(&self.session_id, &self.prompts)
+        key(&[&self.session_id, &self.prompts, &self.document])
     }
 }
 
 /// The embeddings of the pool's traces, read when the indexer starts.
 #[derive(Default)]
 pub struct PoolVectors {
-    by_trace: HashMap<Key, Vec<f32>>,
+    vectors: Vec<Vec<f32>>,
+    /// Each pool trace by its session, prompts and document, and the first by its session and
+    /// prompts alone, as indexes into `vectors`.
+    by_trace: HashMap<Key, usize>,
+    by_prompts: HashMap<Key, usize>,
+}
+
+/// Where a trace's embedding comes from.
+#[derive(Debug, PartialEq)]
+pub enum Embedding<'a> {
+    /// The pool trace it is a played copy of.
+    Pool(&'a [f32]),
+    /// Vertex AI: it is no played copy.
+    Embed,
+    /// Nowhere: it is a played copy of no pool trace.
+    Missing,
 }
 
 impl PoolVectors {
@@ -82,50 +99,70 @@ impl PoolVectors {
             return Ok(Self::default());
         }
         let table = head.table(POOL_TRACES).await?;
-        let mut by_trace = HashMap::new();
-        for batch in scan(&table, &["source_session_id", "prompt", "embedding"]).await? {
+        let mut pool = Self::default();
+        let columns = ["source_session_id", "prompt", "document", "embedding"];
+        for batch in scan(&table, &columns).await? {
             let sessions = strings(column(&batch, "source_session_id")?.as_ref())?;
             let prompts = strings(column(&batch, "prompt")?.as_ref())?;
+            let documents = strings(column(&batch, "document")?.as_ref())?;
             let embeddings = column(&batch, "embedding")?
                 .as_fixed_size_list_opt()
                 .context("pool_traces.embedding is not a fixed-size list")?;
             for i in 0..batch.num_rows() {
                 let vector = embeddings.value(i);
-                by_trace.insert(
-                    key(sessions.value(i), prompts.value(i)),
+                pool.insert(
+                    &PoolTrace {
+                        session_id: sessions.value(i).to_owned(),
+                        prompts: prompts.value(i).to_owned(),
+                        document: documents.value(i).to_owned(),
+                    },
                     vector.as_primitive::<Float32Type>().values().to_vec(),
                 );
             }
         }
-        Ok(Self { by_trace })
+        Ok(pool)
+    }
+
+    fn insert(&mut self, trace: &PoolTrace, vector: Vec<f32>) {
+        let at = self.vectors.len();
+        self.vectors.push(vector);
+        self.by_trace.insert(trace.key(), at);
+        self.by_prompts
+            .entry(key(&[&trace.session_id, &trace.prompts]))
+            .or_insert(at);
     }
 
     pub fn len(&self) -> usize {
-        self.by_trace.len()
+        self.vectors.len()
     }
 
-    /// The embedding of the pool trace that `trace` is a played copy of, if it is one.
-    pub fn vector(&self, trace: &Trace<'_>) -> Option<&[f32]> {
-        let session = played_from(&trace.prompt().root_session_id)?;
-        self.by_trace
-            .get(&key(session, &trace.prompts()))
-            .map(Vec::as_slice)
+    /// Where the embedding of `trace`, whose document is `document`, comes from.
+    pub fn embedding(&self, trace: &Trace<'_>, document: &str) -> Embedding<'_> {
+        let Some(session) = played_from(&trace.prompt().root_session_id) else {
+            return Embedding::Embed;
+        };
+        let prompts = trace.prompts();
+        let found = self
+            .by_trace
+            .get(&key(&[session, &prompts, document]))
+            .or_else(|| self.by_prompts.get(&key(&[session, &prompts])));
+        match found {
+            Some(&at) => Embedding::Pool(&self.vectors[at]),
+            None => Embedding::Missing,
+        }
     }
 }
 
 /// Embed each trace of the replay pool that `pool_traces` lacks, creating the table if it is
 /// missing.
 pub async fn embed_pool(client: &Client, project: &str, embedder: &Embedder) -> Result<()> {
-    let (mut traces, repeated) = {
+    let mut traces = {
         let replay = Replay::open(client, project).await?;
         let mut traces = Vec::new();
-        let mut repeated = 0;
         for session in replay.sessions() {
-            let (distinct, ambiguous) = session_traces(session)?;
-            traces.extend(distinct);
-            repeated += ambiguous;
+            traces.extend(session_traces(session)?);
         }
-        (traces, repeated)
+        traces
     };
     let head = main_head(client, project).await?;
     if !has_table(&head, POOL_TRACES).await? {
@@ -142,8 +179,7 @@ pub async fn embed_pool(client: &Client, project: &str, embedder: &Embedder) -> 
     let pooled = traces.len();
     traces.retain(|trace| !known.contains(&trace.key()));
     log!(
-        "embed-pool: {pooled} pool traces, {} already in {POOL_TRACES}, {} to embed; {repeated} \
-         repeat their session's prompts with other outcomes and are left out",
+        "embed-pool: {pooled} pool traces, {} already in {POOL_TRACES}, {} to embed",
         pooled - traces.len(),
         traces.len(),
     );
@@ -168,9 +204,8 @@ pub async fn embed_pool(client: &Client, project: &str, embedder: &Embedder) -> 
     Ok(())
 }
 
-/// The traces of one pool session, played as its agent exports it, but those `unambiguous` leaves
-/// out, and how many it left out.
-fn session_traces(session: &SessionExports) -> Result<(Vec<PoolTrace>, usize)> {
+/// The traces of one pool session, played as its agent exports it, each outcome of a prompt once.
+fn session_traces(session: &SessionExports) -> Result<Vec<PoolTrace>> {
     let mut rows = Vec::new();
     for export in &session.exports {
         let request = export.request(PLAYED_AT_NS, "");
@@ -183,39 +218,22 @@ fn session_traces(session: &SessionExports) -> Result<(Vec<PoolTrace>, usize)> {
             prompts: trace.prompts(),
             document: document(&trace),
         })
-        .filter(|trace| !trace.document.is_empty())
-        .collect();
-    Ok(unambiguous(traces))
-}
-
-/// One session's `traces`, each once, but those whose prompts the session asks again in a trace
-/// that went differently, which a played copy could not be told apart from; and how many those
-/// are.
-fn unambiguous(traces: Vec<PoolTrace>) -> (Vec<PoolTrace>, usize) {
-    let mut by_key: HashMap<Key, Vec<PoolTrace>> = HashMap::new();
-    for trace in traces {
-        by_key.entry(trace.key()).or_default().push(trace);
-    }
-    let mut distinct = Vec::new();
-    let mut ambiguous = 0;
-    for mut alike in by_key.into_values() {
-        let first = alike.swap_remove(0);
-        if alike.iter().all(|other| other.document == first.document) {
-            distinct.push(first);
-        } else {
-            ambiguous += alike.len() + 1;
-        }
-    }
-    (distinct, ambiguous)
+        .filter(|trace| !trace.document.is_empty());
+    let mut seen = HashSet::new();
+    Ok(traces.filter(|trace| seen.insert(trace.key())).collect())
 }
 
 /// The pool traces `pool_traces` holds.
 async fn known(table: &Table) -> Result<HashSet<Key>> {
     let mut known = HashSet::new();
-    for batch in scan(table, &["source_session_id", "prompt"]).await? {
+    for batch in scan(table, &["source_session_id", "prompt", "document"]).await? {
         let sessions = strings(column(&batch, "source_session_id")?.as_ref())?;
         let prompts = strings(column(&batch, "prompt")?.as_ref())?;
-        known.extend((0..batch.num_rows()).map(|i| key(sessions.value(i), prompts.value(i))));
+        let documents = strings(column(&batch, "document")?.as_ref())?;
+        known.extend(
+            (0..batch.num_rows())
+                .map(|i| key(&[sessions.value(i), prompts.value(i), documents.value(i)])),
+        );
     }
     Ok(known)
 }
@@ -262,25 +280,16 @@ mod tests {
     }
 
     #[test]
-    fn a_prompt_asked_again_with_another_outcome_is_left_out() {
-        let (kept, left_out) = unambiguous(vec![
-            pooled("/compact", "/compact"),
-            pooled("continue", "continue\n\nTools: Bash"),
-            pooled("/compact", "/compact"),
-            pooled("continue", "continue\n\nTools: Edit"),
-            pooled("fix the test", "fix the test"),
-        ]);
-        let mut kept: Vec<&str> = kept.iter().map(|trace| trace.prompts.as_str()).collect();
-        kept.sort_unstable();
-        assert_eq!(kept, ["/compact", "fix the test"]);
-        assert_eq!(left_out, 2);
-    }
-
-    #[test]
-    fn a_played_copy_takes_its_pool_traces_embedding() {
-        let pool = PoolVectors {
-            by_trace: HashMap::from([(key("s", "fix the test"), vec![1.0, 0.0])]),
-        };
+    fn a_played_copy_takes_the_pool_trace_it_copies() {
+        let mut pool = PoolVectors::default();
+        pool.insert(
+            &pooled("continue", "continue\n\nTools: Bash"),
+            vec![1.0, 0.0],
+        );
+        pool.insert(
+            &pooled("continue", "continue\n\nTools: Edit"),
+            vec![0.0, 1.0],
+        );
         let prompt = |session: &str, text: &str| Row {
             root_session_id: session.to_owned(),
             session_id: session.to_owned(),
@@ -289,19 +298,22 @@ mod tests {
             prompt_text: Some(text.to_owned()),
             ..Row::default()
         };
-        let vector = |row: &Row| {
-            pool.vector(&Trace {
+        let embedding = |row: &Row, document: &str| {
+            let trace = Trace {
                 id: String::new(),
                 rows: vec![row],
                 closed_ns: 0,
-            })
-            .map(<[f32]>::to_vec)
+            };
+            format!("{:?}", pool.embedding(&trace, document))
         };
+        let played = prompt("s~r0p1g0k2", "continue");
         assert_eq!(
-            vector(&prompt("s~r0p1g0k2", "fix the test")),
-            Some(vec![1.0, 0.0])
+            embedding(&played, "continue\n\nTools: Edit"),
+            "Pool([0.0, 1.0])"
         );
-        assert_eq!(vector(&prompt("s~r0p1g0k2", "fix the build")), None);
-        assert_eq!(vector(&prompt("s", "fix the test")), None);
+        // A copy that lost rows on the way takes an outcome of its prompts.
+        assert_eq!(embedding(&played, "continue"), "Pool([1.0, 0.0])");
+        assert_eq!(embedding(&prompt("s~r0p1g0k2", "stop"), "stop"), "Missing");
+        assert_eq!(embedding(&prompt("s", "continue"), "continue"), "Embed");
     }
 }

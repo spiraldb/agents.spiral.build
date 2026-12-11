@@ -16,8 +16,9 @@
 //! resumes from the newest closing time in `traces`. Rows of a trace that arrive after it closed
 //! are left out of it. A turn that began more than `LOOKBACK` before it closed is not indexed.
 //!
-//! A trace of a session the replay plays takes the embedding of the pool trace it copies, where
-//! `pool_traces` holds one, rather than being embedded again.
+//! A trace of a session the replay plays takes the embedding of the pool trace it copies, which
+//! `embed-pool` wrote to `pool_traces` and the indexer reads when it starts; one that copies no
+//! pool trace is left out. Only other traces are embedded.
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -41,7 +42,7 @@ use crate::embedder::{Embedder, embedding_column, embedding_type};
 use crate::events::{INTERACTION, PROMPT, TOOL_RESULT};
 use crate::log;
 use crate::platform::{LIVE, embedded_installation_client, has_table, main_head};
-use crate::pool_traces::{POOL_TRACES, PoolVectors};
+use crate::pool_traces::{Embedding, POOL_TRACES, PoolVectors};
 use crate::reads::{expression, named, timestamp_literal};
 use crate::selection::{any_of, max, min};
 
@@ -351,6 +352,9 @@ pub async fn run(config: Arc<Config>, store: Store, mut stopping: watch::Receive
             let client = embedded_installation_client(&config.platform).await?;
             let pool = PoolVectors::read(&main_head(&client, &project).await?).await?;
             log!("indexer: read {} embeddings of {POOL_TRACES}", pool.len());
+            if pool.len() == 0 {
+                log!("indexer: played traces are left out until embed-pool fills {POOL_TRACES}");
+            }
             let mut indexer = Indexer {
                 client,
                 project: project.clone(),
@@ -359,10 +363,15 @@ pub async fn run(config: Arc<Config>, store: Store, mut stopping: watch::Receive
                 indexed_through: None,
             };
             loop {
-                let Written { traces, pooled } = indexer.cycle().await?;
-                if traces > 0 {
+                let Written {
+                    traces,
+                    pooled,
+                    left_out,
+                } = indexer.cycle().await?;
+                if traces + left_out > 0 {
                     log!(
-                        "indexer: wrote {traces} traces, {pooled} with their pool trace's embedding"
+                        "indexer: wrote {traces} traces, {pooled} with their pool trace's embedding; \
+                         left out {left_out} played traces that copy no pool trace"
                     );
                 }
                 if wait(&mut stopping, EVERY).await {
@@ -397,11 +406,21 @@ struct Indexer {
     indexed_through: Option<i64>,
 }
 
-/// The traces a cycle wrote, and how many of them copy a pool trace's embedding.
+/// The traces a cycle wrote, how many of them copy a pool trace's embedding, and how many played
+/// traces it left out for copying none.
 #[derive(Default)]
 struct Written {
     traces: usize,
     pooled: usize,
+    left_out: usize,
+}
+
+impl Written {
+    fn add(&mut self, other: Self) {
+        self.traces += other.traces;
+        self.pooled += other.pooled;
+        self.left_out += other.left_out;
+    }
 }
 
 impl Indexer {
@@ -422,7 +441,7 @@ impl Indexer {
             return Ok(Written::default());
         };
         let mut rows = Vec::new();
-        let mut pooled = 0;
+        let mut written = Written::default();
         for ids in conversations.chunks(CONVERSATIONS_PER_READ) {
             let read = conversation_rows(&events, ids, now).await?;
             // A trace whose agent kept its prompt back, and that answered and called nothing, has
@@ -438,48 +457,57 @@ impl Indexer {
                 .filter(|(_, document)| !document.is_empty())
                 .collect();
             if !closing.is_empty() {
-                let (batch, from_pool) = self.trace_rows(closing).await?;
+                let (batch, of_batch) = self.trace_rows(closing).await?;
                 rows.push(batch);
-                pooled += from_pool;
+                written.add(of_batch);
             }
         }
-        let written = rows.iter().map(RecordBatch::num_rows).sum();
-        if written > 0 {
+        if written.traces > 0 {
             let appended = traces.append((schema(), rows)).await?;
-            let mut commit = head.commit().message(format!("Index {written} traces"));
+            let mut commit = head
+                .commit()
+                .message(format!("Index {} traces", written.traces));
             commit.update_table(&appended)?;
             publish(commit).await?;
         }
         self.indexed_through = Some(now);
-        Ok(Written {
-            traces: written,
-            pooled,
-        })
+        Ok(written)
     }
 
-    /// `traces` and their documents as rows of `traces`, embedded, and how many took their pool
-    /// trace's embedding.
-    async fn trace_rows(&self, traces: Vec<(Trace<'_>, String)>) -> Result<(RecordBatch, usize)> {
-        let (traces, documents): (Vec<Trace<'_>>, Vec<String>) = traces.into_iter().unzip();
-        let pooled: Vec<Option<&[f32]>> =
-            traces.iter().map(|trace| self.pool.vector(trace)).collect();
-        let unpooled: Vec<String> = pooled
-            .iter()
-            .zip(&documents)
-            .filter(|(vector, _)| vector.is_none())
-            .map(|(_, document)| document.clone())
-            .collect();
-        let mut embedded = self.embedder.embed_documents(&unpooled).await?.into_iter();
-        let vectors = pooled
-            .iter()
-            .map(|vector| match vector {
-                Some(vector) => Some(vector.to_vec()),
-                None => embedded.next(),
-            })
+    /// `traces` and their documents as rows of `traces`, embedded, but the played traces that copy
+    /// no pool trace; and what it wrote and left out.
+    async fn trace_rows(&self, traces: Vec<(Trace<'_>, String)>) -> Result<(RecordBatch, Written)> {
+        let mut written = Written::default();
+        let mut kept = Vec::new();
+        let mut documents = Vec::new();
+        let mut vectors: Vec<Option<Vec<f32>>> = Vec::new();
+        let mut to_embed = Vec::new();
+        for (trace, document) in traces {
+            match self.pool.embedding(&trace, &document) {
+                Embedding::Pool(vector) => {
+                    written.pooled += 1;
+                    vectors.push(Some(vector.to_vec()));
+                }
+                Embedding::Embed => {
+                    to_embed.push(document.clone());
+                    vectors.push(None);
+                }
+                Embedding::Missing => {
+                    written.left_out += 1;
+                    continue;
+                }
+            }
+            kept.push(trace);
+            documents.push(document);
+        }
+        let mut embedded = self.embedder.embed_documents(&to_embed).await?.into_iter();
+        let vectors = vectors
+            .into_iter()
+            .map(|vector| vector.or_else(|| embedded.next()))
             .collect::<Option<Vec<_>>>()
             .context("Vertex AI returned fewer embeddings than documents")?;
-        let from_pool = traces.len() - unpooled.len();
-        Ok((trace_batch(&traces, documents, &vectors)?, from_pool))
+        written.traces = kept.len();
+        Ok((trace_batch(&kept, documents, &vectors)?, written))
     }
 }
 
