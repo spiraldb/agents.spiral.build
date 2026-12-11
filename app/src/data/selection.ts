@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useSyncExternalStore } from "react";
 import { useSearchParams } from "react-router-dom";
 
 /** Rows observed from `fromMs` up to `toMs`, in milliseconds since the epoch. */
@@ -22,9 +22,30 @@ const DEFAULT_PRESET: PresetId = "15m";
 
 /** How old the end of the ranges up to now may be when a page opens before it moves to now. */
 const STALE_MS = 60_000;
-/** Where every range up to now ends: one clock for all pages, so pages opened one after another
- * read the same range and share its reads. A refresh moves it to now. */
+/** Where every range up to now ends: one clock for all pages and every read on them, so pages
+ * opened one after another read the same range and share its reads. A refresh moves it to now
+ * for all of them. */
 let rangeEnd = Date.now();
+const rangeEndListeners = new Set<() => void>();
+
+function subscribeToRangeEnd(listener: () => void): () => void {
+  rangeEndListeners.add(listener);
+  return () => rangeEndListeners.delete(listener);
+}
+
+function moveRangeEndToNow(): void {
+  rangeEnd = Date.now();
+  for (const listener of rangeEndListeners) listener();
+}
+
+/** The shared range end. A read that opens after it has aged past `STALE_MS` first moves it to
+ * now, during that render, so the reads a page opens with all see the same end. */
+function useRangeEnd(): number {
+  useState(() => {
+    if (Date.now() - rangeEnd > STALE_MS) rangeEnd = Date.now();
+  });
+  return useSyncExternalStore(subscribeToRangeEnd, () => rangeEnd);
+}
 
 /** What the pages read, as the URL picks it: a range up to now (`?range=1h`) or a fixed one
  * (`?from=&to=`, in milliseconds), and one agent (`?agent=`), person (`?user=`) and repository
@@ -57,10 +78,7 @@ export function useSelection(): Selection & {
   refresh: () => void;
 } {
   const [params, setParams] = useSearchParams();
-  const [end, setEnd] = useState(() => {
-    if (Date.now() - rangeEnd > STALE_MS) rangeEnd = Date.now();
-    return rangeEnd;
-  });
+  const end = useRangeEnd();
   const rangeParam = params.get("range");
   const from = Number(params.get("from"));
   const to = Number(params.get("to"));
@@ -120,9 +138,6 @@ export function useSelection(): Selection & {
     setAgent: setFilter("agent"),
     setUser: setFilter("user"),
     setRepo: setFilter("repo"),
-    refresh: () => {
-      rangeEnd = Date.now();
-      setEnd(rangeEnd);
-    },
+    refresh: moveRangeEndToNow,
   };
 }
