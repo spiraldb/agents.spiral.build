@@ -35,6 +35,7 @@ use crate::log;
 use crate::new_projects;
 use crate::projects;
 use crate::role::ReplayerRole;
+use crate::traces;
 
 /// An HTTP error with the `detail` the app shows.
 #[derive(Debug)]
@@ -192,7 +193,7 @@ fn otlp_routes() -> Router<AppState> {
     Router::new()
         .route("/v1/logs", post(ingest::logs))
         .route("/v1/metrics", post(ingest::dropped))
-        .route("/v1/traces", post(ingest::dropped))
+        .route("/v1/traces", post(ingest::spans))
         .layer(DefaultBodyLimit::max(OTLP_BODY_BYTES))
 }
 
@@ -214,7 +215,8 @@ async fn shutdown_signal() {
 }
 
 /// Serve the app's routes unless `AGENT_TRACES_APP` is off, and run the replayer role beside them
-/// unless `AGENT_TRACES_REPLAYER` is: in production each runs in a service of its own.
+/// unless `AGENT_TRACES_REPLAYER` is: in production each runs in a service of its own. The
+/// replayer's process indexes the demo's traces when `AGENT_TRACES_INDEXER` is on.
 pub async fn serve(config: Config) -> Result<()> {
     let store = Store::new(&config.database_url)?;
     store
@@ -238,6 +240,13 @@ pub async fn serve(config: Config) -> Result<()> {
         ));
     }
     let (stop, stopping) = watch::channel(false);
+    let indexer = config.run_indexer.then(|| {
+        tokio::spawn(traces::run(
+            Arc::clone(&config),
+            store.clone(),
+            stopping.clone(),
+        ))
+    });
     let role = config
         .run_replayer
         .then(|| tokio::spawn(ReplayerRole::new(Arc::clone(&config), store).run(stopping)));
@@ -252,7 +261,7 @@ pub async fn serve(config: Config) -> Result<()> {
             let _ = stop.send(true);
         })
         .await?;
-    if let Some(role) = role {
+    for role in [role, indexer].into_iter().flatten() {
         let _ = tokio::time::timeout(Duration::from_secs(60), role).await;
     }
     Ok(())

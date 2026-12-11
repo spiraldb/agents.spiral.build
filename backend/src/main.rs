@@ -18,6 +18,7 @@ mod control;
 mod conversations;
 mod datasets;
 mod db;
+mod embedder;
 mod engine;
 mod events;
 mod exposure;
@@ -37,6 +38,7 @@ mod server;
 mod setup;
 mod slices;
 mod subagents;
+mod traces;
 
 use std::process::ExitCode;
 

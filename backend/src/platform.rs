@@ -14,6 +14,7 @@ use spiral::resources::task::{
 use spiral::scandal::ScandalConfig;
 use spiral::{
     Application, ApplicationInstallation, BranchHead, Client, ClientBuilder, Installation, Table,
+    VectorIndex,
 };
 use uuid::Uuid;
 
@@ -28,6 +29,7 @@ pub const BRANCH: &str = "main";
 
 pub const FOLD: (&str, u32) = ("spiral.table.fold", 1);
 pub const MAINTENANCE: (&str, u32) = ("spiral.table.maintenance", 2);
+pub const VECTOR_INDEX_REFRESH: (&str, u32) = ("spiral.vector_index.refresh", 2);
 /// The shortest interval an Automation takes.
 pub const MIN_INTERVAL_SECONDS: u32 = 60;
 
@@ -37,6 +39,10 @@ pub fn fold_name(table: &str) -> String {
 
 pub fn maintenance_name(table: &str) -> String {
     format!("Maintain {table}")
+}
+
+pub fn refresh_name(index: &str) -> String {
+    format!("Refresh {index}")
 }
 
 /// The Application's client acting as its installation, running Table operations on the ScanDAL
@@ -194,6 +200,27 @@ pub async fn create_automation(
         "tableResourceId": table.identity().resource_id.to_string(),
     });
     create_trigger(client, head, name, spec, input, every).await
+}
+
+/// An Automation that refreshes `index` over `source` on `main` every `every` seconds with the
+/// rows that came since its last build; its trigger ID.
+pub async fn create_refresh_automation(
+    client: &Client,
+    head: &BranchHead,
+    name: &str,
+    index: &VectorIndex,
+    source: &Table,
+    every: u32,
+) -> Result<Uuid> {
+    let index_id = index.resource_id().to_string();
+    let input = json!({
+        "readTarget": latest_on(head),
+        "vectorIndexId": index_id,
+        "vectorIndexResourceId": index_id,
+        "sourceResourceId": source.identity().resource_id.to_string(),
+        "mode": "auto",
+    });
+    create_trigger(client, head, name, VECTOR_INDEX_REFRESH, input, every).await
 }
 
 fn latest_on(head: &BranchHead) -> Value {

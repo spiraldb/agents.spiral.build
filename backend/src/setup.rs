@@ -11,22 +11,28 @@
 //! nullable column `events::schema` gained since is added to an existing `events`, as the OTLP
 //! receiver adds them to a tenant's before its first write (see `ingest`). `--reset`
 //! drops the table, its Automations and its rollups first.
+//!
+//! `traces` (see `traces`) is created the same way, sorted by when each trace closed, with a
+//! Vector Index over its `embedding` and Automations that maintain the table and refresh the
+//! index. A commit cannot drop a Vector Index, so `--reset` empties `traces` and keeps both.
 
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
-use spiral::{Client, SchemaChange, SortColumn};
+use spiral::{Client, Error, SchemaChange, SortColumn, VectorIndexOptions};
 
 use crate::config::Platform;
 use crate::events;
 use crate::log;
 use crate::platform::{
-    FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, automations, create_automation,
-    delete_automation, fold_name, has_table, main_head, maintenance_name,
+    BRANCH, FOLD, LIVE, MAINTENANCE, MIN_INTERVAL_SECONDS, automations, create_automation,
+    create_refresh_automation, delete_automation, fold_name, has_table, main_head,
+    maintenance_name, refresh_name,
 };
 use crate::rollups;
+use crate::traces::{self, TRACE_VECTOR_INDEX, TRACES};
 
 /// A session's rows sit together, so a scan for one session reads few zones of each file.
 const LIVE_ORDERING: [&str; 2] = ["session_id", "observed_time"];
@@ -34,6 +40,13 @@ const LIVE_ORDERING: [&str; 2] = ["session_id", "observed_time"];
 const LIVE_LOOKUP: &str = "session_id";
 pub const FOLD_EVERY: u32 = MIN_INTERVAL_SECONDS;
 pub const MAINTAIN_EVERY: u32 = 900;
+/// The indexer resumes from the newest closing time, and appends in that order.
+const TRACES_ORDERING: [&str; 1] = ["closed_at"];
+/// The column a conversation's traces are looked up by.
+const TRACES_LOOKUP: &str = "root_session_id";
+/// How often the traces' Vector Index takes the traces since its last build: how soon a search by
+/// meaning finds a trace. Each refresh writes files the Project keeps.
+const REFRESH_EVERY: u32 = 300;
 
 /// Intervals of the fold and maintenance Automations, in seconds.
 pub struct Intervals {
@@ -46,6 +59,7 @@ async fn reset(client: &Client, project: &str) -> Result<()> {
         delete_automation(client, project, &name).await?;
     }
     rollups::drop_all(main_head(client, project).await?).await?;
+    empty_traces(client, project).await?;
     let head = main_head(client, project).await?;
     if has_table(&head, LIVE).await? {
         let handle = head.table(LIVE).await?;
@@ -56,6 +70,22 @@ async fn reset(client: &Client, project: &str) -> Result<()> {
         let published = commit.publish().await?;
         log!("dropped {LIVE} in commit {}", published.commit_id().0);
     }
+    Ok(())
+}
+
+/// Delete every row of `traces`, where it exists.
+async fn empty_traces(client: &Client, project: &str) -> Result<()> {
+    let head = main_head(client, project).await?;
+    if !has_table(&head, TRACES).await? {
+        return Ok(());
+    }
+    let emptied = head.table(TRACES).await?.delete_rows(None).await?.table;
+    let mut commit = head
+        .commit()
+        .message(format!("Reset the live replay: empty {TRACES}"));
+    commit.update_table(&emptied)?;
+    let published = commit.publish().await?;
+    log!("emptied {TRACES} in commit {}", published.commit_id().0);
     Ok(())
 }
 
@@ -236,5 +266,76 @@ pub async fn ensure_live(
     }
     create_table(client, platform).await?;
     create_table_automations(client, &platform.project, LIVE, intervals).await?;
-    rollups::ensure(main_head(client, &platform.project).await?).await
+    rollups::ensure(main_head(client, &platform.project).await?).await?;
+    create_traces(client, &platform.project, intervals.maintain_every).await
+}
+
+/// Create `traces`, its Vector Index and the Automations that maintain the table and refresh the
+/// index, where they are missing.
+async fn create_traces(client: &Client, project_id: &str, maintain_every: u32) -> Result<()> {
+    let project = client.project(project_id)?;
+    if !has_table(&main_head(client, project_id).await?, TRACES).await? {
+        create_empty(client, &project, project_id, TRACES, traces::schema()).await?;
+        order(
+            client,
+            project_id,
+            TRACES,
+            &TRACES_ORDERING,
+            Some(TRACES_LOOKUP),
+        )
+        .await?;
+    }
+    let head = main_head(client, project_id).await?;
+    let table = head.table(TRACES).await?;
+    let index = match project.vector_index(BRANCH, TRACE_VECTOR_INDEX).await {
+        Ok(index) => {
+            log!("kept {TRACE_VECTOR_INDEX}");
+            index
+        }
+        Err(Error::NotFound(_)) => {
+            let created = project
+                .create_vector_index(&table, "embedding", VectorIndexOptions::default())
+                .await?;
+            let mut commit = head
+                .commit()
+                .message(format!("Create {TRACE_VECTOR_INDEX}"));
+            commit.create_vector_index(TRACE_VECTOR_INDEX, &created)?;
+            let published = commit.publish().await?;
+            log!(
+                "created {TRACE_VECTOR_INDEX} in commit {}",
+                published.commit_id().0
+            );
+            created
+        }
+        Err(error) => return Err(error).context(format!("resolve {TRACE_VECTOR_INDEX}")),
+    };
+    let existing = automations(client, project_id).await?;
+    let head = main_head(client, project_id).await?;
+    let maintain = maintenance_name(TRACES);
+    if existing.contains_key(&maintain) {
+        log!("kept the Automation '{maintain}'");
+    } else {
+        let trigger_id = create_automation(
+            client,
+            &head,
+            &maintain,
+            MAINTENANCE,
+            &table,
+            maintain_every,
+        )
+        .await
+        .with_context(|| format!("create the Automation '{maintain}'"))?;
+        log!("created the Automation '{maintain}' ({trigger_id}), every {maintain_every} s");
+    }
+    let refresh = refresh_name(TRACE_VECTOR_INDEX);
+    if existing.contains_key(&refresh) {
+        log!("kept the Automation '{refresh}'");
+        return Ok(());
+    }
+    let trigger_id =
+        create_refresh_automation(client, &head, &refresh, &index, &table, REFRESH_EVERY)
+            .await
+            .with_context(|| format!("create the Automation '{refresh}'"))?;
+    log!("created the Automation '{refresh}' ({trigger_id}), every {REFRESH_EVERY} s");
+    Ok(())
 }

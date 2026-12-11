@@ -1024,6 +1024,7 @@ mod tests {
                 migrations: Migrations::Verify,
                 bind: "127.0.0.1:0".to_owned(),
                 run_replayer: false,
+                run_indexer: false,
                 serve_app: true,
                 otlp_endpoint: format!("{url}/v1/logs"),
             };

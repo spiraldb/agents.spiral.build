@@ -546,16 +546,17 @@ impl Store {
         Ok(row.is_some())
     }
 
-    /// Hold the project's replay lease, waiting while another backend holds it; None when
-    /// `stopping` turned true first. A PostgreSQL session advisory lock is released when its
-    /// connection closes, so a backend that dies gives the lease up.
+    /// Hold `role`'s lease on the project, such as the replay's, waiting while another backend
+    /// holds it; None when `stopping` turned true first. A PostgreSQL session advisory lock is
+    /// released when its connection closes, so a backend that dies gives the lease up.
     pub async fn lease(
         &self,
+        role: &str,
         project: &str,
         stopping: &mut watch::Receiver<bool>,
     ) -> Result<Option<Lease>> {
         let (client, connection) = connect(&self.url).await?;
-        let key = format!("agent-traces:replayer:{project}");
+        let key = format!("agent-traces:{role}:{project}");
         loop {
             let held: bool = client
                 .query_one(

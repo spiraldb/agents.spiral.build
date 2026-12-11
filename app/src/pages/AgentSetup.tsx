@@ -29,11 +29,16 @@ interface AgentConfig {
 
 function agentConfigs(endpoint: string, key: string, includeContent: boolean): AgentConfig[] {
   const base = endpoint.replace(/\/v1\/logs$/, "");
+  // Claude Code's turn span tells the app when a prompt's work ended; the app keeps no other span.
   const claudeEnv: Record<string, string> = {
     CLAUDE_CODE_ENABLE_TELEMETRY: "1",
+    CLAUDE_CODE_ENHANCED_TELEMETRY_BETA: "1",
     OTEL_LOGS_EXPORTER: "otlp",
+    OTEL_TRACES_EXPORTER: "otlp",
     OTEL_EXPORTER_OTLP_LOGS_PROTOCOL: "http/protobuf",
     OTEL_EXPORTER_OTLP_LOGS_ENDPOINT: endpoint,
+    OTEL_EXPORTER_OTLP_TRACES_PROTOCOL: "http/protobuf",
+    OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: `${base}/v1/traces`,
     OTEL_EXPORTER_OTLP_HEADERS: `x-agents-key=${key}`,
   };
   if (includeContent) {
@@ -65,11 +70,11 @@ function agentConfigs(endpoint: string, key: string, includeContent: boolean): A
       file: "~/.codex/config.toml",
       text: [
         "[otel]",
-        ...(includeContent ? ["log_user_prompt = true"] : []),
+        ...(includeContent ? ["log_user_prompt = true", "log_agent_responses = true"] : []),
         `exporter = { otlp-http = { endpoint = "${endpoint}", protocol = "binary", headers = { "x-agents-key" = "${key}" } } }`,
       ].join("\n"),
       apply: "Quit and reopen Codex.",
-      contentNote: "Prompts. Codex always sends tool calls and their output.",
+      contentNote: "Prompts and each turn's final answer. Codex always sends tool calls and their output.",
     },
     {
       id: "gemini-cli",
