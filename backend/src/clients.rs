@@ -569,10 +569,11 @@ impl<'a> Builder<'a> {
     fn tool_result(&mut self, event: &Event, call: Option<&Event>) {
         let duration = call.map(|call| (event.at - call.at).max(0) / 1_000_000);
         let succeeded = event.tool_failed.map(|failed| !failed);
-        let name = event
-            .tool_name
-            .as_deref()
-            .or(call.and_then(|c| c.tool_name.as_deref()));
+        // The call names its tool; a subagent's result row is named `tool_result`, so its own name
+        // counts only without a call.
+        let name = call
+            .and_then(|c| c.tool_name.as_deref())
+            .or(event.tool_name.as_deref());
         let input = call.and_then(|call| call.tool_input.as_deref());
         let id = event.tool_call_id.as_deref();
         let mut attributes: Vec<KeyValue> = Vec::new();
@@ -935,9 +936,10 @@ mod tests {
             agent_type: Some("Explore".to_owned()),
             ..event(0, "s:task_1", TOOL_CALL)
         };
+        // The replay names a subagent's result rows `tool_result`, not after their tool.
         let result = Event {
             agent_id: Some("a1".to_owned()),
-            tool_name: Some("Read".to_owned()),
+            tool_name: Some("tool_result".to_owned()),
             tool_call_id: Some("call_1".to_owned()),
             tool_failed: Some(false),
             ..event(S, "s:task_1", TOOL_RESULT)
@@ -963,6 +965,7 @@ mod tests {
             column("kind"),
             [Some("api_request".to_owned()), Some(TOOL_RESULT.to_owned())]
         );
+        assert_eq!(column("tool_name")[1], Some("Read".to_owned()));
         assert_eq!(column("agent_type")[0], Some("Explore".to_owned()));
     }
 

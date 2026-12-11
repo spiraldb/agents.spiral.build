@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type PointerEvent, type RefObject } from "react";
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type RefObject } from "react";
 
 import type { LaneCall, Request, SessionOverTime as Series } from "../data/sessionViews.ts";
 import { toolLabel } from "../data/sessionViews.ts";
@@ -18,7 +18,12 @@ const RIGHT = 12;
 const TOP = 10;
 const BAND = 150;
 const GAP = 14;
-const LANE = 26;
+/** The tool lane: rows of calls `BAR` tall, `ROW_GAP` apart, inside `LANE_PAD`. */
+const LANE_PAD = 4;
+const BAR = 12;
+const ROW_GAP = 3;
+/** Calls that ran at once take rows of their own, up to this many. */
+const MAX_ROWS = 6;
 const AXIS = 22;
 const TICKS = 7;
 const TICK_STEPS_MS = [1, 5, 10, 30, 60, 120, 300, 600, 900, 1_800, 3_600, 7_200, 21_600].map((s) => s * 1_000);
@@ -44,11 +49,16 @@ export function SessionOverTime({ series, origin, end, highlight, onCall, fold }
   const box = useRef<HTMLDivElement>(null);
   const width = useWidth(box);
   const [pointer, setPointer] = useState<number>();
+  const [pointerRow, setPointerRow] = useState<number>();
   const { requests, calls, peak, mode } = series;
+  const lane = useMemo(() => laneRows(calls), [calls]);
   const hasBand = requests.length > 0;
   const bandTop = TOP;
   const laneTop = hasBand ? TOP + BAND + GAP : TOP;
-  const height = laneTop + LANE + AXIS;
+  const laneHeight = 2 * LANE_PAD + lane.rows * BAR + (lane.rows - 1) * ROW_GAP;
+  const laneBottom = laneTop + laneHeight;
+  const rowTop = (row: number) => laneTop + LANE_PAD + row * (BAR + ROW_GAP);
+  const height = laneBottom + AXIS;
   const plot = Math.max(1, width - LEFT - RIGHT);
   const span = Math.max(1, end - origin);
   const x = (t: number) => LEFT + ((t - origin) / span) * plot;
@@ -58,18 +68,24 @@ export function SessionOverTime({ series, origin, end, highlight, onCall, fold }
 
   const at = pointer === undefined ? undefined : origin + ((pointer - LEFT) / plot) * span;
   const request = at === undefined ? undefined : nearest(requests, at);
-  const call = pointer === undefined ? undefined : callAt(calls, pointer, x);
+  const call = pointer === undefined ? undefined : callAt(calls, lane.row, pointerRow, pointer, x);
   const isLit = (c: LaneCall) => !highlight || (c.previous !== undefined && fold(c.previous) === highlight.from && fold(toolLabel(c)) === highlight.to);
 
   const move = (e: PointerEvent<SVGSVGElement>) => {
-    const px = e.clientX - e.currentTarget.getBoundingClientRect().left;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const px = e.clientX - rect.left;
     if (px < LEFT || px > LEFT + plot) return leave();
+    const py = e.clientY - rect.top;
+    // Over the lane the pointer picks from the row under it; over the band, from every row.
+    const row = py >= laneTop && py <= laneBottom ? Math.min(lane.rows - 1, Math.max(0, Math.floor((py - laneTop - LANE_PAD + ROW_GAP / 2) / (BAR + ROW_GAP)))) : undefined;
     setPointer(px);
-    const picked = callAt(calls, px, x);
+    setPointerRow(row);
+    const picked = callAt(calls, lane.row, row, px, x);
     onCall(picked?.previous !== undefined ? { from: fold(picked.previous), to: fold(toolLabel(picked)) } : undefined);
   };
   const leave = () => {
     setPointer(undefined);
+    setPointerRow(undefined);
     onCall(undefined);
   };
 
@@ -111,18 +127,18 @@ export function SessionOverTime({ series, origin, end, highlight, onCall, fold }
               )}
             </g>
           )}
-          <text className="at-ot-label" x={LEFT - 8} y={laneTop + LANE / 2} textAnchor="end" dominantBaseline="middle">Tools</text>
-          <rect className="at-ot-lane" x={LEFT} y={laneTop} width={plot} height={LANE} />
+          <text className="at-ot-label" x={LEFT - 8} y={rowTop(0) + BAR / 2} textAnchor="end" dominantBaseline="middle">Tools</text>
+          <rect className="at-ot-lane" x={LEFT} y={laneTop} width={plot} height={laneHeight} />
           {calls.map((c, i) => (
-            <rect key={i} className={`at-ot-call${isLit(c) ? "" : " is-dim"}${c === call ? " is-picked" : ""}`} x={x(c.start)} y={laneTop + 4} width={Math.max(2, x(c.end) - x(c.start))} height={LANE - 8} fill={color(c)} />
+            <rect key={i} className={`at-ot-call${isLit(c) ? "" : " is-dim"}${c === call ? " is-picked" : ""}`} x={x(c.start)} y={rowTop(lane.row[i])} width={Math.max(2, x(c.end) - x(c.start))} height={BAR} fill={color(c)} />
           ))}
           {ticks.map((t) => (
             <g key={t}>
-              <line className="at-ot-tick" x1={x(t)} x2={x(t)} y1={laneTop + LANE} y2={laneTop + LANE + 4} />
-              <text className="at-ot-label" x={x(t)} y={laneTop + LANE + 15} textAnchor={t === origin ? "start" : "middle"}>{offset(t - origin)}</text>
+              <line className="at-ot-tick" x1={x(t)} x2={x(t)} y1={laneBottom} y2={laneBottom + 4} />
+              <text className="at-ot-label" x={x(t)} y={laneBottom + 15} textAnchor={t === origin ? "start" : "middle"}>{offset(t - origin)}</text>
             </g>
           ))}
-          {pointer !== undefined && <line className="at-ot-crosshair" x1={pointer} x2={pointer} y1={TOP} y2={laneTop + LANE} />}
+          {pointer !== undefined && <line className="at-ot-crosshair" x1={pointer} x2={pointer} y1={TOP} y2={laneBottom} />}
           {request && hasBand && <circle className="at-ot-dot" cx={x(request.end)} cy={y(request.value)} r={3.5} />}
         </svg>
       )}
@@ -180,15 +196,34 @@ function nearest(requests: readonly Request[], at: number): Request | undefined 
   return best;
 }
 
-/** The call under `px`, the latest begun when calls overlap. */
-function callAt(calls: readonly LaneCall[], px: number, x: (t: number) => number): LaneCall | undefined {
+/** The call under `px` in lane row `row`, or in any row when it is undefined; the latest begun
+ * when calls overlap. `rows[i]` is call `i`'s row. */
+function callAt(calls: readonly LaneCall[], rows: readonly number[], row: number | undefined, px: number, x: (t: number) => number): LaneCall | undefined {
   let best: LaneCall | undefined;
-  for (const c of calls) {
+  calls.forEach((c, i) => {
+    if (row !== undefined && rows[i] !== row) return;
     const left = x(c.start) - PICK_PX;
     const right = Math.max(x(c.end), x(c.start) + 2) + PICK_PX;
     if (px >= left && px <= right) best = c;
-  }
+  });
   return best;
+}
+
+/**
+ * The lane row of each call, which are in order of start, and how many rows there are. A call
+ * takes the first row free when it starts, so calls that ran at once, such as a subagent's under
+ * the `Agent` call that started it, sit apart. Past `MAX_ROWS` a call shares the row that frees
+ * up first.
+ */
+function laneRows(calls: readonly LaneCall[]): { row: number[]; rows: number } {
+  const ends: number[] = [];
+  const row = calls.map((c) => {
+    let r = ends.findIndex((end) => end <= c.start);
+    if (r < 0) r = ends.length < MAX_ROWS ? ends.length : ends.indexOf(Math.min(...ends));
+    ends[r] = Math.max(ends[r] ?? c.end, c.end);
+    return r;
+  });
+  return { row, rows: Math.max(1, ends.length) };
 }
 
 /** The context as a stepped line, each request's value held until the next, and the cached share

@@ -55,7 +55,7 @@
 .at-table td.at-mono { color: var(--sp-ink-body); }
 .at-table td.is-name { font-weight: 500; }
 .at-table tbody tr:hover { background: var(--sp-row-hover); }
-.at-table-empty { padding: 24px 12px; color: var(--sp-ink-muted); }
+.at-table td.at-table-empty { height: auto; padding: 24px 12px; white-space: normal; color: var(--sp-ink-muted); }
 .at-table-empty strong { display: block; margin-bottom: 4px; font-weight: 500; color: var(--sp-ink); }
 
 /* A list of records: one edge box with hairlines between rows. */
