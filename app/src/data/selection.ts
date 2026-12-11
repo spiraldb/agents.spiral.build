@@ -14,6 +14,7 @@ export const PRESETS = [
   { id: "6h", label: "Last 6 hours", ms: 6 * 3_600_000 },
   { id: "24h", label: "Last 24 hours", ms: 86_400_000 },
   { id: "7d", label: "Last 7 days", ms: 7 * 86_400_000 },
+  { id: "30d", label: "Last 30 days", ms: 30 * 86_400_000 },
 ] as const;
 
 export type PresetId = (typeof PRESETS)[number]["id"];

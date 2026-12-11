@@ -3,9 +3,9 @@
 //! A read of a long range would otherwise add up every event in it: a day of the demo's replay
 //! is hundreds of millions of rows. Each rollup holds partial totals per five-minute bucket and
 //! key, which a refresh Task appends for the rows each fold adds, so a read of a range adds up a
-//! few rows per bucket and key instead. Reads whose buckets are whole numbers of five minutes
-//! read them ([`usable`]); shorter ranges read `events`, whose newest files their time bound
-//! prunes well.
+//! few rows per bucket and key instead. Reads whose buckets are whole numbers of five minutes,
+//! those of every range longer than an hour, read them ([`usable`]); ranges of up to an hour read
+//! `events` in 30 s buckets.
 //!
 //! - [`ACTIVITY`]: the Usage page's groups (agent, kind, model, tool, failure) per bucket.
 //! - [`PEOPLE_ACTIVITY`]: the same per person and repository, for its breakdowns and filters.
@@ -94,15 +94,15 @@ pub async fn drop_all(mut head: BranchHead) -> Result<()> {
     Ok(())
 }
 
-/// Rollups `names` at `head` when a read of `selection` may use them: its buckets are as wide as
-/// the grain or wider, each width a multiple of it, and every one has aggregated rows. Otherwise the read adds up `events`,
+/// Rollups `names` at `head` when a read of `selection` may use them: its bucket width is a
+/// multiple of the grain and every one has aggregated rows. Otherwise the read adds up `events`,
 /// as it does in a Project without rollups.
 pub async fn usable<const N: usize>(
     head: &BranchHead,
     names: [&str; N],
     selection: &Selection,
 ) -> Option<[Rollup; N]> {
-    if selection.bucket_seconds() < GRAIN_SECONDS {
+    if !selection.bucket_seconds().is_multiple_of(GRAIN_SECONDS) {
         return None;
     }
     let opened = join_all(names.map(|name| head.rollup(name))).await;
