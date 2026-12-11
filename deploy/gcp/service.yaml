@@ -25,8 +25,10 @@ spec:
     spec:
       serviceAccountName: <RUNTIME_SERVICE_ACCOUNT>
       # An OTLP export waits up to half a second for others to its Project, then for the write:
-      # the replay's 5,000 sessions keep about 200 such requests open at once.
-      containerConcurrency: 400
+      # the replay's 5,000 sessions keep about 200 such requests open at once. Waiting costs
+      # little (at 400 an instance ran at a quarter of its CPU), so take Cloud Run's maximum:
+      # with every slot full, a page's requests queue behind the exports.
+      containerConcurrency: 1000
       timeoutSeconds: 300
       containers:
         - name: web
