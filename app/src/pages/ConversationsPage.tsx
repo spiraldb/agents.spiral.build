@@ -11,20 +11,23 @@ import { agentsIn, useActivity, useBreakdownValues } from "../data/activity.ts";
 import { ORDERS, conversationsUrl, loadConversations, type Order } from "../data/conversations.ts";
 import { useFleet } from "../data/fleet.ts";
 import { useLoad } from "../data/load.ts";
+import { useProjects } from "../data/projects.ts";
 import { loadTraces, searchUrl } from "../data/traces.ts";
 import { compact } from "../format.ts";
 
 /** Every session with events in the range, a page at a time, in the order the reader picks; or,
- * given a search, the turns in the range that do what it asks. */
+ * given a search, the turns in the range that do what it asks. Only the demo's turns are indexed,
+ * so only the demo takes a search. */
 export function ConversationsPage() {
   // The activity reads name the range's agents, people and repositories.
   const { selection, activity } = useActivity();
   const people = useBreakdownValues("user");
   const repos = useBreakdownValues("repo");
   const [params, setParams] = useSearchParams();
+  const canSearch = useProjects().current?.isDemo ?? false;
   const order: Order = ORDERS.find((o) => o.id === params.get("order"))?.id ?? "recent";
   const offset = Math.max(0, Number(params.get("offset")) || 0);
-  const q = params.get("q") ?? "";
+  const q = canSearch ? (params.get("q") ?? "") : "";
   const url = q ? undefined : conversationsUrl(selection.query, order, offset);
   const loaded = useLoad(url, () => loadConversations(url!), { keepPrevious: true });
   const found = useTraceSearch(selection.query, q);
@@ -50,7 +53,7 @@ export function ConversationsPage() {
       description="Each session is a top-level agent session and the subagents it started. Figures count its events in the range; cost is estimated from its tokens at list prices."
     >
       <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])} people={people} repos={repos}>
-        <TraceSearch q={q} onSearch={(value) => setParam("q", value || undefined)} />
+        {canSearch && <TraceSearch q={q} onSearch={(value) => setParam("q", value || undefined)} />}
         {!q && (
           <NativeSelect aria-label="Order" className="at-select" value={order} onChange={(e) => setParam("order", e.target.value === "recent" ? undefined : e.target.value)}>
             {ORDERS.map((o) => (
