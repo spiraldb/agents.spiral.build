@@ -2,8 +2,8 @@ import { Skeleton } from "@spiraldb/react/controls";
 import { useMemo, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { fleetRows, fleetUrl, loadFleet, timeSpent, type FleetRow, type Segment, type SegmentKind } from "../data/fleet.ts";
-import { useLoad } from "../data/load.ts";
+import { fleetRows, timeSpent, type Fleet, type FleetRow, type Segment, type SegmentKind } from "../data/fleet.ts";
+import type { Loaded } from "../data/load.ts";
 import { useNow } from "../data/now.ts";
 import type { TimeRange } from "../data/selection.ts";
 import { agentName, ago, compact, harnessKey } from "../format.ts";
@@ -21,13 +21,13 @@ const TRACK_UNITS = 1_000;
  * by what it was doing: waiting on a model, running a tool, or waiting on its developer (human wait). A row opens
  * its conversation.
  */
-export function FleetTimeline({ selection, search }: {
-  selection: { query: URLSearchParams; range: TimeRange };
+export function FleetTimeline({ selection, search, loaded }: {
+  selection: { range: TimeRange };
   /** The list's query, which a conversation's page links back to. */
   search: string;
+  /** The selection's fleet, as `useFleet` reads it. */
+  loaded: Loaded<Fleet>;
 }) {
-  const url = fleetUrl(selection.query);
-  const loaded = useLoad(url, () => loadFleet(url), { keepPrevious: true });
   const fleet = loaded.status === "ready" ? loaded.value : undefined;
   const shown = useMemo(() => (fleet ? fleetRows(fleet) : undefined), [fleet]);
   const navigate = useNavigate();

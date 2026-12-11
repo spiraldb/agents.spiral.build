@@ -1,6 +1,6 @@
 import { api } from "../spiral/session.ts";
 import { conversationTitle } from "./conversations.ts";
-import { num, rowsOf, str } from "./load.ts";
+import { num, rowsOf, str, useLoad, type Loaded } from "./load.ts";
 import { projectApi } from "./projects.ts";
 import { withRollupSwitch } from "./rollups.ts";
 
@@ -57,6 +57,12 @@ export interface Fleet {
   conversations: number;
   events: FleetEvent[];
   titles: Map<string, string | undefined>;
+}
+
+/** The selection's fleet, read again when it changes, the last one kept on screen meanwhile. */
+export function useFleet(query: URLSearchParams): Loaded<Fleet> {
+  const url = fleetUrl(query);
+  return useLoad(url, () => loadFleet(url), { keepPrevious: true });
 }
 
 export function fleetUrl(query: URLSearchParams): string {

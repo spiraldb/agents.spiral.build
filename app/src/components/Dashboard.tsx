@@ -76,10 +76,16 @@ function rangeLabel(fromMs: number, toMs: number): string {
   return `${format(fromMs)} – ${format(toMs)}`;
 }
 
-/** How long a read took, for the reader to see what a page costs. */
-export function ReadTime({ loaded }: { loaded: Loaded<unknown> }) {
-  if (loaded.status !== "ready" || loaded.isStale) return null;
-  return <span className="at-note at-read-time">Read in {(loaded.ms / 1000).toFixed(1)} s</span>;
+/** How long the reads that draw a page took, for the reader to see what a page costs: shown once
+ * every one has its current answer, as the longest, since a new range starts them together. */
+export function ReadTime({ reads }: { reads: (Loaded<unknown> | undefined)[] }) {
+  let ms = 0;
+  for (const read of reads) {
+    if (!read) continue;
+    if (read.status !== "ready" || read.isStale) return null;
+    ms = Math.max(ms, read.ms);
+  }
+  return <span className="at-note at-read-time">Read in {(ms / 1000).toFixed(1)} s</span>;
 }
 
 /** A failed read, where its content would be. A read under way shows its skeleton instead

@@ -221,7 +221,7 @@ export function UsagePage() {
       }
     >
       <SelectionBar selection={selection} agents={agentsIn(activity?.groups ?? [])} people={peopleRead ? [...valuesOf(peopleRead.groups, (g) => g.user)] : []} repos={repos}>
-        <ReadTime loaded={loaded} />
+        <ReadTime reads={[loaded, people, readLoaded]} />
       </SelectionBar>
       <LoadState loaded={loaded} what="activity" />
       {loaded.status === "loading" && (

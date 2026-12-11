@@ -7,6 +7,7 @@ import { LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "..
 import { FleetTimeline } from "../components/FleetTimeline.tsx";
 import { agentsIn, useActivity, useBreakdownValues } from "../data/activity.ts";
 import { ORDERS, conversationsUrl, loadConversations, type Order } from "../data/conversations.ts";
+import { useFleet } from "../data/fleet.ts";
 import { useLoad } from "../data/load.ts";
 import { compact } from "../format.ts";
 
@@ -21,6 +22,7 @@ export function ConversationsPage() {
   const offset = Math.max(0, Number(params.get("offset")) || 0);
   const url = conversationsUrl(selection.query, order, offset);
   const loaded = useLoad(url, () => loadConversations(url), { keepPrevious: true });
+  const fleet = useFleet(selection.query);
   const page = loaded.status === "ready" ? loaded.value : undefined;
   const setParam = (name: string, value: string | undefined) =>
     setParams(
@@ -47,9 +49,9 @@ export function ConversationsPage() {
             <option key={o.id} value={o.id}>{o.label}</option>
           ))}
         </NativeSelect>
-        <ReadTime loaded={loaded} />
+        <ReadTime reads={[fleet, loaded]} />
       </SelectionBar>
-      <FleetTimeline selection={selection} search={search} />
+      <FleetTimeline selection={selection} search={search} loaded={fleet} />
       <LoadState loaded={loaded} what="sessions" />
       {loaded.status === "loading" && <ConversationTable conversations={undefined} search={search} />}
       {page && (

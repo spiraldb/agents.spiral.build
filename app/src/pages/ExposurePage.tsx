@@ -90,7 +90,7 @@ export function ExposurePage() {
       }
     >
       <SelectionBar selection={selection} agents={agents}>
-        <ReadTime loaded={loaded} />
+        <ReadTime reads={[totals, loaded]} />
       </SelectionBar>
       <LoadState loaded={totals} what="the totals" />
       {totals.status === "loading" ? (

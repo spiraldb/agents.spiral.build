@@ -58,7 +58,7 @@ export function ConversationPage() {
       <LoadState loaded={loaded} what="the session" />
       {loaded.status === "loading" && <SessionSkeleton />}
       {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
-      <ReadTime loaded={loaded} />
+      <ReadTime reads={[loaded]} />
     </Page>
   );
 }
