@@ -2,7 +2,7 @@ import { Skeleton } from "@spiraldb/react/controls";
 import { useMemo, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 
-import { fleetRows, fleetUrl, loadFleet, timeSpent, type FleetRow } from "../data/fleet.ts";
+import { fleetRows, fleetUrl, loadFleet, timeSpent, type FleetRow, type Segment, type SegmentKind } from "../data/fleet.ts";
 import { useLoad } from "../data/load.ts";
 import { useNow } from "../data/now.ts";
 import type { TimeRange } from "../data/selection.ts";
@@ -94,10 +94,9 @@ export function FleetTimeline({ selection, search }: {
             </span>
             <span className="at-tl-track">
               <svg className="at-fleet-track" viewBox={`0 0 ${TRACK_UNITS} 10`} preserveAspectRatio="none" aria-hidden="true">
-                {row.segments.filter((s) => s.end >= fromMs && s.start <= toMs).map((s, i) => {
-                  const x = at(s.start);
-                  return <rect key={i} className={`at-fleet-${s.kind}`} x={x} width={Math.max(1, at(s.end) - x)} {...(s.kind === "waiting" ? { y: 4, height: 2 } : { y: 1.5, height: 7 })} />;
-                })}
+                {runs(row.segments.filter((s) => s.end >= fromMs && s.start <= toMs), at).map((r, i) => (
+                  <rect key={i} className={`at-fleet-${r.kind}`} x={r.x} width={r.end - r.x} {...(r.kind === "waiting" ? { y: 4, height: 2 } : { y: 1.5, height: 7 })} />
+                ))}
               </svg>
             </span>
             <span className="at-tl-meta">{ago(row.lastAt, now)}</span>
@@ -112,6 +111,23 @@ export function FleetTimeline({ selection, search }: {
       {fleet.isTruncated && <p className="at-note">The range holds more activity than one read returns; its earliest is not drawn.</p>}
     </section>
   );
+}
+
+/**
+ * A row's segments in track units, by when they start, with each run of one kind that touches or
+ * overlaps drawn as one: neighbouring model requests leave no seam between them, and a segment that
+ * starts inside another draws over it. A segment is at least one unit wide.
+ */
+function runs(segments: readonly Segment[], at: (ms: number) => number): { kind: SegmentKind; x: number; end: number }[] {
+  const drawn: { kind: SegmentKind; x: number; end: number }[] = [];
+  for (const s of [...segments].sort((a, b) => a.start - b.start)) {
+    const x = at(s.start);
+    const end = Math.max(x + 1, at(s.end));
+    const last = drawn[drawn.length - 1];
+    if (last?.kind === s.kind && x <= last.end) last.end = Math.max(last.end, end);
+    else drawn.push({ kind: s.kind, x, end });
+  }
+  return drawn;
 }
 
 /** Rows the placeholder draws while the fleet is read. */

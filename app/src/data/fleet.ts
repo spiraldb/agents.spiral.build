@@ -89,28 +89,31 @@ export async function loadFleet(url: string): Promise<Fleet> {
 /**
  * A session's events as segments: each model request and tool call over the time it took, and
  * each human wait, from a response to the developer's next prompt when nothing ran between them. A model
- * request without a duration answers the prompt or tool result before it. A request and the
- * response it returned can share a time, so neither depends on which of the two comes first.
+ * request without a duration covers the time since the session's last prompt, tool result or
+ * model request, so the requests of one turn follow each other rather than each reaching back to
+ * the turn's start and covering the rest. A request and the response it returned can share a
+ * time, so neither depends on which of the two comes first.
  */
 export function segmentsOf(events: readonly FleetEvent[]): Segment[] {
   const segments: Segment[] = [];
-  let asked: number | undefined;
+  let since: number | undefined;
   let answered: number | undefined;
   let worked = -Infinity;
   for (const e of events) {
     if (e.kind === "api_request") {
-      segments.push({ kind: "model", start: e.durationMs !== undefined ? e.at - e.durationMs : (asked ?? e.at), end: e.at });
+      segments.push({ kind: "model", start: e.durationMs !== undefined ? e.at - e.durationMs : (since ?? e.at), end: e.at });
       worked = Math.max(worked, e.at);
+      since = e.at;
     } else if (e.kind === "tool_result") {
       segments.push({ kind: e.toolFailed ? "failed" : "tool", start: e.at - (e.durationMs ?? 0), end: e.at });
       worked = Math.max(worked, e.at);
-      asked = e.at;
+      since = e.at;
     } else if (e.kind === "response") {
       answered = e.at;
     } else if (e.kind === "prompt") {
       if (answered !== undefined && worked <= answered && answered < e.at) segments.push({ kind: "waiting", start: answered, end: e.at });
       answered = undefined;
-      asked = e.at;
+      since = e.at;
     }
   }
   return segments;
