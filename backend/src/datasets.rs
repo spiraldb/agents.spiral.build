@@ -47,7 +47,7 @@ use crate::ingest::admit_change;
 use crate::log;
 use crate::platform::{LIVE, has_table, main_head};
 use crate::projects::ProjectScope;
-use crate::reads::{expression, named, read_table};
+use crate::reads::{SCAN_LANES, expression, named, read_table};
 use crate::selection::{Selection, any_of, count, is_truncated, max};
 use crate::server::{ApiError, AppState};
 use crate::slices::{RECORD_BATCH_BYTES, record_batches};
@@ -300,6 +300,7 @@ async fn candidates(events: &Table, filter: &Filter) -> Result<Vec<Candidate>, A
                     order_by: None,
                     limit: None,
                 })),
+                max_streams: Some(SCAN_LANES),
                 ..ScanOptions::default()
             })
             .await?;

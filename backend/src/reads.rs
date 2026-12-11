@@ -95,6 +95,11 @@ fn json_values(array: &dyn Array) -> Result<Vec<Value>> {
     })
 }
 
+/// How many splits an aggregate or top-k scan reads at once; the SDK reads 4. The newest rows
+/// sit in many small fragments, a read each, so 4 lanes leave a page waiting on rounds of them,
+/// and wider than this adds load on the shared ScanDAL replicas without reading faster.
+pub(crate) const SCAN_LANES: usize = 16;
+
 pub(crate) fn expression(tree: Expr) -> Result<Expression> {
     Expression::try_from(tree).map_err(|error| anyhow!("{error}"))
 }

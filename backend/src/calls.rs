@@ -23,7 +23,7 @@ use crate::events::{API_ERROR, PROMPT, TOOL_RESULT};
 use crate::exposure;
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, json_columns, read_table};
+use crate::reads::{SCAN_LANES, expression, json_columns, read_table};
 use crate::selection::{Selection, llm_call};
 use crate::server::{ApiError, AppState};
 
@@ -121,6 +121,7 @@ async fn newest(table: &Table, filter: Expr) -> Result<Value> {
                     nulls_first: None,
                 }],
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;

@@ -38,7 +38,7 @@ use crate::events::TOOL_RESULT;
 use crate::platform::LIVE;
 use crate::prices::{CHECKED, with_estimated_cost};
 use crate::projects::ProjectScope;
-use crate::reads::{expression, named, read_head, table_at};
+use crate::reads::{SCAN_LANES, expression, named, read_head, table_at};
 use crate::rollups::{self, ACTIVITY, PEOPLE_ACTIVITY, SESSIONS};
 use crate::selection::{
     Selection, count, groups_json, is_truncated, llm_call, max, on_kind, sum, usage, when,
@@ -203,6 +203,7 @@ async fn sessions(source: &Source, selection: &Selection, column: &str) -> Resul
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -289,6 +290,7 @@ async fn rolled_up_groups(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -344,6 +346,7 @@ async fn event_groups(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;

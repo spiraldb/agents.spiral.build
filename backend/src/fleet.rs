@@ -25,7 +25,7 @@ use crate::conversations::{Source, Title, first_arrival_ms, latest, titles};
 use crate::events::{API_REQUEST, PROMPT, RESPONSE, TOOL_RESULT};
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, json_columns, read_head, table_at};
+use crate::reads::{SCAN_LANES, expression, json_columns, read_head, table_at};
 use crate::rollups;
 use crate::selection::{Selection, any_of};
 use crate::server::{ApiError, AppState};
@@ -132,6 +132,7 @@ async fn activity(table: &Table, selection: &Selection, in_fleet: Expr) -> Resul
                     nulls_first: None,
                 }],
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;

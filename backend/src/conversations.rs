@@ -29,7 +29,7 @@ use crate::outcomes::session_outcome;
 use crate::platform::LIVE;
 use crate::prices::{estimate, tokens_of};
 use crate::projects::ProjectScope;
-use crate::reads::{expression, json_columns, named, read_head, read_table, table_at};
+use crate::reads::{SCAN_LANES, expression, json_columns, named, read_head, read_table, table_at};
 use crate::rollups::{self, SESSION_DETAILS, SESSIONS};
 use crate::selection::{
     Selection, any_of, count, groups_json, is_truncated, llm_call, max, min, on_kind, sum, usage,
@@ -433,6 +433,7 @@ pub(crate) async fn latest(source: &Source, selection: &Selection, offset: usize
                     nulls_first: None,
                 }],
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -494,6 +495,7 @@ pub(crate) async fn first_arrival_ms(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -567,6 +569,7 @@ async fn merged_ranking(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -605,6 +608,7 @@ async fn event_ranking(table: &Table, selection: &Selection, order: Order) -> Re
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -678,6 +682,7 @@ async fn merged_summaries(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -732,6 +737,7 @@ async fn event_summaries(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -787,6 +793,7 @@ async fn costs(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -861,6 +868,7 @@ async fn merged_titles(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -995,6 +1003,7 @@ async fn tools(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;

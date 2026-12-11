@@ -48,7 +48,7 @@ use crate::events::TOOL_RESULT;
 use crate::otlp::{CLAUDE_MCP_TOOL, MCP_PREFIX, SHELL_TOOLS};
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, named, read_table};
+use crate::reads::{SCAN_LANES, expression, named, read_table};
 use crate::selection::{Selection, any_of, count, max, min};
 use crate::server::{ApiError, AppState};
 
@@ -481,6 +481,7 @@ async fn read_totals(table: &Table, selection: &Selection) -> Result<Value> {
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
@@ -692,6 +693,7 @@ async fn aggregate(
                 order_by: None,
                 limit: None,
             })),
+            max_streams: Some(SCAN_LANES),
             ..ScanOptions::default()
         })
         .await?;
