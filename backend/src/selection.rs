@@ -73,16 +73,7 @@ impl Selection {
     /// The rows the selection keeps, with `time` from `from_ms` up to the selection's end in
     /// place of its range: a rollup's rows by their bucket.
     pub fn filter_from(&self, time: &str, from_ms: i64) -> Result<Expr> {
-        let in_range = expr::and(
-            expr::gt_eq(
-                expr::col(time),
-                timestamp_literal(from_ms.saturating_mul(NS_PER_MS))?,
-            ),
-            expr::lt(
-                expr::col(time),
-                timestamp_literal(self.to_ms.saturating_mul(NS_PER_MS))?,
-            ),
-        );
+        let in_range = in_range(time, from_ms, self.to_ms)?;
         let equal = |column: &str, value: &Option<String>| {
             value
                 .as_deref()
@@ -111,6 +102,73 @@ impl Selection {
             long * span_seconds.div_ceil(long * MAX_BUCKETS)
         }
     }
+
+    /// The selection's buckets of `bucket_seconds`, from the one its start falls in, split evenly
+    /// into the fewest runs of at most `most_per_run` buckets, or into one run without a most.
+    pub fn bucket_runs(&self, bucket_seconds: u64, most_per_run: Option<u64>) -> Vec<BucketRun> {
+        let width_ms = (bucket_seconds * 1_000) as i64;
+        let start_ms = self.from_ms.div_euclid(width_ms) * width_ms;
+        let buckets = (self.to_ms - start_ms)
+            .unsigned_abs()
+            .div_ceil(width_ms.unsigned_abs());
+        let runs = most_per_run.map_or(1, |most| buckets.div_ceil(most.max(1)));
+        let per_run = buckets.div_ceil(runs.max(1));
+        let edge = |bucket: u64| start_ms + bucket.min(buckets) as i64 * width_ms;
+        (0..runs)
+            .map(|run| BucketRun {
+                from_ms: edge(run * per_run),
+                to_ms: edge((run + 1) * per_run),
+            })
+            .filter(|run| run.from_ms < run.to_ms)
+            .collect()
+    }
+}
+
+/// A read's buckets that start from `from_ms` up to, not including, `to_ms`, both whole multiples
+/// of its bucket width, so no group keyed by bucket spans two runs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BucketRun {
+    pub from_ms: i64,
+    pub to_ms: i64,
+}
+
+impl BucketRun {
+    /// `filter` narrowed to the rows whose `time` falls in the run's buckets.
+    pub fn narrow(self, filter: Expr, time: &str) -> Result<Expr> {
+        Ok(expr::and(filter, in_range(time, self.from_ms, self.to_ms)?))
+    }
+
+    /// The run's buckets of `bucket_seconds` split into two runs, or `None` for a single bucket.
+    pub fn halves(self, bucket_seconds: u64) -> Option<(Self, Self)> {
+        let width_ms = (bucket_seconds * 1_000) as i64;
+        let buckets = (self.to_ms - self.from_ms) / width_ms;
+        (buckets > 1).then(|| {
+            let middle_ms = self.from_ms + buckets / 2 * width_ms;
+            let early = Self {
+                to_ms: middle_ms,
+                ..self
+            };
+            let late = Self {
+                from_ms: middle_ms,
+                ..self
+            };
+            (early, late)
+        })
+    }
+}
+
+/// Rows whose `time` is from `from_ms` up to, not including, `to_ms`.
+fn in_range(time: &str, from_ms: i64, to_ms: i64) -> Result<Expr> {
+    Ok(expr::and(
+        expr::gt_eq(
+            expr::col(time),
+            timestamp_literal(from_ms.saturating_mul(NS_PER_MS))?,
+        ),
+        expr::lt(
+            expr::col(time),
+            timestamp_literal(to_ms.saturating_mul(NS_PER_MS))?,
+        ),
+    ))
 }
 
 /// A row's own usage in `column`: the replay's `session` rows repeat their session's totals, so
@@ -240,5 +298,39 @@ mod tests {
         assert_eq!(range(7 * DAY_MS).bucket_seconds(), 4 * 3_600);
         assert_eq!(range(30 * DAY_MS).bucket_seconds(), 4 * 3_600);
         assert_eq!(range(90 * DAY_MS).bucket_seconds(), 12 * 3_600);
+    }
+
+    #[test]
+    fn runs_split_a_range_s_buckets_evenly() {
+        // An hour starting 10 s into a bucket covers 121 buckets of 30 s.
+        let hour = Selection {
+            from_ms: 10_000,
+            to_ms: 3_610_000,
+            ..Selection::default()
+        };
+        let edges: Vec<_> = hour
+            .bucket_runs(30, Some(30))
+            .iter()
+            .map(|run| (run.from_ms / 30_000, run.to_ms / 30_000))
+            .collect();
+        assert_eq!(edges, [(0, 25), (25, 50), (50, 75), (75, 100), (100, 121)]);
+        let last = BucketRun {
+            from_ms: 100 * 30_000,
+            to_ms: 121 * 30_000,
+        };
+        let (early, late) = last.halves(30).expect("21 buckets");
+        assert_eq!((early.to_ms, late.from_ms), (110 * 30_000, 110 * 30_000));
+        let one_bucket = BucketRun {
+            from_ms: 120 * 30_000,
+            ..last
+        };
+        assert_eq!(one_bucket.halves(30), None);
+        assert_eq!(
+            hour.bucket_runs(30, None),
+            [BucketRun {
+                from_ms: 0,
+                to_ms: 121 * 30_000
+            }]
+        );
     }
 }

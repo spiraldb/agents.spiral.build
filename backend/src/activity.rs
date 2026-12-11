@@ -12,9 +12,11 @@
 //! bucket, and a range with many people would pass `MAX_GROUPS` and truncate every total the page
 //! shows, not only the breakdown by person. A read that asks for `by=user` or `by=repo` groups by
 //! that column and the model in place of model and tool instead, the model so that its groups
-//! can be priced. It also counts each person's or repository's sessions (conversations), with a
-//! second aggregate by that column and conversation. Only that read can pass the limit on many
-//! people or repositories, and when it does, it reports `isTruncated` like any other.
+//! can be priced. It adds up its buckets in runs, a scan each, short enough to stay under the
+//! limit, and reads a run that passes it again in halves; a group's bucket puts it in one run, so
+//! the runs' groups together are the range's. It also counts each person's or repository's sessions
+//! (conversations), with a second aggregate by that column and conversation, which passes the
+//! limit on more sessions than it keeps and then reports `isTruncated` like any other.
 //!
 //! Where the activity rollups serve the range (`rollups`), the same aggregates add up their
 //! partial rows, a bucket of a group each, in place of the events: the activity rollup for
@@ -22,12 +24,14 @@
 
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, RecordBatch};
+use arrow_select::concat::concat_batches;
 use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::HeaderMap;
+use futures::future::{BoxFuture, try_join_all};
 use serde_json::{Value, json};
 use spiral::emit::{Aggregate, Emit};
 use spiral::expr::{self, Expr};
@@ -41,12 +45,17 @@ use crate::projects::ProjectScope;
 use crate::reads::{SCAN_LANES, expression, named, read_head, table_at};
 use crate::rollups::{self, ACTIVITY, PEOPLE_ACTIVITY, SESSIONS};
 use crate::selection::{
-    Selection, count, groups_json, is_truncated, llm_call, max, on_kind, sum, usage, when,
+    BucketRun, Selection, count, groups_json, is_truncated, llm_call, max, on_kind, sum, usage,
+    when,
 };
 use crate::server::{ApiError, AppState};
 
 /// The most groups a read keeps apart; more fold into one.
 const MAX_GROUPS: u32 = 100_000;
+/// The most buckets one scan of a read by person or repository adds up. A bucket holds a group per
+/// person, agent, kind, failure and model active in it, a few thousand in the demo at any width,
+/// so a run of them stays under `MAX_GROUPS`.
+const BUCKETS_PER_SCAN: u64 = 30;
 /// Usage columns each group adds up, as a row's own usage.
 const USAGE: [&str; 4] = [
     "input_tokens",
@@ -109,6 +118,15 @@ impl Breakdown {
             Self::ModelAndTool => None,
             Self::User => Some("user_id"),
             Self::Repo => Some("repo"),
+        }
+    }
+
+    /// The most buckets one scan of this breakdown's groups adds up, or `None` for a whole range:
+    /// only a column of people or repositories multiplies the groups by the values in each bucket.
+    fn buckets_per_scan(self) -> Option<u64> {
+        match self {
+            Self::ModelAndTool => None,
+            Self::User | Self::Repo => Some(BUCKETS_PER_SCAN),
         }
     }
 }
@@ -237,18 +255,56 @@ fn is_other(groups: &RecordBatch) -> Result<Vec<bool>> {
         .collect())
 }
 
+/// The selection's groups, from one scan per run of its buckets; the runs share the lanes of one
+/// scan.
 async fn groups(
     source: &Source,
     selection: &Selection,
     bucket_seconds: u64,
     breakdown: Breakdown,
 ) -> Result<RecordBatch> {
-    match source {
-        Source::Events(table) => event_groups(table, selection, bucket_seconds, breakdown).await,
-        Source::Rollups { activity, .. } => {
-            rolled_up_groups(activity, selection, bucket_seconds, breakdown).await
+    let runs = selection.bucket_runs(bucket_seconds, breakdown.buckets_per_scan());
+    let lanes = SCAN_LANES.div_ceil(runs.len().max(1));
+    let scans = runs
+        .into_iter()
+        .map(|run| run_groups(source, selection, run, lanes, bucket_seconds, breakdown));
+    let runs = try_join_all(scans).await?;
+    let schema = runs.first().context("a range has a bucket")?.schema();
+    Ok(concat_batches(&schema, &runs)?)
+}
+
+/// The groups of `run`'s buckets. A run whose scan still passes `MAX_GROUPS` is read again as two
+/// halves sharing its lanes, down to a single bucket, whose groups then fold as any read's do.
+fn run_groups<'a>(
+    source: &'a Source,
+    selection: &'a Selection,
+    run: BucketRun,
+    lanes: usize,
+    bucket_seconds: u64,
+    breakdown: Breakdown,
+) -> BoxFuture<'a, Result<RecordBatch>> {
+    Box::pin(async move {
+        let groups = match source {
+            Source::Events(table) => {
+                event_groups(table, selection, run, lanes, bucket_seconds, breakdown).await?
+            }
+            Source::Rollups { activity, .. } => {
+                rolled_up_groups(activity, selection, run, lanes, bucket_seconds, breakdown).await?
+            }
+        };
+        if !is_truncated(&groups)? {
+            return Ok(groups);
         }
-    }
+        let Some((early, late)) = run.halves(bucket_seconds) else {
+            return Ok(groups);
+        };
+        let lanes = lanes.div_ceil(2);
+        let (early, late) = tokio::try_join!(
+            run_groups(source, selection, early, lanes, bucket_seconds, breakdown),
+            run_groups(source, selection, late, lanes, bucket_seconds, breakdown),
+        )?;
+        Ok(concat_batches(&groups.schema(), [&early, &late])?)
+    })
 }
 
 /// The groups from the rollup's partial rows: their buckets widened to `bucket_seconds`, their
@@ -256,6 +312,8 @@ async fn groups(
 async fn rolled_up_groups(
     rollup: &Rollup,
     selection: &Selection,
+    run: BucketRun,
+    lanes: usize,
     bucket_seconds: u64,
     breakdown: Breakdown,
 ) -> Result<RecordBatch> {
@@ -282,7 +340,9 @@ async fn rolled_up_groups(
         .table()
         .scan(ScanOptions {
             projection: Some(projection),
-            filter: Some(expression(rollups::selected(selection)?)?),
+            filter: Some(expression(
+                run.narrow(rollups::selected(selection)?, "bucket")?,
+            )?),
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates,
                 groups: group_columns,
@@ -290,7 +350,7 @@ async fn rolled_up_groups(
                 order_by: None,
                 limit: None,
             })),
-            max_streams: Some(SCAN_LANES),
+            max_streams: Some(lanes),
             ..ScanOptions::default()
         })
         .await?;
@@ -300,6 +360,8 @@ async fn rolled_up_groups(
 async fn event_groups(
     table: &Table,
     selection: &Selection,
+    run: BucketRun,
+    lanes: usize,
     bucket_seconds: u64,
     breakdown: Breakdown,
 ) -> Result<RecordBatch> {
@@ -338,7 +400,9 @@ async fn event_groups(
     let scan = table
         .scan(ScanOptions {
             projection: Some(projection),
-            filter: Some(expression(selection.filter()?)?),
+            filter: Some(expression(
+                run.narrow(selection.filter()?, "observed_time")?,
+            )?),
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates,
                 groups: group_columns,
@@ -346,7 +410,7 @@ async fn event_groups(
                 order_by: None,
                 limit: None,
             })),
-            max_streams: Some(SCAN_LANES),
+            max_streams: Some(lanes),
             ..ScanOptions::default()
         })
         .await?;
