@@ -23,14 +23,18 @@
 //! `setup` creates them for the demo with a user's token, which their refresh Triggers need. A
 //! tenant's installation cannot create Triggers, so tenant Projects have none and read `events`.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use arrow_array::RecordBatch;
+use axum::http::HeaderMap;
 use futures::future::join_all;
 use spiral::emit::{AggregateFunction, NamedAggregate, ROWS_COLUMN};
 use spiral::expr::{self, Expr};
 use spiral::{BranchHead, NamedExpression, Rollup, RollupAggregate, RollupDeclaration};
 
 use crate::arrow_util::without;
+use crate::auth::Auth;
 use crate::conversations::is_error;
 use crate::events::{PROMPT, RESPONSE, SESSION, TOOL_RESULT};
 use crate::log;
@@ -94,15 +98,22 @@ pub async fn drop_all(mut head: BranchHead) -> Result<()> {
     Ok(())
 }
 
-/// Rollups `names` at `head` when a read of `selection` may use them: its bucket width is a
-/// multiple of the grain and every one has aggregated rows. Otherwise the read adds up `events`,
-/// as it does in a Project without rollups.
+/// Whether a request's reads may use rollups. An administrator can ask for `rollups=off` to
+/// compare a page's reads of `events` with its reads of rollups; anyone else's is ignored.
+pub async fn allowed(auth: &Auth, headers: &HeaderMap, query: &HashMap<String, String>) -> bool {
+    query.get("rollups").map(String::as_str) != Some("off") || auth.admin(headers).await.is_err()
+}
+
+/// Rollups `names` at `head` when a read of `selection` may use them: the request allows them
+/// ([`allowed`]), its bucket width is a multiple of the grain and every one has aggregated rows.
+/// Otherwise the read adds up `events`, as it does in a Project without rollups.
 pub async fn usable<const N: usize>(
     head: &BranchHead,
     names: [&str; N],
     selection: &Selection,
+    allow_rollups: bool,
 ) -> Option<[Rollup; N]> {
-    if !selection.bucket_seconds().is_multiple_of(GRAIN_SECONDS) {
+    if !allow_rollups || !selection.bucket_seconds().is_multiple_of(GRAIN_SECONDS) {
         return None;
     }
     let opened = join_all(names.map(|name| head.rollup(name))).await;

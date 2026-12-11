@@ -934,6 +934,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::config::{Migrations, Platform};
+    use crate::rollups;
 
     use super::*;
 
@@ -1110,10 +1111,12 @@ mod tests {
 
     #[tokio::test]
     async fn only_members_of_the_publisher_administer_the_app() {
+        let rollups_off = HashMap::from([("rollups".to_owned(), "off".to_owned())]);
         let fixture = DemoFixture::new().await;
         assert!(fixture.auth.publisher.set("org_spiral".to_owned()).is_ok());
         let denied = fixture.auth.admin(&fixture.headers).await.err().unwrap();
         assert_eq!(denied.status, StatusCode::NOT_FOUND);
+        assert!(rollups::allowed(&fixture.auth, &fixture.headers, &rollups_off).await);
 
         let fixture = DemoFixture::new().await;
         assert!(
@@ -1128,6 +1131,8 @@ mod tests {
             admin.map(|caller| caller.organization),
             Some("org_customer".to_owned())
         );
+        assert!(!rollups::allowed(&fixture.auth, &fixture.headers, &rollups_off).await);
+        assert!(rollups::allowed(&fixture.auth, &fixture.headers, &HashMap::new()).await);
     }
 
     #[tokio::test]

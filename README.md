@@ -419,7 +419,7 @@ project. The scripts use the Python `spiral-sdk` 0.16.67 or later.
    ```
 
 5. Run the app and open http://127.0.0.1:3100. The dev server forwards `/api/`, `/oauth/` and
-   `/v1/` to the backend on 8081. Sign in, then start the replayer from Admin › Load generator.
+   `/v1/` to the backend on 8081. Sign in, then start the replayer from Admin.
 
    ```bash
    cd app && npm install && npm run dev

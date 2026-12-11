@@ -1,4 +1,4 @@
-import { Page } from "@spiraldb/appkit";
+import { Section } from "@spiraldb/appkit";
 import { Button, Callout, Field, Skeleton, Slider, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
@@ -51,7 +51,8 @@ const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.
  * write the Project's `events` also get a slider for the number of sessions, which applies at once
  * (more sessions join part way through, fewer end those that joined last), and a Start/Pause button.
  */
-export function LoadGeneratorPage() {
+/** The demo's replay into the current Project: how fast it sends, and its controls. */
+export function LoadGenerator() {
   const { current, projects } = useProjects();
   const projectId = current?.id;
   const [replayer, setReplayer] = useState<Replayer>();
@@ -111,7 +112,7 @@ export function LoadGeneratorPage() {
     "Sessions from the public SWE-chat dataset, replayed as Claude Code and Codex sending their OpenTelemetry logs to this Project, as connected agents do. The replay plays into one Project at a time.";
   if (!replayer) {
     return (
-      <Page layout="document" title="Load generator" description={description}>
+      <Section title="Load generator" description={description}>
         {error ? (
           <Callout tone="error" title="The load generator is unavailable">{error}</Callout>
         ) : (
@@ -124,7 +125,7 @@ export function LoadGeneratorPage() {
             ))}
           </dl>
         )}
-      </Page>
+      </Section>
     );
   }
 
@@ -134,8 +135,7 @@ export function LoadGeneratorPage() {
   const target = draft ?? replayer.activeSessions;
   const stop = nearestStop(target);
   return (
-    <Page
-      layout="document"
+    <Section
       title="Load generator"
       description={description}
       actions={<Status tone={replayer.running && replayer.active ? "live" : "idle"}>{state}</Status>}
@@ -161,7 +161,7 @@ export function LoadGeneratorPage() {
       {elsewhere && (
         <p className="at-note">
           The replay is sending to{" "}
-          <Link to={projectPath("/admin/load-generator", elsewhere)}>{elsewhereProject ? projectName(elsewhereProject) : elsewhere}</Link>.
+          <Link to={projectPath("/admin", elsewhere)}>{elsewhereProject ? projectName(elsewhereProject) : elsewhere}</Link>.
           {replayer.canChange && " Starting it here moves it to this Project."}
         </p>
       )}
@@ -201,6 +201,6 @@ export function LoadGeneratorPage() {
         </div>
       )}
       {error && <p className="at-error">{error}</p>}
-    </Page>
+    </Section>
   );
 }

@@ -26,6 +26,7 @@ use crate::events::{API_REQUEST, PROMPT, RESPONSE, TOOL_RESULT};
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
 use crate::reads::{expression, json_columns, read_head, table_at};
+use crate::rollups;
 use crate::selection::{Selection, any_of};
 use crate::server::{ApiError, AppState};
 
@@ -63,9 +64,13 @@ pub async fn fleet(
 ) -> Result<Json<Value>, ApiError> {
     let selection = Selection::from_query(&query, None)?;
     let head = read_head(&state, &headers, &scope.id).await?;
-    let (events, rollups) = tokio::join!(table_at(&head, LIVE), Source::rollups(&head, &selection));
+    let allow_rollups = rollups::allowed(&state.auth, &headers, &query).await;
+    let (events, rolled_up) = tokio::join!(
+        table_at(&head, LIVE),
+        Source::rollups(&head, &selection, allow_rollups)
+    );
     let events = events?;
-    let source = rollups.unwrap_or_else(|| Source::Events(Box::new(events.clone())));
+    let source = rolled_up.unwrap_or_else(|| Source::Events(Box::new(events.clone())));
     Ok(Json(
         read(&events, &source, &selection)
             .await

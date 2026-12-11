@@ -282,7 +282,8 @@ pub async fn list(
     let order = Order::parse(query.get("order").map(String::as_str))?;
     let offset = usize::try_from(query_int(&query, "offset", 0)?.max(0)).unwrap_or(0);
     let head = read_head(&state, &headers, &scope.id).await?;
-    let source = match Source::rollups(&head, &selection).await {
+    let allow_rollups = rollups::allowed(&state.auth, &headers, &query).await;
+    let source = match Source::rollups(&head, &selection, allow_rollups).await {
         Some(rollups) => rollups,
         None => Source::Events(Box::new(table_at(&head, LIVE).await?)),
     };
@@ -305,9 +306,13 @@ pub(crate) enum Source {
 
 impl Source {
     /// The session rollups at `head`, when a read of `selection` may use them.
-    pub(crate) async fn rollups(head: &BranchHead, selection: &Selection) -> Option<Self> {
+    pub(crate) async fn rollups(
+        head: &BranchHead,
+        selection: &Selection,
+        allow_rollups: bool,
+    ) -> Option<Self> {
         let [sessions, details] =
-            rollups::usable(head, [SESSIONS, SESSION_DETAILS], selection).await?;
+            rollups::usable(head, [SESSIONS, SESSION_DETAILS], selection, allow_rollups).await?;
         Some(Self::Rollups {
             sessions: Box::new(sessions),
             details: Box::new(details),

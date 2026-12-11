@@ -4,7 +4,6 @@ import {
   LoadingScreen,
   Lockup,
   NavItem,
-  NavLabel,
   NavList,
   ScopeSwitcher,
   signIn,
@@ -17,11 +16,11 @@ import { useEffect, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useParams } from "react-router-dom";
 
 import { homePath, loadProjects, projectName, projectPath, selectProject, useProjects, type ProjectChoice } from "./data/projects.ts";
+import { AdminPage } from "./pages/AdminPage.tsx";
 import { ConversationPage } from "./pages/ConversationPage.tsx";
 import { ConversationsPage } from "./pages/ConversationsPage.tsx";
 import { ExposurePage } from "./pages/ExposurePage.tsx";
 import { DatasetsPage } from "./pages/DatasetsPage.tsx";
-import { LoadGeneratorPage } from "./pages/LoadGeneratorPage.tsx";
 import { SetupPage } from "./pages/SetupPage.tsx";
 import { UsagePage } from "./pages/UsagePage.tsx";
 import { session, useSession, type SessionState } from "./spiral/session.ts";
@@ -108,7 +107,7 @@ function ProjectScope({ account }: { account: Account }) {
         <Route path="exposure" element={<ExposurePage />} />
         <Route path="datasets" element={<DatasetsPage />} />
         <Route path="setup" element={<SetupPage />} />
-        {isAdmin && <Route path="admin/load-generator" element={<LoadGeneratorPage />} />}
+        {isAdmin && <Route path="admin" element={<AdminPage />} />}
         {/* Earlier pages' addresses, which links and bookmarks still hold, and where Studio returns
             new-Project requests proposed with /connect as their return address. */}
         {["overview", "models", "tools", "calls"].map((path) => (
@@ -153,15 +152,8 @@ function Shell({ account, project, children }: { account: Account; project?: Pro
             <NavRow to={nav("/exposure")} icon="access">Exposure</NavRow>
             <NavRow to={nav("/datasets")} icon="table">Datasets</NavRow>
             <NavRow to={nav("/setup")} icon="settings">Setup</NavRow>
+            {account.isAdmin && <NavRow to={nav("/admin")} icon="lock">Admin</NavRow>}
           </NavList>
-          {account.isAdmin && (
-            <>
-              <NavLabel>Admin</NavLabel>
-              <NavList aria-label="Admin">
-                <NavRow to={nav("/admin/load-generator")} icon="workload">Load generator</NavRow>
-              </NavList>
-            </>
-          )}
         </>
       }
     >

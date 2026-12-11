@@ -2,6 +2,7 @@ import { agentName } from "../format.ts";
 import { api } from "../spiral/session.ts";
 import { num, rowsOf, str, useLoad } from "./load.ts";
 import { projectApi } from "./projects.ts";
+import { withRollupSwitch } from "./rollups.ts";
 import { useSelection } from "./selection.ts";
 
 /** The rows of one bucket, agent, kind, failure and breakdown, added up: model and tool by
@@ -54,7 +55,7 @@ export type ActivityBy = "user" | "repo";
 export function activityUrl(query: URLSearchParams, by?: ActivityBy): string {
   const params = new URLSearchParams(query);
   if (by) params.set("by", by);
-  return projectApi(`/activity?${params}`);
+  return projectApi(`/activity?${withRollupSwitch(params)}`);
 }
 
 export async function loadActivity(url: string, query: URLSearchParams): Promise<Activity> {

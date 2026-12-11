@@ -127,7 +127,8 @@ pub async fn activity(
     let breakdown = Breakdown::from_query(&query)?;
     let head = read_head(&state, &headers, &scope.id).await?;
     let names = [breakdown.rollup(&selection), SESSIONS];
-    let source = match rollups::usable(&head, names, &selection).await {
+    let allow_rollups = rollups::allowed(&state.auth, &headers, &query).await;
+    let source = match rollups::usable(&head, names, &selection, allow_rollups).await {
         Some([activity, sessions]) => Source::Rollups {
             activity: Box::new(activity),
             sessions: Box::new(sessions),

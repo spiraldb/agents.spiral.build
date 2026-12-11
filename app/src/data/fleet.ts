@@ -2,6 +2,7 @@ import { api } from "../spiral/session.ts";
 import { conversationTitle } from "./conversations.ts";
 import { num, rowsOf, str } from "./load.ts";
 import { projectApi } from "./projects.ts";
+import { withRollupSwitch } from "./rollups.ts";
 
 /** Session rows the fleet timeline draws at most. */
 export const FLEET_ROWS = 30;
@@ -59,7 +60,7 @@ export interface Fleet {
 }
 
 export function fleetUrl(query: URLSearchParams): string {
-  return projectApi(`/fleet?${query}`);
+  return projectApi(`/fleet?${withRollupSwitch(new URLSearchParams(query))}`);
 }
 
 export async function loadFleet(url: string): Promise<Fleet> {

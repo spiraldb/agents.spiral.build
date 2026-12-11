@@ -2,6 +2,7 @@ import { promptTitle } from "../sessionTitle.ts";
 import { api } from "../spiral/session.ts";
 import { num, rowsOf, str } from "./load.ts";
 import { projectApi } from "./projects.ts";
+import { withRollupSwitch } from "./rollups.ts";
 import type { SessionOutcome, TraceEvent } from "./sessionEvents.ts";
 
 /** How the list orders conversations, most first. */
@@ -60,7 +61,7 @@ export function conversationsUrl(query: URLSearchParams, order: Order, offset: n
   const params = new URLSearchParams(query);
   if (order !== "recent") params.set("order", order);
   if (offset) params.set("offset", String(offset));
-  return projectApi(`/conversations?${params}`);
+  return projectApi(`/conversations?${withRollupSwitch(params)}`);
 }
 
 export async function loadConversations(url: string): Promise<ConversationPage> {
