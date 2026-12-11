@@ -8,10 +8,11 @@ metadata:
   name: agent-traces
   annotations:
     run.googleapis.com/ingress: all
-    # Each instance's backend may hold four PostgreSQL connections, and a db-f1-micro takes 25
-    # with the replayer's and a release's candidate among them. Set for the service, it bounds
-    # the revision serving traffic too, and changes without a new revision.
-    run.googleapis.com/maxScale: "3"
+    # Each instance's backend may hold four PostgreSQL connections. The database (db-g1-small,
+    # max_connections 50, 3 kept for superusers) takes them with the replayer's and a release
+    # candidate's four each: 8 × 4 + 4 + 4 = 40. Set for the service, it bounds the revision
+    # serving traffic too, and changes without a new revision.
+    run.googleapis.com/maxScale: "8"
 spec:
   template:
     metadata:
