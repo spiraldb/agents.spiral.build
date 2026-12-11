@@ -137,15 +137,15 @@ impl PoolVectors {
     }
 
     /// Where the embedding of `trace`, whose document is `document`, comes from.
-    pub fn embedding(&self, trace: &Trace<'_>, document: &str) -> Embedding<'_> {
-        let Some(session) = played_from(&trace.prompt().root_session_id) else {
+    pub fn embedding(&self, trace: &Trace, document: &str) -> Embedding<'_> {
+        let Some(session) = played_from(&trace.root_session_id) else {
             return Embedding::Embed;
         };
-        let prompts = trace.prompts();
+        let prompts = &trace.prompts;
         let found = self
             .by_trace
-            .get(&key(&[session, &prompts, document]))
-            .or_else(|| self.by_prompts.get(&key(&[session, &prompts])));
+            .get(&key(&[session, prompts, document]))
+            .or_else(|| self.by_prompts.get(&key(&[session, prompts])));
         match found {
             Some(&at) => Embedding::Pool(&self.vectors[at]),
             None => Embedding::Missing,
@@ -214,9 +214,9 @@ fn session_traces(session: &SessionExports) -> Result<Vec<PoolTrace>> {
     let traces = closed_traces(&rows, i64::MAX)
         .into_iter()
         .map(|trace| PoolTrace {
-            session_id: trace.prompt().root_session_id.clone(),
-            prompts: trace.prompts(),
             document: document(&trace),
+            session_id: trace.root_session_id,
+            prompts: trace.prompts,
         })
         .filter(|trace| !trace.document.is_empty());
     let mut seen = HashSet::new();
@@ -299,11 +299,7 @@ mod tests {
             ..Row::default()
         };
         let embedding = |row: &Row, document: &str| {
-            let trace = Trace {
-                id: String::new(),
-                rows: vec![row],
-                closed_ns: 0,
-            };
+            let trace = closed_traces(std::slice::from_ref(row), i64::MAX).remove(0);
             format!("{:?}", pool.embedding(&trace, document))
         };
         let played = prompt("s~r0p1g0k2", "continue");
