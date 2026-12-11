@@ -5,8 +5,7 @@ import { projectApi } from "./projects.ts";
 import { withRollupSwitch } from "./rollups.ts";
 import { useSelection } from "./selection.ts";
 
-/** The rows of one bucket, agent, kind, failure and breakdown, added up: model and tool by
- * default, or the person or repository the read was asked for, with the model. */
+/** The rows of one bucket, agent, kind, failure, model and tool, added up. */
 export interface ActivityGroup {
   bucket: number;
   agent?: string;
@@ -15,10 +14,6 @@ export interface ActivityGroup {
   /** For tool results only: every agent reports a tool once it returned. */
   tool?: string;
   failed?: boolean;
-  /** In a read by person: the person the agent reports. */
-  user?: string;
-  /** In a read by repository: the repository the agent reports. */
-  repo?: string;
   rows: number;
   /** Rows that report a model request's usage. */
   llmCalls: number;
@@ -44,13 +39,48 @@ export interface Activity {
   groups: ActivityGroup[];
   /** Every bucket start in the range, oldest first. */
   buckets: number[];
-  /** In a read by person or repository: the sessions of each, by its value; rows that report none
-   * count under undefined. */
-  sessions?: Map<string | undefined, number>;
 }
 
-/** What a read groups by besides bucket, agent, kind and failure: model and tool when undefined. */
+/** What a breakdown's read groups by besides bucket and agent. */
 export type ActivityBy = "user" | "repo";
+
+/** The rows of one bucket, agent and person or repository, added up across kinds and models: a
+ * read by person or repository counts the kinds of row the pages draw by person in each group,
+ * and the backend prices each model's tokens before it adds them up. */
+export interface BreakdownGroup {
+  bucket: number;
+  agent?: string;
+  /** In a read by person: the person the agent reports. */
+  user?: string;
+  /** In a read by repository: the repository the agent reports. */
+  repo?: string;
+  rows: number;
+  agentRuns: number;
+  llmCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  /** The tokens of priced models at their list prices. */
+  estimatedCostUsd: number;
+  /** Tokens of models without list prices, which the estimate leaves out. */
+  unpricedTokens: number;
+  toolCalls: number;
+  toolFailures: number;
+  errors: number;
+}
+
+/** A read by person or repository. */
+export interface BreakdownActivity {
+  /** Whether the range had more groups than one read keeps apart. */
+  isTruncated: boolean;
+  groups: BreakdownGroup[];
+  /** Every bucket start in the range, oldest first. */
+  buckets: number[];
+  /** The sessions of each person or repository, by its value; rows that report none count under
+   * undefined. */
+  sessions: Map<string | undefined, number>;
+}
 
 export function activityUrl(query: URLSearchParams, by?: ActivityBy): string {
   const params = new URLSearchParams(query);
@@ -64,7 +94,6 @@ export async function loadActivity(url: string, query: URLSearchParams): Promise
     pricesChecked: string;
     isTruncated: boolean;
     groups: Record<string, unknown[]>;
-    sessions?: Record<string, unknown[]>;
   }>(url);
   const groups = rowsOf(got.groups).map(
     (g): ActivityGroup => ({
@@ -74,8 +103,6 @@ export async function loadActivity(url: string, query: URLSearchParams): Promise
       model: str(g.model),
       tool: str(g.tool_name),
       failed: typeof g.tool_failed === "boolean" ? g.tool_failed : undefined,
-      user: str(g.user_id),
-      repo: str(g.repo),
       rows: num(g.rows) ?? 0,
       llmCalls: num(g.llm_calls) ?? 0,
       inputTokens: num(g.input_tokens) ?? 0,
@@ -88,12 +115,42 @@ export async function loadActivity(url: string, query: URLSearchParams): Promise
       maxDurationMs: num(g.max_duration_ms),
     }),
   );
+  return { bucketMs: got.bucketMs, pricesChecked: got.pricesChecked, isTruncated: got.isTruncated, groups, buckets: bucketsOf(query, got.bucketMs) };
+}
+
+async function loadBreakdown(url: string, query: URLSearchParams): Promise<BreakdownActivity> {
+  const got = await api<{ bucketMs: number; isTruncated: boolean; groups: Record<string, unknown[]>; sessions: Record<string, unknown[]> }>(url);
+  const groups = rowsOf(got.groups).map(
+    (g): BreakdownGroup => ({
+      bucket: num(g.bucket) ?? 0,
+      agent: str(g.agent),
+      user: str(g.user_id),
+      repo: str(g.repo),
+      rows: num(g.rows) ?? 0,
+      agentRuns: num(g.agent_runs) ?? 0,
+      llmCalls: num(g.llm_calls) ?? 0,
+      inputTokens: num(g.input_tokens) ?? 0,
+      outputTokens: num(g.output_tokens) ?? 0,
+      cacheReadTokens: num(g.cache_read_tokens) ?? 0,
+      cacheWriteTokens: num(g.cache_write_tokens) ?? 0,
+      estimatedCostUsd: num(g.estimated_cost_usd) ?? 0,
+      unpricedTokens: num(g.unpriced_tokens) ?? 0,
+      toolCalls: num(g.tool_calls) ?? 0,
+      toolFailures: num(g.tool_failures) ?? 0,
+      errors: num(g.errors) ?? 0,
+    }),
+  );
+  const sessions = new Map(rowsOf(got.sessions).map((r) => [str(r.user_id ?? r.repo), num(r.sessions) ?? 0]));
+  return { isTruncated: got.isTruncated, groups, buckets: bucketsOf(query, got.bucketMs), sessions };
+}
+
+/** Every bucket start in the query's range, oldest first. */
+function bucketsOf(query: URLSearchParams, bucketMs: number): number[] {
   const fromMs = Number(query.get("from_ms"));
   const toMs = Number(query.get("to_ms"));
   const buckets: number[] = [];
-  for (let at = Math.floor(fromMs / got.bucketMs) * got.bucketMs; at < toMs; at += got.bucketMs) buckets.push(at);
-  const sessions = got.sessions && new Map(rowsOf(got.sessions).map((r) => [str(r.user_id ?? r.repo), num(r.sessions) ?? 0]));
-  return { bucketMs: got.bucketMs, pricesChecked: got.pricesChecked, isTruncated: got.isTruncated, groups, buckets, sessions };
+  for (let at = Math.floor(fromMs / bucketMs) * bucketMs; at < toMs; at += bucketMs) buckets.push(at);
+  return buckets;
 }
 
 function allTokens(g: ActivityGroup): number {
@@ -128,6 +185,19 @@ export const measures = {
 } satisfies Record<string, (g: ActivityGroup) => number>;
 
 export type Measure = (g: ActivityGroup) => number;
+
+/** The same measures over a read by person or repository, which counts them in each group. */
+export const breakdownMeasures = {
+  agentRuns: (g: BreakdownGroup) => g.agentRuns,
+  llmCalls: (g: BreakdownGroup) => g.llmCalls,
+  toolCalls: (g: BreakdownGroup) => g.toolCalls,
+  toolFailures: (g: BreakdownGroup) => g.toolFailures,
+  errors: (g: BreakdownGroup) => g.errors,
+  tokens: (g: BreakdownGroup) => g.inputTokens + g.outputTokens,
+  cost: (g: BreakdownGroup) => g.estimatedCostUsd,
+  allTokens: (g: BreakdownGroup) => g.inputTokens + g.outputTokens + g.cacheReadTokens + g.cacheWriteTokens,
+  unpricedTokens: (g: BreakdownGroup) => g.unpricedTokens,
+} satisfies Record<string, (g: BreakdownGroup) => number>;
 
 export function total(groups: readonly ActivityGroup[], measure: Measure): number {
   let sum = 0;
@@ -201,11 +271,11 @@ export function colorOf(family: string, name: string): string {
  * the charts draw it; one that a chart draws takes over the color of a name that chart does not.
  * Groups without a name are left out.
  */
-export function seriesBy(
-  activity: Activity,
+export function seriesBy<G extends { bucket: number }>(
+  activity: { buckets: readonly number[]; groups: readonly G[] },
   family: string,
-  nameOf: (g: ActivityGroup) => string | undefined,
-  measure: Measure,
+  nameOf: (g: G) => string | undefined,
+  measure: (g: G) => number,
 ): NamedSeries[] {
   const index = new Map(activity.buckets.map((at, i) => [at, i]));
   const byName = new Map<string, number[]>();
@@ -244,10 +314,10 @@ export function seriesOf(activity: Activity, name: string, measure: Measure, col
 }
 
 /** Totals per name that `nameOf` gives a group. */
-export function totalsBy<T>(
-  groups: readonly ActivityGroup[],
-  nameOf: (g: ActivityGroup) => string | undefined,
-  add: (sum: T, g: ActivityGroup) => T,
+export function totalsBy<T, G = ActivityGroup>(
+  groups: readonly G[],
+  nameOf: (g: G) => string | undefined,
+  add: (sum: T, g: G) => T,
   empty: () => T,
 ): Map<string, T> {
   const sums = new Map<string, T>();
@@ -278,20 +348,20 @@ export function useActivity() {
  * `<synthetic>` placeholder names none. */
 export const modelOf = (g: ActivityGroup) => (g.model && g.model !== "<synthetic>" ? g.model : undefined);
 /** A group's agent by its name. */
-export const agentOf = (g: ActivityGroup) => agentName(g.agent);
+export const agentOf = (g: { agent?: string }) => agentName(g.agent);
 
 /** The URL's selection read by person or repository, shared by the pages that use it. */
 export function useBreakdown(by: ActivityBy | undefined) {
   const selection = useSelection();
   const url = by ? activityUrl(selection.query, by) : undefined;
-  return useLoad(url, () => loadActivity(url!, selection.query), { keepPrevious: true });
+  return useLoad(url, () => loadBreakdown(url!, selection.query), { keepPrevious: true });
 }
 
 /** The people or repositories with rows in the URL's selection, most rows first. */
 export function useBreakdownValues(by: ActivityBy): string[] {
   const loaded = useBreakdown(by);
   if (loaded.status !== "ready") return [];
-  const valueOf = (g: ActivityGroup) => (by === "user" ? g.user : g.repo);
+  const valueOf = (g: BreakdownGroup) => (by === "user" ? g.user : g.repo);
   const rows = totalsBy(loaded.value.groups, valueOf, (sum: number, g) => sum + g.rows, () => 0);
   return [...rows].sort((a, b) => b[1] - a[1]).map(([value]) => value);
 }

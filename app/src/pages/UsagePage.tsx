@@ -10,6 +10,7 @@ import {
   OTHER,
   agentOf,
   agentsIn,
+  breakdownMeasures,
   colorOf,
   measures,
   modelOf,
@@ -24,6 +25,8 @@ import {
   type Activity,
   type ActivityBy,
   type ActivityGroup,
+  type BreakdownActivity,
+  type BreakdownGroup,
   type Measure,
   type NamedSeries,
 } from "../data/activity.ts";
@@ -40,6 +43,8 @@ interface MeasureSpec {
   id: MeasureId;
   label: string;
   measure: Measure;
+  /** The same measure over a read by person or repository. */
+  split: (g: BreakdownGroup) => number;
   format: (value: number) => string;
   /** The rows `/calls` lists behind the figure. */
   of: CallsOf;
@@ -54,13 +59,13 @@ const NO_USAGE = "No agent reported a model request's usage in this range.";
 const NO_PEOPLE = "No agent reported who ran it in this range.";
 
 const MEASURES: readonly MeasureSpec[] = [
-  { id: "cost", label: "Cost", measure: measures.cost, format: compactUsd, of: "llm", rows: "LLM calls", by: ["user", "repo", "model", "agent"], empty: NO_USAGE },
-  { id: "people", label: "Active people", measure: () => 0, format: compact, of: "prompt", rows: "agent runs", by: ["agent"], empty: NO_PEOPLE },
-  { id: "runs", label: "Agent runs", measure: measures.agentRuns, format: compact, of: "prompt", rows: "agent runs", by: ["agent", "user", "repo"], empty: "No agent run started in this range." },
-  { id: "llm", label: "LLM calls", measure: measures.llmCalls, format: compact, of: "llm", rows: "LLM calls", by: ["agent", "model", "user", "repo"], empty: NO_USAGE },
-  { id: "tokens", label: "Tokens", measure: measures.tokens, format: compact, of: "llm", rows: "LLM calls", by: ["agent", "model", "tokenTypes", "user", "repo"], empty: NO_USAGE },
-  { id: "tools", label: "Tool calls", measure: measures.toolCalls, format: compact, of: "tool", rows: "tool calls", by: ["agent", "tool", "user", "repo"], empty: "No tool returned in this range." },
-  { id: "errors", label: "Errors", measure: measures.errors, format: compact, of: "error", rows: "errors", by: ["agent", "tool", "user", "repo"], empty: "No tool or model request failed in this range." },
+  { id: "cost", label: "Cost", measure: measures.cost, split: breakdownMeasures.cost, format: compactUsd, of: "llm", rows: "LLM calls", by: ["user", "repo", "model", "agent"], empty: NO_USAGE },
+  { id: "people", label: "Active people", measure: () => 0, split: () => 0, format: compact, of: "prompt", rows: "agent runs", by: ["agent"], empty: NO_PEOPLE },
+  { id: "runs", label: "Agent runs", measure: measures.agentRuns, split: breakdownMeasures.agentRuns, format: compact, of: "prompt", rows: "agent runs", by: ["agent", "user", "repo"], empty: "No agent run started in this range." },
+  { id: "llm", label: "LLM calls", measure: measures.llmCalls, split: breakdownMeasures.llmCalls, format: compact, of: "llm", rows: "LLM calls", by: ["agent", "model", "user", "repo"], empty: NO_USAGE },
+  { id: "tokens", label: "Tokens", measure: measures.tokens, split: breakdownMeasures.tokens, format: compact, of: "llm", rows: "LLM calls", by: ["agent", "model", "tokenTypes", "user", "repo"], empty: NO_USAGE },
+  { id: "tools", label: "Tool calls", measure: measures.toolCalls, split: breakdownMeasures.toolCalls, format: compact, of: "tool", rows: "tool calls", by: ["agent", "tool", "user", "repo"], empty: "No tool returned in this range." },
+  { id: "errors", label: "Errors", measure: measures.errors, split: breakdownMeasures.errors, format: compact, of: "error", rows: "errors", by: ["agent", "tool", "user", "repo"], empty: "No tool or model request failed in this range." },
 ];
 
 /** Cost opens the page while list prices cover at least this share of the range's tokens. */
@@ -98,7 +103,7 @@ interface Breakdown {
   note?: string;
 }
 
-function breakdown(spec: MeasureSpec, by: ById, activity: Activity, read: Activity | undefined): Breakdown {
+function breakdown(spec: MeasureSpec, by: ById, activity: Activity, read: BreakdownActivity | undefined): Breakdown {
   const plain = (name: string) => name;
   const one = (name: string, filter: CallFilter) => (name === OTHER ? undefined : { of: spec.of, filter });
   // The chart names agents as people read them; the calls read filters by the agent's own name.
@@ -142,9 +147,9 @@ function breakdown(spec: MeasureSpec, by: ById, activity: Activity, read: Activi
     case "user":
     case "repo": {
       const isUser = by === "user";
-      const valueOf = (g: ActivityGroup) => (isUser ? g.user : g.repo);
+      const valueOf = (g: BreakdownGroup) => (isUser ? g.user : g.repo);
       return {
-        series: read ? seriesBy(read, isUser ? "people" : "repos", (g) => valueOf(g) ?? NOT_REPORTED, spec.measure) : [],
+        series: read ? seriesBy(read, isUser ? "people" : "repos", (g) => valueOf(g) ?? NOT_REPORTED, spec.split) : [],
         buckets: readBuckets,
         label: (name) => (name === NOT_REPORTED ? "Not reported" : isUser ? personName(name) : (repoName(name) ?? name)),
         rowsOf: (name) => (name === NOT_REPORTED ? undefined : one(name, isUser ? { user: name } : { repo: name })),
@@ -283,20 +288,20 @@ export function UsagePage() {
 }
 
 /** The values `valueOf` gives the groups, most rows first. */
-function valuesOf(groups: readonly ActivityGroup[], valueOf: (g: ActivityGroup) => string | undefined): string[] {
+function valuesOf(groups: readonly BreakdownGroup[], valueOf: (g: BreakdownGroup) => string | undefined): string[] {
   const rows = totalsBy(groups, valueOf, (sum: number, g) => sum + g.rows, () => 0);
   return [...rows].sort((a, b) => b[1] - a[1]).map(([value]) => value);
 }
 
 /** The distinct values `valueOf` gives the groups; groups without one are left out. */
-function distinct(groups: readonly ActivityGroup[], valueOf: (g: ActivityGroup) => string | undefined): Set<string> {
+function distinct(groups: readonly BreakdownGroup[], valueOf: (g: BreakdownGroup) => string | undefined): Set<string> {
   return new Set(groups.map(valueOf).filter((v): v is string => v !== undefined));
 }
 
 /** People per bucket for each name `nameOf` gives a group, the most in the range first. Each
  * series' total is its people in the whole range, not the sum of its buckets: one person active in
  * two buckets is one person. */
-function peopleBy(read: Activity, family: string, nameOf: (g: ActivityGroup) => string | undefined): NamedSeries[] {
+function peopleBy(read: BreakdownActivity, family: string, nameOf: (g: BreakdownGroup) => string | undefined): NamedSeries[] {
   const index = new Map(read.buckets.map((at, i) => [at, i]));
   const byName = new Map<string, { buckets: Set<string>[]; all: Set<string> }>();
   for (const g of read.groups) {
@@ -318,7 +323,7 @@ function UsageChart({ spec, split, loaded, picked, onPick, control }: {
   spec: MeasureSpec;
   split: Breakdown;
   /** The breakdown's own read, when it needs one. */
-  loaded: Loaded<Activity> | undefined;
+  loaded: Loaded<BreakdownActivity> | undefined;
   picked: string | undefined;
   onPick: (name: string) => void;
   control: ReactNode;
@@ -377,20 +382,20 @@ interface TeamRow {
 
 /** Every person or repository in the range with its sessions, estimated cost, tokens and tool
  * failure rate, the most cost first. */
-function TeamTable({ by, read }: { by: "user" | "repo"; read: Activity }) {
+function TeamTable({ by, read }: { by: "user" | "repo"; read: BreakdownActivity }) {
   const isUser = by === "user";
-  const valueOf = (g: ActivityGroup) => (isUser ? g.user : g.repo);
+  const valueOf = (g: BreakdownGroup) => (isUser ? g.user : g.repo);
   const sums = new Map<string | undefined, TeamRow>();
   for (const g of read.groups) {
     const name = valueOf(g);
     let row = sums.get(name);
-    if (!row) sums.set(name, (row = { name, sessions: read.sessions?.get(name) ?? 0, cost: 0, tokens: 0, allTokens: 0, unpricedTokens: 0, toolCalls: 0, toolFailures: 0 }));
-    row.cost += measures.cost(g);
-    row.tokens += measures.tokens(g);
-    row.allTokens += measures.allTokens(g);
-    row.unpricedTokens += measures.unpricedTokens(g);
-    row.toolCalls += measures.toolCalls(g);
-    row.toolFailures += measures.toolFailures(g);
+    if (!row) sums.set(name, (row = { name, sessions: read.sessions.get(name) ?? 0, cost: 0, tokens: 0, allTokens: 0, unpricedTokens: 0, toolCalls: 0, toolFailures: 0 }));
+    row.cost += breakdownMeasures.cost(g);
+    row.tokens += breakdownMeasures.tokens(g);
+    row.allTokens += breakdownMeasures.allTokens(g);
+    row.unpricedTokens += breakdownMeasures.unpricedTokens(g);
+    row.toolCalls += breakdownMeasures.toolCalls(g);
+    row.toolFailures += breakdownMeasures.toolFailures(g);
   }
   const rows = [...sums.values()].sort((a, b) => b.cost - a.cost || b.tokens - a.tokens);
   const label = (name: string | undefined) => (name === undefined ? "Not reported" : isUser ? personName(name) : (repoName(name) ?? name));
