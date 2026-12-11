@@ -75,11 +75,26 @@ export function selectProject(id: string): void {
   publish({ ...state, current });
 }
 
+/** The demo's part of the app's addresses, in place of its Project ID. Spiral ends every Project
+ * ID it generates with six characters after a dash, so this names no Project. */
+const DEMO_SEGMENT = "sample-data";
+
+/** The part of the app's addresses that names `project`. */
+export function projectSegment(project: ProjectChoice): string {
+  return project.isDemo ? DEMO_SEGMENT : encodeURIComponent(project.id);
+}
+
+/** The Project among `projects` that the address part `segment` names. */
+export function projectAt(projects: ProjectChoice[], segment: string): ProjectChoice | undefined {
+  return projects.find((p) => (segment === DEMO_SEGMENT ? p.isDemo : p.id === segment));
+}
+
 /** The app's page `path` in Project `id`, by default the current one: `/sessions` becomes
- * `/projects/<project>/sessions`. */
+ * `/projects/<project>/sessions`, and the demo's `/projects/sample-data/sessions`. */
 export function projectPath(path: string, id = state.current?.id): string {
   if (!id) throw new Error("No project is selected.");
-  return `/projects/${encodeURIComponent(id)}${path}`;
+  const project = state.projects.find((p) => p.id === id);
+  return `/projects/${project ? projectSegment(project) : encodeURIComponent(id)}${path}`;
 }
 
 /** `path` in the current Project's API: `/activity` becomes `/api/projects/<project>/activity`. */

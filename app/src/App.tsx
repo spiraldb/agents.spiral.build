@@ -15,7 +15,7 @@ import { Button, Callout, Skeleton } from "@spiraldb/react/controls";
 import { useEffect, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useParams } from "react-router-dom";
 
-import { homePath, loadProjects, projectName, projectPath, selectProject, useProjects, type ProjectChoice } from "./data/projects.ts";
+import { homePath, loadProjects, projectAt, projectName, projectPath, projectSegment, selectProject, useProjects, type ProjectChoice } from "./data/projects.ts";
 import { AdminPage } from "./pages/AdminPage.tsx";
 import { ConversationPage } from "./pages/ConversationPage.tsx";
 import { ConversationsPage } from "./pages/ConversationsPage.tsx";
@@ -89,12 +89,18 @@ function InDefaultProject({ account }: { account: Account }) {
  * draw only once it holds this one; a Project the viewer cannot pick goes to the default. */
 function ProjectScope({ account }: { account: Account }) {
   const { status, projects, current } = useProjects();
-  const { project: id = "" } = useParams();
-  const named = projects.find((p) => p.id === id);
+  const { project: segment = "" } = useParams();
+  const { pathname, search } = useLocation();
+  const named = projectAt(projects, segment);
   useEffect(() => {
     if (named) selectProject(named.id);
   }, [named]);
   if (status === "ready" && !named) return <Navigate to="/" replace />;
+  // The demo by its Project ID, as links from before it had its own segment name it.
+  if (named && segment !== projectSegment(named)) {
+    const page = pathname.slice(`/projects/${segment}`.length);
+    return <Navigate to={{ pathname: projectPath(page, named.id), search }} replace />;
+  }
   if (!named || current !== named) return <Shell account={account} />;
   const { isAdmin } = account;
   return (
