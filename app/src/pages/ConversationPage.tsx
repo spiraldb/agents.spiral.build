@@ -1,6 +1,6 @@
-import { Page } from "@spiraldb/appkit";
+import { Icon, Page } from "@spiraldb/appkit";
 import { Button, CopyButton, Skeleton, Tabs } from "@spiraldb/react/controls";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
 
 import { callOf, type CallRef, type ConversationLinkState } from "../components/ConversationTable.tsx";
@@ -9,11 +9,13 @@ import { OutcomeCard } from "../components/Outcome.tsx";
 import { SessionSkeleton } from "../components/SessionSkeleton.tsx";
 import { SessionViews } from "../components/SessionViews.tsx";
 import { Timeline } from "../components/Timeline.tsx";
+import { TraceList } from "../components/TraceList.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
 import { projectPath } from "../data/projects.ts";
 import { isFailure } from "../data/sessionEvents.ts";
+import { loadTrace, loadTraces, similarUrl, traceUrl, type Trace } from "../data/traces.ts";
 import { agentName, clock, compact, duration, harnessKey, personName, repoName, shortId } from "../format.ts";
 import { promptTitle } from "../sessionTitle.ts";
 
@@ -36,6 +38,8 @@ export function ConversationPage() {
   const conversation = loaded.status === "ready" ? loaded.value : undefined;
   const title = link.title ?? firstTitle(conversation) ?? `Session ${shortId(id)}`;
   const call = callOf(params.get("call"));
+  const traceId = params.get("trace") ?? undefined;
+  const trace = useLoad(traceId ? traceUrl(traceId) : undefined, () => loadTrace(traceUrl(traceId!)));
   const view = params.get("view") ?? (call ? "timeline" : "transcript");
   const setParam = (name: string, value: string) =>
     setParams(
@@ -57,17 +61,19 @@ export function ConversationPage() {
     >
       <LoadState loaded={loaded} what="the session" />
       {loaded.status === "loading" && <SessionSkeleton />}
-      {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} readEarlier={readEarlier} />)}
+      {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} trace={trace.status === "ready" ? trace.value : undefined} readEarlier={readEarlier} />)}
       <ReadTime reads={[loaded]} />
     </Page>
   );
 }
 
-function ConversationBody({ conversation, view, onView, call, readEarlier }: {
+function ConversationBody({ conversation, view, onView, call, trace, readEarlier }: {
   conversation: Conversation;
   view: string;
   onView: (view: string) => void;
   call?: CallRef;
+  /** The turn a search opened the session at. */
+  trace?: Trace;
   readEarlier?: () => void;
 }) {
   const sessions = useMemo(() => sessionsOf(conversation), [conversation]);
@@ -112,19 +118,38 @@ function ConversationBody({ conversation, view, onView, call, readEarlier }: {
       )}
       <SessionViews sessions={sessions} />
       {conversation.outcome && <OutcomeCard outcome={conversation.outcome} />}
+      {trace && <SimilarTraces trace={trace} />}
       <Tabs.Root value={view} onValueChange={onView}>
         <Tabs.List aria-label="Session views">
           <Tabs.Trigger value="transcript">Transcript</Tabs.Trigger>
           <Tabs.Trigger value="timeline">Timeline</Tabs.Trigger>
         </Tabs.List>
         <Tabs.Content value="transcript">
-          <Transcript session={top} sessions={byId} origin={origin} />
+          <Transcript session={top} sessions={byId} origin={origin} focusAt={trace?.startedAt} />
         </Tabs.Content>
         <Tabs.Content value="timeline">
           <Timeline session={top} sessions={byId} origin={origin} end={end} call={call} />
         </Tabs.Content>
       </Tabs.Root>
     </>
+  );
+}
+
+/** The turns of other sessions nearest `trace` by meaning, read when the reader opens them. */
+function SimilarTraces({ trace }: { trace: Trace }) {
+  const [isOpen, setOpen] = useState(false);
+  const url = isOpen ? similarUrl(trace.id) : undefined;
+  const similar = useLoad(url, () => loadTraces(url!));
+  return (
+    <details className="at-files at-similar" onToggle={(e) => setOpen(e.currentTarget.open)}>
+      <summary>
+        <Icon name="chevron-down" size={16} className="at-disclosure" />
+        Similar turns
+      </summary>
+      <LoadState loaded={similar} what="similar turns" />
+      {isOpen && similar.status === "loading" && <p className="at-note">Finding turns that do the same…</p>}
+      {similar.status === "ready" && <TraceList traces={similar.value} search="" emptyText="No other turn is near this one." />}
+    </details>
   );
 }
 

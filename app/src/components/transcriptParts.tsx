@@ -4,7 +4,7 @@
  */
 import { Icon } from "@spiraldb/appkit";
 import { Button } from "@spiraldb/react/controls";
-import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 /** `text` cut in the middle to at most `max` characters, keeping its start and its end, where a
  * path's file name and a command's last argument are. */
@@ -58,17 +58,23 @@ export function Clamped({ children }: { children: ReactNode }) {
 
 /** A message: who wrote it and when on one muted line, then its text. The developer's sit on a subtle
  * surface; the agent's on the page. */
-export function MessageBlock({ author, at, meta, isUser, children }: {
+export function MessageBlock({ author, at, meta, isUser, isFocused = false, children }: {
   author: ReactNode;
   /** When it was written, as the transcript counts time. */
   at?: string;
   /** More for the header line, such as the tokens an answer took. */
   meta?: ReactNode;
   isUser: boolean;
+  /** Whether the reader came for it: it is marked and scrolled into view. */
+  isFocused?: boolean;
   children: ReactNode;
 }) {
+  const article = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (isFocused) article.current?.scrollIntoView({ block: "start" });
+  }, [isFocused]);
   return (
-    <article className={`at-message${isUser ? " is-user" : ""}`}>
+    <article ref={article} className={`at-message${isUser ? " is-user" : ""}${isFocused ? " is-focused" : ""}`}>
       <header className="at-message-head">
         <span className="at-message-author">{author}</span>
         {at && <time>{at}</time>}

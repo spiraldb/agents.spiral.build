@@ -934,6 +934,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::config::{Migrations, Platform};
+    use crate::embedder::Embedder;
     use crate::rollups;
 
     use super::*;
@@ -1064,6 +1065,7 @@ mod tests {
                 store: crate::db::Store::new(&self.auth.config.database_url).unwrap(),
                 decisions: Arc::default(),
                 tenants: Arc::default(),
+                embedder: Arc::new(Embedder::from_env().unwrap()),
             }
         }
     }

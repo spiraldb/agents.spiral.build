@@ -34,6 +34,7 @@ mod projects;
 mod reads;
 mod role;
 mod rollups;
+mod search;
 mod selection;
 mod server;
 mod setup;

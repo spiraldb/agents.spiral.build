@@ -28,6 +28,7 @@ use crate::control::{self, Decisions};
 use crate::conversations;
 use crate::datasets;
 use crate::db::Store;
+use crate::embedder::Embedder;
 use crate::exposure;
 use crate::fleet;
 use crate::ingest::{self, Tenants};
@@ -35,6 +36,7 @@ use crate::log;
 use crate::new_projects;
 use crate::projects;
 use crate::role::ReplayerRole;
+use crate::search;
 use crate::traces;
 
 /// An HTTP error with the `detail` the app shows.
@@ -109,6 +111,7 @@ pub struct AppState {
     pub store: Store,
     pub decisions: Arc<Decisions>,
     pub tenants: Arc<Tenants>,
+    pub embedder: Arc<Embedder>,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<Value>, ApiError> {
@@ -178,6 +181,9 @@ fn project_routes() -> Router<AppState> {
         .route("/datasets", get(datasets::list).post(datasets::save))
         .route("/datasets/{name}", get(datasets::dataset))
         .route("/fleet", get(fleet::fleet))
+        .route("/traces", get(search::search))
+        .route("/traces/{trace_id}", get(search::trace))
+        .route("/traces/{trace_id}/similar", get(search::similar))
         .route(
             "/replayer",
             get(control::get_replayer).put(control::put_replayer),
@@ -231,6 +237,7 @@ pub async fn serve(config: Config) -> Result<()> {
         decisions: Arc::new(Decisions::default()),
         config: Arc::clone(&config),
         tenants: Arc::default(),
+        embedder: Arc::new(Embedder::from_env()?),
     };
     if config.serve_app && config.platform.installation().is_ok() {
         tokio::spawn(ingest::maintain(

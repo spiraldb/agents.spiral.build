@@ -49,7 +49,7 @@ use crate::otlp::{CLAUDE_MCP_TOOL, MCP_PREFIX, SHELL_TOOLS};
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
 use crate::reads::{SCAN_LANES, expression, named, read_table};
-use crate::selection::{Selection, any_of, count, max, min};
+use crate::selection::{Selection, any_of, contains, count, matches, max, min};
 use crate::server::{ApiError, AppState};
 
 /// The most groups a read keeps apart; more fold into one, and the read says it is truncated.
@@ -338,19 +338,6 @@ pub fn calls_filter(query: &HashMap<String, String>) -> Option<Expr> {
 }
 
 // ---------- Expressions ----------
-
-/// Whether `string` matches `pattern` anywhere.
-fn matches(string: Expr, pattern: &str) -> Expr {
-    expr::call(
-        "spql.str.contains",
-        vec![string, expr::lit(pattern), expr::lit(true)],
-    )
-}
-
-/// Whether `string` contains `needle`, ignoring case.
-fn contains(string: Expr, needle: &str) -> Expr {
-    matches(string, &format!("(?i){}", regex::escape(needle)))
-}
 
 /// The name of the first of `patterns` that `string` matches, else null.
 fn first_match<'a>(string: &Expr, patterns: impl IntoIterator<Item = (&'a str, &'a str)>) -> Expr {

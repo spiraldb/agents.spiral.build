@@ -1,5 +1,5 @@
-//! Embeddings from Vertex AI's `gemini-embedding-001` of traces' documents (`traces`), as the
-//! service account the app runs as.
+//! Embeddings from Vertex AI's `gemini-embedding-001` of traces' documents (`traces`) and of the
+//! questions that search them, as the service account the app runs as.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,6 +17,22 @@ pub const DIMENSIONS: usize = 768;
 /// The most texts, and characters across them, one request embeds.
 const BATCH_TEXTS: usize = 64;
 const BATCH_CHARS: usize = 40_000;
+
+/// What a text is embedded as: the model places a question near the documents that answer it.
+#[derive(Clone, Copy)]
+enum Task {
+    Document,
+    Query,
+}
+
+impl Task {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Document => "RETRIEVAL_DOCUMENT",
+            Self::Query => "RETRIEVAL_QUERY",
+        }
+    }
+}
 
 /// The type of a column of embeddings.
 pub fn embedding_type() -> DataType {
@@ -71,15 +87,23 @@ impl Embedder {
     pub async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
         let mut vectors = Vec::with_capacity(texts.len());
         for batch in batches(texts) {
-            vectors.extend(self.embed(batch).await?);
+            vectors.extend(self.embed(batch, Task::Document).await?);
         }
         Ok(vectors)
     }
 
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+    /// `query` as a unit vector to search documents with.
+    pub async fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        self.embed(&[query.to_owned()], Task::Query)
+            .await?
+            .pop()
+            .ok_or_else(|| anyhow!("Vertex AI returned no embedding"))
+    }
+
+    async fn embed(&self, texts: &[String], task: Task) -> Result<Vec<Vec<f32>>> {
         let instances: Vec<Value> = texts
             .iter()
-            .map(|text| json!({ "content": text, "task_type": "RETRIEVAL_DOCUMENT" }))
+            .map(|text| json!({ "content": text, "task_type": task.name() }))
             .collect();
         let body = json!({
             "instances": instances,
