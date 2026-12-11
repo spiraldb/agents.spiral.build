@@ -4,7 +4,9 @@
 //! One read picks the conversations whose rows arrived last, as the list's latest page does; a
 //! second reads only the rows that mark what their sessions were doing (prompts, responses, model
 //! requests and tool results) in the columns that place them on a time axis, and a third their
-//! titles. No text leaves ScanDAL but the titles.
+//! titles. No text leaves ScanDAL but the titles. Where the session rollups serve the range, they
+//! pick the conversations and title them, and say when their first rows in it arrived, so the
+//! read of their rows starts there rather than at the range's start.
 
 use std::collections::HashMap;
 
@@ -19,11 +21,11 @@ use spiral::expr::{self, Expr};
 use spiral::{ScanOptions, Table};
 
 use crate::arrow_util::read_all;
-use crate::conversations::{Title, latest, titles};
+use crate::conversations::{Source, Title, first_arrival_ms, latest, titles};
 use crate::events::{API_REQUEST, PROMPT, RESPONSE, TOOL_RESULT};
 use crate::platform::LIVE;
 use crate::projects::ProjectScope;
-use crate::reads::{expression, json_columns, read_table};
+use crate::reads::{expression, json_columns, read_head, table_at};
 use crate::selection::{Selection, any_of};
 use crate::server::{ApiError, AppState};
 
@@ -60,23 +62,33 @@ pub async fn fleet(
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let selection = Selection::from_query(&query, None)?;
-    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
+    let head = read_head(&state, &headers, &scope.id).await?;
+    let (events, rollups) = tokio::join!(table_at(&head, LIVE), Source::rollups(&head, &selection));
+    let events = events?;
+    let source = rollups.unwrap_or_else(|| Source::Events(Box::new(events.clone())));
     Ok(Json(
-        read(&table, &selection).await.map_err(ApiError::internal)?,
+        read(&events, &source, &selection)
+            .await
+            .map_err(ApiError::internal)?,
     ))
 }
 
 /// The selection's most recently active conversations, as `/fleet` answers.
-async fn read(table: &Table, selection: &Selection) -> Result<Value> {
-    let pick = latest(table, selection, 0).await?;
+async fn read(events: &Table, source: &Source, selection: &Selection) -> Result<Value> {
+    let pick = latest(source, selection, 0).await?;
     let ids: Vec<String> = pick.ids.iter().take(CONVERSATIONS).cloned().collect();
     let (rows, titles) = match any_of("root_session_id", &ids) {
         None => (None, HashMap::new()),
         Some(in_fleet) => {
-            let (rows, titles) = tokio::try_join!(
-                activity(table, selection, in_fleet),
-                titles(table, selection, &ids)
-            )?;
+            let rows = async {
+                let from_ms = first_arrival_ms(source, selection, &ids).await?;
+                let selection = Selection {
+                    from_ms: from_ms.map_or(selection.from_ms, |ms| ms.max(selection.from_ms)),
+                    ..selection.clone()
+                };
+                activity(events, &selection, in_fleet).await
+            };
+            let (rows, titles) = tokio::try_join!(rows, titles(source, selection, &ids))?;
             (Some(rows), titles)
         }
     };

@@ -31,6 +31,7 @@ mod prices;
 mod projects;
 mod reads;
 mod role;
+mod rollups;
 mod selection;
 mod server;
 mod setup;

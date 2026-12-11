@@ -297,6 +297,8 @@ async fn candidates(events: &Table, filter: &Filter) -> Result<Vec<Candidate>, A
                     ],
                     groups: vec!["root_session_id".to_owned()],
                     max_groups: Some(MAX_CANDIDATES),
+                    order_by: None,
+                    limit: None,
                 })),
                 ..ScanOptions::default()
             })

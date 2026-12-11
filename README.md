@@ -104,7 +104,7 @@ started from a connected Project of an administrator's own, it replays into that
 
 The backend is a Rust crate on the [Spiral Rust SDK](https://crates.io/crates/spiral-sdk), like
 o11y's. It has two commands: `serve` (the default) runs the HTTP server and the replayer, and
-`setup` creates the demo's `events` table and its Automations. In production the app and the
+`setup` creates the demo's `events` table, its Automations and its rollups. In production the app and the
 replayer run as two services of the same image: the app's backend sets `AGENT_TRACES_REPLAYER=off`,
 and the replayer's sets `AGENT_TRACES_APP=off` and answers only `/api/readiness`, so the replay
 never shares the app's CPU or memory.
@@ -269,6 +269,20 @@ per file, so `spiral.table.maintenance@2` merges them every 15 minutes: an Autom
 demo, and the backend itself for tenant Projects, whose installation cannot create Automations.
 Fold Tasks run on the Project's Worker pool; without one, ingested rows wait.
 
+## Reading long ranges through rollups
+
+Every read adds up the events in its range, so a day of the demo's replay took over a minute and
+a week passed the proxy's 120 s timeout. For the demo, `setup` also creates four rollups of
+`events` ([rollups.rs](backend/src/rollups.rs)): Tables of partial totals per five minutes that
+Spiral refreshes as folds append rows. One holds the Usage page's groups, one the same per person
+and repository, one each session's figures per model, and one each session's tool calls, titles
+and first prompt. A range cut into buckets of five minutes or more (6 h and longer) reads them in
+place of `events`: the same aggregates add up their partial rows, so each answer keeps its shape
+and its group limit. Such a read starts at the five-minute bucket its range starts in and misses
+the rows folded since the last refresh. Shorter ranges read `events`, as does Exposure, which
+classifies paths and commands as it reads them. Tenant Projects have no rollups, since their
+installation cannot create the refresh Triggers.
+
 ## Connecting a team's agents
 
 Besides the demo, a viewer can send their own agents' telemetry to a Spiral Project of theirs
@@ -379,7 +393,8 @@ project. The scripts use the Python `spiral-sdk` 0.16.67 or later.
      --scandal-audience https://scandal.spiraldb.dev
    ```
 
-3. Build the backend, then create `events` and its fold and maintenance Automations.
+3. Build the backend, then create `events`, its fold and maintenance Automations and its
+   rollups.
    Spiral runs an Automation as the user or workload that created it, so `setup` acts with a
    user's access token in `AGENT_TRACES_SETUP_TOKEN`, here the stack's CLI login; the
    installation alone can only check that both are there:
@@ -428,8 +443,8 @@ GitHub Actions release that ships `main`'s newest commit with green CI.
 
 The operator commands read `data/backend.env` like the server (`set -a; source data/backend.env`):
 
-- `agent-traces setup --reset` drops the demo's `events` and its Automations and creates them
-  again, with `AGENT_TRACES_SETUP_TOKEN`. In production the token comes from the current SDK's
+- `agent-traces setup --reset` drops the demo's `events`, its Automations and its rollups and
+  creates them again, with `AGENT_TRACES_SETUP_TOKEN`. In production the token comes from the current SDK's
   `spiral login` ([deploy/gcp](deploy/gcp/README.md)).
 - The backend stops its replayer on SIGTERM; the next replayer waits paused until it is started.
 - The replayer logs every 10 s what it delivered, retried, failed and dropped. Failed or dropped

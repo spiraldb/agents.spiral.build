@@ -68,13 +68,19 @@ impl Selection {
 
     /// The rows the selection keeps.
     pub fn filter(&self) -> Result<Expr> {
-        let observed = expr::and(
+        self.filter_from("observed_time", self.from_ms)
+    }
+
+    /// The rows the selection keeps, with `time` from `from_ms` up to the selection's end in
+    /// place of its range: a rollup's rows by their bucket.
+    pub fn filter_from(&self, time: &str, from_ms: i64) -> Result<Expr> {
+        let in_range = expr::and(
             expr::gt_eq(
-                expr::col("observed_time"),
-                timestamp_literal(self.from_ms.saturating_mul(NS_PER_MS))?,
+                expr::col(time),
+                timestamp_literal(from_ms.saturating_mul(NS_PER_MS))?,
             ),
             expr::lt(
-                expr::col("observed_time"),
+                expr::col(time),
                 timestamp_literal(self.to_ms.saturating_mul(NS_PER_MS))?,
             ),
         );
@@ -84,7 +90,7 @@ impl Selection {
                 .map(|value| expr::eq(expr::col(column), expr::lit(value)))
         };
         let terms = [
-            Some(observed),
+            Some(in_range),
             equal("agent", &self.agent),
             equal("user_id", &self.user),
             equal("repo", &self.repo),
@@ -178,6 +184,7 @@ fn aggregate(name: &str, function: AggregateFunction) -> NamedAggregate {
     NamedAggregate {
         name: name.to_owned(),
         function,
+        filter: None,
     }
 }
 

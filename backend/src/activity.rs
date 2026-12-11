@@ -15,6 +15,10 @@
 //! can be priced. It also counts each person's or repository's sessions (conversations), with a
 //! second aggregate by that column and conversation. Only that read can pass the limit on many
 //! people or repositories, and when it does, it reports `isTruncated` like any other.
+//!
+//! Where the activity rollups serve the range (`rollups`), the same aggregates add up their
+//! partial rows, five minutes of a group each, in place of the events: the activity rollup for
+//! models and tools, the people rollup for a read by person or repository or filtered to one.
 
 use std::collections::HashMap;
 
@@ -27,14 +31,15 @@ use axum::http::HeaderMap;
 use serde_json::{Value, json};
 use spiral::emit::{Aggregate, Emit};
 use spiral::expr::{self, Expr};
-use spiral::{ScanOptions, Table};
+use spiral::{Rollup, ScanOptions, Table};
 
 use crate::arrow_util::{column as column_of, read_all, strings};
 use crate::events::TOOL_RESULT;
 use crate::platform::LIVE;
 use crate::prices::{CHECKED, with_estimated_cost};
 use crate::projects::ProjectScope;
-use crate::reads::{expression, named, read_table};
+use crate::reads::{expression, named, read_head, table_at};
+use crate::rollups::{self, ACTIVITY, PEOPLE_ACTIVITY, SESSIONS};
 use crate::selection::{
     Selection, count, groups_json, is_truncated, llm_call, max, on_kind, sum, usage, when,
 };
@@ -88,6 +93,16 @@ impl Breakdown {
         }
     }
 
+    /// The activity rollup that keys this breakdown's groups and `selection`'s filters.
+    fn rollup(self, selection: &Selection) -> &'static str {
+        let is_by_person = self != Self::ModelAndTool;
+        let filters_person = selection.user.is_some() || selection.repo.is_some();
+        match is_by_person || filters_person {
+            true => PEOPLE_ACTIVITY,
+            false => ACTIVITY,
+        }
+    }
+
     /// The column whose sessions the read counts: the person's or the repository's.
     fn counted(self) -> Option<&'static str> {
         match self {
@@ -110,23 +125,43 @@ pub async fn activity(
 ) -> Result<Json<Value>, ApiError> {
     let selection = Selection::from_query(&query, None)?;
     let breakdown = Breakdown::from_query(&query)?;
-    let table = read_table(&state, &headers, &scope.id, LIVE).await?;
+    let head = read_head(&state, &headers, &scope.id).await?;
+    let names = [breakdown.rollup(&selection), SESSIONS];
+    let source = match rollups::usable(&head, names, &selection).await {
+        Some([activity, sessions]) => Source::Rollups {
+            activity: Box::new(activity),
+            sessions: Box::new(sessions),
+        },
+        None => Source::Events(Box::new(table_at(&head, LIVE).await?)),
+    };
     Ok(Json(
-        read(&table, &selection, breakdown)
+        read(&source, &selection, breakdown)
             .await
             .map_err(ApiError::internal)?,
     ))
 }
 
+/// What a read adds up: the rows of `events`, or the rollups that hold their totals per five
+/// minutes.
+pub(crate) enum Source {
+    Events(Box<Table>),
+    /// The activity rollup that keys the read's groups and filters, and the session rollup that
+    /// counts sessions.
+    Rollups {
+        activity: Box<Rollup>,
+        sessions: Box<Rollup>,
+    },
+}
+
 /// The selection's rows added up, as `/activity` answers.
 pub(crate) async fn read(
-    table: &Table,
+    source: &Source,
     selection: &Selection,
     breakdown: Breakdown,
 ) -> Result<Value> {
     let bucket_seconds = selection.bucket_seconds();
     let Some(counted) = breakdown.counted() else {
-        let groups = groups(table, selection, bucket_seconds, breakdown).await?;
+        let groups = groups(source, selection, bucket_seconds, breakdown).await?;
         return Ok(json!({
             "bucketMs": bucket_seconds * 1_000,
             "pricesChecked": CHECKED,
@@ -135,8 +170,8 @@ pub(crate) async fn read(
         }));
     };
     let (groups, sessions) = tokio::try_join!(
-        groups(table, selection, bucket_seconds, breakdown),
-        sessions(table, selection, counted)
+        groups(source, selection, bucket_seconds, breakdown),
+        sessions(source, selection, counted)
     )?;
     Ok(json!({
         "bucketMs": bucket_seconds * 1_000,
@@ -148,18 +183,24 @@ pub(crate) async fn read(
 }
 
 /// The selection's conversations by `column` and conversation, a group each.
-async fn sessions(table: &Table, selection: &Selection, column: &str) -> Result<RecordBatch> {
+async fn sessions(source: &Source, selection: &Selection, column: &str) -> Result<RecordBatch> {
+    let (table, filter) = match source {
+        Source::Events(table) => (table.as_ref(), selection.filter()?),
+        Source::Rollups { sessions, .. } => (sessions.table(), rollups::selected(selection)?),
+    };
     let scan = table
         .scan(ScanOptions {
             projection: Some(vec![
                 named(column, expr::col(column))?,
                 named("root_session_id", expr::col("root_session_id"))?,
             ]),
-            filter: Some(expression(selection.filter()?)?),
+            filter: Some(expression(filter)?),
             emit: Some(Emit::Aggregate(Aggregate {
                 aggregates: vec![],
                 groups: vec![column.to_owned(), "root_session_id".to_owned()],
                 max_groups: Some(MAX_GROUPS),
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
@@ -195,6 +236,65 @@ fn is_other(groups: &RecordBatch) -> Result<Vec<bool>> {
 }
 
 async fn groups(
+    source: &Source,
+    selection: &Selection,
+    bucket_seconds: u64,
+    breakdown: Breakdown,
+) -> Result<RecordBatch> {
+    match source {
+        Source::Events(table) => event_groups(table, selection, bucket_seconds, breakdown).await,
+        Source::Rollups { activity, .. } => {
+            rolled_up_groups(activity, selection, bucket_seconds, breakdown).await
+        }
+    }
+}
+
+/// The groups from the rollup's partial rows: their buckets widened to `bucket_seconds`, their
+/// counts and sums added up and the greatest of their longest durations.
+async fn rolled_up_groups(
+    rollup: &Rollup,
+    selection: &Selection,
+    bucket_seconds: u64,
+    breakdown: Breakdown,
+) -> Result<RecordBatch> {
+    let mut projection = vec![named("bucket", rollups::bucket_of(bucket_seconds))?];
+    let mut group_columns = vec!["bucket".to_owned()];
+    let keys = ["agent", "kind", "tool_failed"]
+        .into_iter()
+        .chain(breakdown.columns().into_iter().map(|(column, _)| column));
+    for key in keys {
+        projection.push(named(key, expr::col(key))?);
+        group_columns.push(key.to_owned());
+    }
+    let mut aggregates = Vec::new();
+    for state in ["rows", "llm_calls", "duration_ms", "timed"]
+        .into_iter()
+        .chain(USAGE)
+    {
+        projection.push(named(state, expr::col(state))?);
+        aggregates.push(sum(state, state));
+    }
+    projection.push(named("max_duration_ms", expr::col("max_duration_ms"))?);
+    aggregates.push(max("max_duration_ms", "max_duration_ms"));
+    let scan = rollup
+        .table()
+        .scan(ScanOptions {
+            projection: Some(projection),
+            filter: Some(expression(rollups::selected(selection)?)?),
+            emit: Some(Emit::Aggregate(Aggregate {
+                aggregates,
+                groups: group_columns,
+                max_groups: Some(MAX_GROUPS),
+                order_by: None,
+                limit: None,
+            })),
+            ..ScanOptions::default()
+        })
+        .await?;
+    rollups::without_partial_rows(&read_all(scan).await?)
+}
+
+async fn event_groups(
     table: &Table,
     selection: &Selection,
     bucket_seconds: u64,
@@ -240,6 +340,8 @@ async fn groups(
                 aggregates,
                 groups: group_columns,
                 max_groups: Some(MAX_GROUPS),
+                order_by: None,
+                limit: None,
             })),
             ..ScanOptions::default()
         })
