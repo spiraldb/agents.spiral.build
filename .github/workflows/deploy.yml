@@ -13,7 +13,12 @@ on:
     workflows: [CI]
     branches: [main]
     types: [completed]
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      replayer:
+        description: Release the replayer's service even if nothing it runs changed
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -88,12 +93,31 @@ jobs:
         id: preflight
         run: python3 deploy/gcp/release.py preflight >> "$GITHUB_OUTPUT"
       # The replayer's service releases on its own: a rerun after its release failed still
-      # releases it, though the app already runs the commit.
-      - name: Check whether the replayer's service already runs this commit
+      # releases it, though the app already runs the commit. A new revision pauses the replay, so
+      # it releases only a commit that changes what the replayer runs, unless a manual run asks.
+      - name: Check whether this commit changes what the replayer's service runs
         id: replayer
         env:
           GCP_CLOUD_RUN_SERVICE: ${{ vars.GCP_CLOUD_RUN_SERVICE }}-replayer
+          ALWAYS_RELEASE: ${{ inputs.replayer == true }}
+          # The backend image's inputs, without the modules only the app's routes and operator
+          # commands use: the replayer role (role.rs, with the config, db, engine, clients, events,
+          # subagents, platform and ingest it calls) reaches none of them. Any other file under
+          # them, a new module included, releases the replayer.
+          RELEASE_PATHS: >-
+            Cargo.toml Cargo.lock backend/Cargo.toml backend/migrations backend/src
+            deploy/container/backend.Dockerfile deploy/container/build-images.sh deploy/native-runtime.sh
+            :(exclude)backend/src/activity.rs :(exclude)backend/src/auth.rs
+            :(exclude)backend/src/calls.rs :(exclude)backend/src/control.rs
+            :(exclude)backend/src/conversations.rs :(exclude)backend/src/datasets.rs
+            :(exclude)backend/src/exposure.rs :(exclude)backend/src/fleet.rs
+            :(exclude)backend/src/new_projects.rs :(exclude)backend/src/otlp.rs
+            :(exclude)backend/src/outcomes.rs :(exclude)backend/src/prices.rs
+            :(exclude)backend/src/projects.rs :(exclude)backend/src/reads.rs
+            :(exclude)backend/src/rollups.rs :(exclude)backend/src/selection.rs
+            :(exclude)backend/src/setup.rs :(exclude)backend/src/slices.rs
         run: |
+          if [[ "$ALWAYS_RELEASE" == true ]]; then unset RELEASE_PATHS; fi
           if gcloud run services describe "$GCP_CLOUD_RUN_SERVICE" --project="$GCP_PROJECT" --region="$GCP_REGION" >/dev/null 2>&1; then
             python3 deploy/gcp/release.py preflight >> "$GITHUB_OUTPUT"
           else

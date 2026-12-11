@@ -123,4 +123,7 @@ It then releases `<GCP_CLOUD_RUN_SERVICE>-replayer` the same way, after its own 
 backend image alone,
 probing its `/api/readiness`. Once its old revision scales to zero and gives up the PostgreSQL
 lease, the new revision's replayer, which waited for it, takes over and pauses the replay: start
-it again from Admin › Load generator. Without that service, the app's service runs the replayer, as before the split.
+it again from Admin › Load generator. So the replayer's preflight also skips a commit that changes
+nothing the replayer runs since the commit its service serves: the backend image's inputs, without
+the modules only the app's routes and operator commands use (`RELEASE_PATHS` in the workflow). A
+manual run with `replayer` checked releases it regardless. Without that service, the app's service runs the replayer, as before the split.

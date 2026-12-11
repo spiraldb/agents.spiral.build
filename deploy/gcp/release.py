@@ -14,7 +14,8 @@ the service has, and probes what that service serves.
 
 Configuration comes from the environment: GCP_PROJECT, GCP_REGION, GCP_CLOUD_RUN_SERVICE,
 AGENT_TRACES_PUBLIC_ORIGIN, RELEASE_SHA, and for `release` WEB_IMAGE and BACKEND_IMAGE as
-digest-pinned references.
+digest-pinned references. RELEASE_PATHS, if set, holds the git pathspecs of what the service
+runs, separated by whitespace: `preflight` then skips a commit that changes none of them.
 """
 
 from __future__ import annotations
@@ -97,14 +98,28 @@ def is_ancestor(older: str, newer: str) -> bool:
     return subprocess.run(["git", "merge-base", "--is-ancestor", older, newer], capture_output=True).returncode == 0
 
 
+def changes_any(older: str, newer: str, paths: list[str]) -> bool:
+    """Whether a file the pathspecs `paths` match differs between two commits."""
+    result = subprocess.run(["git", "diff", "--quiet", older, newer, "--", *paths], capture_output=True, text=True)
+    if result.returncode not in (0, 1):
+        raise ReleaseError(f"git diff {older} {newer} failed: {result.stderr.strip()[-500:]}")
+    return result.returncode == 1
+
+
 def preflight() -> None:
     sha = env("RELEASE_SHA")
     serving_sha = revision_sha(serving_revision(describe()))
     if serving_sha == sha:
         print("deploy=false")
         return
-    if serving_sha and SHA.match(serving_sha) and not is_ancestor(serving_sha, sha):
+    is_labelled = bool(SHA.match(serving_sha))
+    if is_labelled and not is_ancestor(serving_sha, sha):
         raise ReleaseError(f"{sha} does not descend from the serving {serving_sha}; refusing to move backwards")
+    paths = os.environ.get("RELEASE_PATHS", "").split()
+    if paths and is_labelled and not changes_any(serving_sha, sha, paths):
+        print(f"{sha} changes nothing the service runs since the serving {serving_sha}", file=sys.stderr)
+        print("deploy=false")
+        return
     print("deploy=true")
 
 
