@@ -27,7 +27,7 @@ export function ConversationsPage() {
   const canSearch = useProjects().current?.isDemo ?? false;
   const order: Order = ORDERS.find((o) => o.id === params.get("order"))?.id ?? "recent";
   const offset = Math.max(0, Number(params.get("offset")) || 0);
-  const q = canSearch ? (params.get("q") ?? "") : "";
+  const q = canSearch ? (params.get("q") ?? "").trim() : "";
   const url = q ? undefined : conversationsUrl(selection.query, order, offset);
   const loaded = useLoad(url, () => loadConversations(url!), { keepPrevious: true });
   const found = useTraceSearch(selection.query, q);
@@ -73,7 +73,18 @@ export function ConversationsPage() {
           {found.status === "loading" && <p className="at-note">Searching the range's turns…</p>}
           {found.status === "ready" && (
             <div className={staleClass(found)}>
-              <TraceList traces={found.value} search={search} emptyText="No turn in this range matches. Pick a longer range, or search other words." />
+              {found.value.mode === "prompts" && <p className="at-note">This range has no indexed turns. Results match words in prompts only.</p>}
+              {found.value.mode === "words" && <p className="at-note">Semantic search is unavailable. Results match words only.</p>}
+              {found.value.mode === "semantic" && <p className="at-note">Word search is unavailable. Results match by meaning only.</p>}
+              <TraceList traces={found.value.traces} search={search} emptyText="No matches in this range." />
+              {found.value.traces.length === 0 && (
+                <div className="at-pager">
+                  <span>Try another search</span>
+                  {["fix", "tests", "review"].filter((word) => word !== q).map((word) => (
+                    <Button key={word} variant="ghost" size="sm" onClick={() => setParam("q", word)}>{word}</Button>
+                  ))}
+                </div>
+              )}
             </div>
           )}
         </>
@@ -114,7 +125,7 @@ export function ConversationsPage() {
 /** The turns in the selection that do what `q` asks; nothing is read without a search. */
 function useTraceSearch(query: URLSearchParams, q: string) {
   const url = q ? searchUrl(query, q) : undefined;
-  return useLoad(url, () => loadTraces(url!), { keepPrevious: true });
+  return useLoad(url, () => loadTraces(url!));
 }
 
 /** A search of the range's turns, run on Enter and cleared with the field. */

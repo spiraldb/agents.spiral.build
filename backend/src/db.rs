@@ -598,6 +598,12 @@ pub struct Lease {
 }
 
 impl Lease {
+    /// Check the advisory lock connection without a replayer heartbeat.
+    pub async fn check_connection(&self) -> Result<()> {
+        self.client.query_one("SELECT 1", &[]).await?;
+        Ok(())
+    }
+
     pub async fn check(&self) -> Result<()> {
         let revision = std::env::var("K_REVISION").ok();
         self.client

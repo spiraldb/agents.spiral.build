@@ -222,7 +222,7 @@ async fn shutdown_signal() {
 
 /// Serve the app's routes unless `AGENT_TRACES_APP` is off, and run the replayer role beside them
 /// unless `AGENT_TRACES_REPLAYER` is: in production each runs in a service of its own. The
-/// replayer's process indexes the demo's traces when `AGENT_TRACES_INDEXER` is on.
+/// dedicated replayer indexes demo turns unless `AGENT_TRACES_INDEXER` is off.
 pub async fn serve(config: Config) -> Result<()> {
     let store = Store::new(&config.database_url)?;
     store

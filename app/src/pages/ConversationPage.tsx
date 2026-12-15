@@ -61,19 +61,20 @@ export function ConversationPage() {
     >
       <LoadState loaded={loaded} what="the session" />
       {loaded.status === "loading" && <SessionSkeleton />}
-      {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} trace={trace.status === "ready" ? trace.value : undefined} readEarlier={readEarlier} />)}
+      {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} promptAt={Number(params.get("prompt")) || undefined} trace={trace.status === "ready" ? trace.value : undefined} readEarlier={readEarlier} />)}
       <ReadTime reads={[loaded]} />
     </Page>
   );
 }
 
-function ConversationBody({ conversation, view, onView, call, trace, readEarlier }: {
+function ConversationBody({ conversation, view, onView, call, trace, promptAt, readEarlier }: {
   conversation: Conversation;
   view: string;
   onView: (view: string) => void;
   call?: CallRef;
   /** The turn a search opened the session at. */
   trace?: Trace;
+  promptAt?: number;
   readEarlier?: () => void;
 }) {
   const sessions = useMemo(() => sessionsOf(conversation), [conversation]);
@@ -125,7 +126,7 @@ function ConversationBody({ conversation, view, onView, call, trace, readEarlier
           <Tabs.Trigger value="timeline">Timeline</Tabs.Trigger>
         </Tabs.List>
         <Tabs.Content value="transcript">
-          <Transcript session={top} sessions={byId} origin={origin} focusAt={trace?.startedAt} />
+          <Transcript session={top} sessions={byId} origin={origin} focusAt={trace?.startedAt ?? promptAt} />
         </Tabs.Content>
         <Tabs.Content value="timeline">
           <Timeline session={top} sessions={byId} origin={origin} end={end} call={call} />
@@ -148,7 +149,7 @@ function SimilarTraces({ trace }: { trace: Trace }) {
       </summary>
       <LoadState loaded={similar} what="similar turns" />
       {isOpen && similar.status === "loading" && <p className="at-note">Finding turns that do the same…</p>}
-      {similar.status === "ready" && <TraceList traces={similar.value} search="" emptyText="No other turn is near this one." />}
+      {similar.status === "ready" && <TraceList traces={similar.value.traces} search="" emptyText="No other turn is near this one." />}
     </details>
   );
 }

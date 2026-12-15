@@ -4,6 +4,7 @@ import { projectApi } from "./projects.ts";
 /** A trace: one top-level prompt of a session and the turn that answered it, subagents included. */
 export interface Trace {
   id: string;
+  promptOnly: boolean;
   sessionId: string;
   agent?: string;
   user?: string;
@@ -39,9 +40,10 @@ interface TraceJson {
   alike: number;
 }
 
-function traceOf(t: TraceJson): Trace {
+function traceOf(t: TraceJson, promptOnly = false): Trace {
   return {
     id: t.trace_id,
+    promptOnly,
     sessionId: t.root_session_id,
     agent: t.agent ?? undefined,
     user: t.user_id ?? undefined,
@@ -74,9 +76,11 @@ export function similarUrl(id: string): string {
   return projectApi(`/traces/${encodeURIComponent(id)}/similar`);
 }
 
-export async function loadTraces(url: string): Promise<Trace[]> {
-  const got = await api<{ traces: TraceJson[] }>(url);
-  return got.traces.map(traceOf);
+type SearchMode = "hybrid" | "semantic" | "words" | "prompts";
+
+export async function loadTraces(url: string) {
+  const { traces, mode = "hybrid" } = await api<{ traces: TraceJson[]; mode?: SearchMode }>(url);
+  return { mode, traces: traces.map((t) => traceOf(t, mode === "prompts")) };
 }
 
 export async function loadTrace(url: string): Promise<Trace> {

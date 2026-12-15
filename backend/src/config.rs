@@ -113,8 +113,9 @@ impl Config {
             })?;
         let run_replayer = optional("AGENT_TRACES_REPLAYER").as_deref().unwrap_or("on") == "on";
         let serve_app = optional("AGENT_TRACES_APP").as_deref().unwrap_or("on") == "on";
-        let run_indexer =
-            run_replayer && optional("AGENT_TRACES_INDEXER").as_deref().unwrap_or("off") == "on";
+        // Only a dedicated replayer starts the indexer by default.
+        let run_indexer = run_replayer
+            && optional("AGENT_TRACES_INDEXER").map_or(!serve_app, |value| value == "on");
         if !run_replayer && !serve_app {
             bail!(
                 "AGENT_TRACES_REPLAYER and AGENT_TRACES_APP are both off: the backend would do nothing"

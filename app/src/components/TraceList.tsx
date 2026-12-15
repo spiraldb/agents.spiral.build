@@ -9,7 +9,9 @@ import { agentName, ago, compact, harnessKey, repoName } from "../format.ts";
 
 /** Where a trace's session page is, scrolled to the prompt that starts it. */
 export function tracePath(t: Trace): string {
-  return projectPath(`/sessions/${encodeURIComponent(t.sessionId)}?since=${Math.floor(t.startedAt)}&trace=${encodeURIComponent(t.id)}`);
+  const at = Math.floor(t.startedAt);
+  const focus = t.promptOnly ? `prompt=${at}` : `trace=${encodeURIComponent(t.id)}`;
+  return projectPath(`/sessions/${encodeURIComponent(t.sessionId)}?since=${at}&${focus}`);
 }
 
 /** Traces, best first, each a link to its turn in its session. */
@@ -35,7 +37,7 @@ export function TraceList({ traces, search, emptyText }: {
               </span>
               {repoName(t.repo) && <span className="at-mono">{repoName(t.repo)}</span>}
               <span>{ago(t.endedAt, now)}</span>
-              <span>{compact(t.toolCalls)} tool calls{t.toolFailures > 0 && <span className="at-error-count">, {compact(t.toolFailures)} failed</span>}</span>
+              {!t.promptOnly && <span>{compact(t.toolCalls)} tool calls{t.toolFailures > 0 && <span className="at-error-count">, {compact(t.toolFailures)} failed</span>}</span>}
               {t.alike > 1 && <span title={`${compact(t.alike)} of the turns found ask the same`}>{compact(t.alike)} alike</span>}
               {t.byWords && <span>Has every word</span>}
             </span>

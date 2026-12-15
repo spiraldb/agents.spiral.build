@@ -8,15 +8,15 @@ use anyhow::{Context, Result, anyhow, bail};
 use arrow_array::ArrayRef;
 use arrow_array::builder::{FixedSizeListBuilder, Float32Builder};
 use arrow_schema::{DataType, Field};
+use futures::{StreamExt, TryStreamExt, stream};
 use reqwest_middleware::ClientWithMiddleware;
 use serde_json::{Value, json};
 
 const MODEL: &str = "gemini-embedding-001";
 /// The length the model's embeddings are cut to; it is trained so a prefix keeps their meaning.
 pub const DIMENSIONS: usize = 768;
-/// The most texts, and characters across them, one request embeds.
-const BATCH_TEXTS: usize = 64;
-const BATCH_CHARS: usize = 40_000;
+/// Each request carries one text. Limit parallel requests to the model.
+const MAX_REQUESTS: usize = 8;
 
 /// What a text is embedded as: the model places a question near the documents that answer it.
 #[derive(Clone, Copy)]
@@ -85,30 +85,22 @@ impl Embedder {
 
     /// `texts` as unit vectors to be searched, in order.
     pub async fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        let mut vectors = Vec::with_capacity(texts.len());
-        for batch in batches(texts) {
-            vectors.extend(self.embed(batch, Task::Document).await?);
-        }
-        Ok(vectors)
-    }
-
-    /// `query` as a unit vector to search documents with.
-    pub async fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
-        self.embed(&[query.to_owned()], Task::Query)
-            .await?
-            .pop()
-            .ok_or_else(|| anyhow!("Vertex AI returned no embedding"))
-    }
-
-    async fn embed(&self, texts: &[String], task: Task) -> Result<Vec<Vec<f32>>> {
-        let instances: Vec<Value> = texts
+        let requests: Vec<_> = texts
             .iter()
-            .map(|text| json!({ "content": text, "task_type": task.name() }))
+            .map(|text| self.embed(text, Task::Document))
             .collect();
-        let body = json!({
-            "instances": instances,
-            "parameters": { "outputDimensionality": DIMENSIONS, "autoTruncate": true },
-        });
+        stream::iter(requests)
+            .buffered(MAX_REQUESTS)
+            .try_collect()
+            .await
+    }
+
+    pub async fn embed_query(&self, query: &str) -> Result<Vec<f32>> {
+        self.embed(query, Task::Query).await
+    }
+
+    async fn embed(&self, text: &str, task: Task) -> Result<Vec<f32>> {
+        let body = request(text, task);
         let response = self
             .http
             .post(&self.url)
@@ -125,29 +117,21 @@ impl Embedder {
                 answer["error"]["message"]
             );
         }
-        let predictions = answer["predictions"]
+        let values = answer["predictions"][0]["embeddings"]["values"]
             .as_array()
-            .filter(|predictions| predictions.len() == texts.len())
-            .ok_or_else(|| anyhow!("Vertex AI returned no embedding for some texts"))?;
-        predictions
+            .context("Vertex AI returned no vector.")?;
+        if values.len() != DIMENSIONS {
+            bail!(
+                "Vertex AI returned an unexpected vector length of {}.",
+                values.len()
+            );
+        }
+        let vector = values
             .iter()
-            .map(|prediction| {
-                let values: Vec<f32> = prediction["embeddings"]["values"]
-                    .as_array()
-                    .ok_or_else(|| anyhow!("Vertex AI returned no embedding"))?
-                    .iter()
-                    .filter_map(Value::as_f64)
-                    .map(|value| value as f32)
-                    .collect();
-                if values.len() != DIMENSIONS {
-                    bail!(
-                        "Vertex AI returned {} dimensions, not {DIMENSIONS}",
-                        values.len()
-                    );
-                }
-                Ok(unit(values))
-            })
-            .collect()
+            .map(|v| v.as_f64().map(|n| n as f32))
+            .collect::<Option<Vec<_>>>()
+            .context("Vertex AI returned a nonnumeric vector.")?;
+        Ok(unit(vector))
     }
 
     async fn bearer(&self) -> Result<String> {
@@ -183,25 +167,10 @@ impl Embedder {
     }
 }
 
-/// `texts` in runs that one request embeds.
-fn batches(texts: &[String]) -> impl Iterator<Item = &[String]> {
-    let mut start = 0;
-    std::iter::from_fn(move || {
-        if start == texts.len() {
-            return None;
-        }
-        let mut end = start;
-        let mut chars = 0;
-        while end < texts.len()
-            && end - start < BATCH_TEXTS
-            && (end == start || chars + texts[end].len() <= BATCH_CHARS)
-        {
-            chars += texts[end].len();
-            end += 1;
-        }
-        let batch = &texts[start..end];
-        start = end;
-        Some(batch)
+fn request(text: &str, task: Task) -> Value {
+    json!({
+        "instances": [{ "content": text, "task_type": task.name() }],
+        "parameters": { "outputDimensionality": DIMENSIONS, "autoTruncate": true },
     })
 }
 
@@ -220,15 +189,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn batches_hold_at_most_their_texts_and_characters_but_always_one_text() {
-        let texts: Vec<String> = [30_000, 20_000, 50_000, 10, 10]
-            .iter()
-            .map(|&n| "x".repeat(n))
-            .collect();
-        let sizes: Vec<usize> = batches(&texts).map(<[String]>::len).collect();
-        assert_eq!(sizes, [1, 1, 1, 2]);
-        let many: Vec<String> = vec!["x".to_owned(); BATCH_TEXTS + 1];
-        let sizes: Vec<usize> = batches(&many).map(<[String]>::len).collect();
-        assert_eq!(sizes, [BATCH_TEXTS, 1]);
+    fn each_request_has_one_input_and_the_correct_task() {
+        for (task, name) in [
+            (Task::Document, "RETRIEVAL_DOCUMENT"),
+            (Task::Query, "RETRIEVAL_QUERY"),
+        ] {
+            assert_eq!(
+                request("test", task)["instances"],
+                json!([{"content":"test", "task_type":name}])
+            );
+        }
     }
 }

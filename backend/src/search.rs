@@ -11,6 +11,7 @@
 //! by meaning, in any range, that ask something else.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use arrow_array::cast::AsArray;
@@ -26,11 +27,14 @@ use spiral::expr::{self, Expr};
 use spiral::{BranchHead, Error, ScanOptions, Table, VectorSearchOptions};
 
 use crate::arrow_util::{column, i64_values, plain_batch, read_all, strings};
+use crate::events::PROMPT;
+use crate::log;
+use crate::platform::{LIVE, has_table};
 use crate::projects::ProjectScope;
 use crate::reads::{SCAN_LANES, expression, read_head, table_at};
 use crate::selection::{Selection, contains};
 use crate::server::{ApiError, AppState};
-use crate::traces::{TRACE_VECTOR_INDEX, TRACES};
+use crate::traces::{TRACE_VECTOR_INDEX, TRACES, newest};
 
 /// The nearest traces the Vector Index returns, and the newest the word search reads, before the
 /// two are ranked together and folded.
@@ -99,23 +103,77 @@ pub async fn search(
         .take(QUESTION_CHARS)
         .collect();
     let selection = Selection::from_query(&query, None)?;
-    let head = read_head(&state, &headers, &scope.id).await?;
-    let traces = table_at(&head, TRACES).await?;
+    let head = demo_head(&state, &headers, &scope).await?;
     let in_selection = selection
         .filter_from("ended_at", selection.from_ms)
         .map_err(ApiError::internal)?;
-    let by_meaning = async {
-        let vector = state.embedder.embed_query(&question).await?;
-        nearest(&head, vector, in_selection.clone()).await
-    };
-    let (by_meaning, by_words) = tokio::try_join!(
-        by_meaning,
-        newest_with_words(&traces, in_selection.clone(), &question)
-    )
-    .map_err(ApiError::internal)?;
+    let indexed = indexed(&head, &in_selection).await.unwrap_or_else(|error| {
+        log!("The trace lookup failed. Prompt search will run. {error:#}");
+        None
+    });
+    if let Some(traces) = indexed {
+        let semantic = nearest(
+            &head,
+            state.embedder.embed_query(&question),
+            in_selection.clone(),
+        );
+        let (meaning, words) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), semantic),
+            newest_with_words(&traces, in_selection, &question)
+        );
+        let meaning = meaning
+            .context("The vector search timed out.")
+            .and_then(|r| r);
+        return combine(meaning, words)
+            .map(Json)
+            .map_err(ApiError::internal);
+    }
+
+    // A new demo or a historical interval can lack traces.
+    let events = table_at(&head, LIVE).await?;
+    let prompts = prompt_matches(&events, &selection, &question)
+        .await
+        .map_err(ApiError::internal)?;
     Ok(Json(
-        json!({ "traces": folded(fused(by_meaning, by_words), RESULTS) }),
+        json!({ "mode": "prompts", "traces": folded(prompts, RESULTS) }),
     ))
+}
+
+async fn demo_head(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &ProjectScope,
+) -> Result<BranchHead, ApiError> {
+    if !scope.is_demo {
+        return Err(ApiError::new(404, "Not Found"));
+    }
+    read_head(state, headers, &scope.id).await
+}
+
+async fn indexed(head: &BranchHead, filter: &Expr) -> Result<Option<Table>> {
+    if !has_table(head, TRACES).await? {
+        return Ok(None);
+    }
+    let table = head.table(TRACES).await?;
+    Ok(newest(&table, "ended_at", Some(filter.clone()))
+        .await?
+        .map(|_| table))
+}
+
+fn combine(meaning: Result<Vec<Found>>, words: Result<Vec<Found>>) -> Result<Value> {
+    let (mode, ranked) = match (meaning, words) {
+        (Ok(semantic), Ok(literal)) => ("hybrid", fused(semantic, literal)),
+        (Err(_), Ok(literal)) => {
+            log!("The vector search failed. The response contains word matches only.");
+            ("words", literal)
+        }
+        (Ok(semantic), Err(_)) => {
+            log!("The word search failed. The response contains semantic matches only.");
+            ("semantic", semantic)
+        }
+        (Err(_), Err(error)) => return Err(error.context("Both search methods failed.")),
+    };
+    Ok(json!({ "mode": mode, "traces": folded(ranked, RESULTS) }))
 }
 
 /// `GET /traces/{id}`: the trace.
@@ -125,7 +183,7 @@ pub async fn trace(
     headers: HeaderMap,
     Path((_, trace_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let head = read_head(&state, &headers, &scope.id).await?;
+    let head = demo_head(&state, &headers, &scope).await?;
     let traces = table_at(&head, TRACES).await?;
     let mut found = found_in(&read_trace(&traces, &trace_id, &SHOWN).await?)
         .map_err(ApiError::internal)?
@@ -144,7 +202,7 @@ pub async fn similar(
     headers: HeaderMap,
     Path((_, trace_id)): Path<(String, String)>,
 ) -> Result<Json<Value>, ApiError> {
-    let head = read_head(&state, &headers, &scope.id).await?;
+    let head = demo_head(&state, &headers, &scope).await?;
     let traces = table_at(&head, TRACES).await?;
     let row = read_trace(&traces, &trace_id, &["prompt", "embedding"]).await?;
     if row.num_rows() == 0 {
@@ -152,24 +210,27 @@ pub async fn similar(
     }
     let (prompt, vector) = prompt_and_embedding(&row).map_err(ApiError::internal)?;
     let asks_else = expr::not_eq(expr::col("prompt"), expr::lit(prompt.as_str()));
-    let found = nearest(&head, vector, asks_else)
+    let found = nearest(&head, async { Ok(vector) }, asks_else)
         .await
         .map_err(ApiError::internal)?;
     Ok(Json(json!({ "traces": folded(found, SIMILAR) })))
 }
 
-/// The traces nearest `vector` among those `filter` keeps, nearest first; none where the Project
-/// has no Vector Index of its traces.
-async fn nearest(head: &BranchHead, vector: Vec<f32>, filter: Expr) -> Result<Vec<Found>> {
+/// Resolve the index before the first request to Vertex AI.
+async fn nearest(
+    head: &BranchHead,
+    vector: impl Future<Output = Result<Vec<f32>>>,
+    filter: Expr,
+) -> Result<Vec<Found>> {
     let index = match head.snapshot().vector_index(TRACE_VECTOR_INDEX).await {
         Ok(index) => index,
-        Err(Error::NotFound(_)) => return Ok(Vec::new()),
+        Err(Error::NotFound(_)) => return Err(anyhow!("The vector index is unavailable.")),
         Err(error) => return Err(error.into()),
     };
     let columns: Vec<String> = SHOWN.map(str::to_owned).to_vec();
     let neighbors = index
         .search(
-            vector.into_iter().map(f64::from).collect(),
+            vector.await?.into_iter().map(f64::from).collect(),
             VectorSearchOptions {
                 limit: CANDIDATES,
                 filter: Some(expression(filter)?),
@@ -189,21 +250,103 @@ async fn nearest(head: &BranchHead, vector: Vec<f32>, filter: Expr) -> Result<Ve
 /// The newest traces among those `filter` keeps whose document holds every word of `question`,
 /// whatever their case.
 async fn newest_with_words(traces: &Table, filter: Expr, question: &str) -> Result<Vec<Found>> {
-    let Some(has_words) = expr::and_collect(
+    let batch = matches_in(traces, &SHOWN, filter, "document", "ended_at", question).await?;
+    let mut found = found_in(&batch)?;
+    for trace in &mut found {
+        trace.by_words = true;
+    }
+    Ok(found)
+}
+
+/// Search top-level prompts directly if the selected interval lacks indexed turns.
+async fn prompt_matches(
+    events: &Table,
+    selection: &Selection,
+    question: &str,
+) -> Result<Vec<Found>> {
+    let filter = expr::and_collect([
+        selection.filter()?,
+        expr::eq(expr::col("kind"), expr::lit(PROMPT)),
+        expr::is_null(expr::col("parent_session_id")),
+        expr::is_not_null(expr::col("root_session_id")),
+    ])
+    .expect("the selection has a time range");
+    let columns = [
+        "root_session_id",
+        "observed_time",
+        "event_time",
+        "agent",
+        "user_id",
+        "repo",
+        "prompt_text",
+    ];
+    let batch = matches_in(
+        events,
+        &columns,
+        filter,
+        "prompt_text",
+        "observed_time",
+        question,
+    )
+    .await?;
+    prompts_in(&batch)
+}
+
+fn prompts_in(batch: &RecordBatch) -> Result<Vec<Found>> {
+    let text = |name: &str| strings(column(batch, name)?.as_ref());
+    let roots = text("root_session_id")?;
+    let prompts = text("prompt_text")?;
+    let agents = text("agent")?;
+    let users = text("user_id")?;
+    let repos = text("repo")?;
+    let observed = i64_values(column(batch, "observed_time")?.as_ref())?;
+    let happened = i64_values(column(batch, "event_time")?.as_ref())?;
+    Ok((0..batch.num_rows())
+        .filter_map(|i| {
+            let at = happened[i].or(observed[i])? / 1_000_000;
+            let optional = |a: &StringArray| a.is_valid(i).then(|| a.value(i).to_owned());
+            Some(Found {
+                trace_id: format!("{}@{at}", roots.value(i)),
+                root_session_id: roots.value(i).to_owned(),
+                agent: optional(&agents),
+                user_id: optional(&users),
+                repo: optional(&repos),
+                started_at: at,
+                ended_at: at,
+                prompt: prompts.value(i).to_owned(),
+                response: None,
+                tool_calls: 0,
+                tool_failures: 0,
+                by_words: true,
+                by_meaning: false,
+                alike: 1,
+            })
+        })
+        .collect())
+}
+
+async fn matches_in(
+    table: &Table,
+    columns: &[&str],
+    filter: Expr,
+    text: &str,
+    time: &str,
+    question: &str,
+) -> Result<RecordBatch> {
+    let has_words = expr::and_collect(
         words(question)
             .into_iter()
-            .map(|word| contains(expr::col("document"), word)),
-    ) else {
-        return Ok(Vec::new());
-    };
-    let scan = traces
+            .map(|word| contains(expr::col(text), word)),
+    )
+    .context("The query needs a word.")?;
+    let scan = table
         .scan(ScanOptions {
-            columns: Some(SHOWN.map(str::to_owned).to_vec()),
+            columns: Some(columns.iter().map(|c| (*c).to_owned()).collect()),
             filter: Some(expression(expr::and(filter, has_words))?),
             emit: Some(Emit::TopK(TopK {
                 k: CANDIDATES,
                 keys: vec![SortKey {
-                    column: "ended_at".to_owned(),
+                    column: time.to_owned(),
                     descending: Some(true),
                     nulls_first: None,
                 }],
@@ -212,11 +355,7 @@ async fn newest_with_words(traces: &Table, filter: Expr, question: &str) -> Resu
             ..ScanOptions::default()
         })
         .await?;
-    let mut found = found_in(&read_all(scan).await?)?;
-    for trace in &mut found {
-        trace.by_words = true;
-    }
-    Ok(found)
+    read_all(scan).await
 }
 
 /// The distinct words of `question`, the first `MOST_WORDS` of them.
@@ -385,6 +524,49 @@ mod tests {
             by_words: false,
             alike: 1,
         }
+    }
+
+    #[test]
+    fn a_failure_preserves_matches_from_the_other_method() {
+        let failure = || Err(anyhow!("unavailable"));
+        let hits = || Ok(vec![found("a", "fix tests")]);
+        for (mode, result) in [
+            ("words", combine(failure(), hits())),
+            ("semantic", combine(hits(), failure())),
+            ("hybrid", combine(hits(), hits())),
+        ] {
+            let response = result.unwrap();
+            assert_eq!(response["mode"], mode);
+            assert_eq!(response["traces"][0]["trace_id"], "a");
+        }
+        assert!(combine(failure(), failure()).is_err());
+    }
+
+    #[test]
+    fn a_prompt_uses_the_event_time_or_its_arrival_for_the_transcript() {
+        use arrow_array::{ArrayRef, TimestampNanosecondArray};
+        use std::sync::Arc;
+        let text = |value: &str| -> ArrayRef { Arc::new(StringArray::from(vec![value, value])) };
+        let batch = RecordBatch::try_from_iter([
+            ("root_session_id", text("root")),
+            ("prompt_text", text("fix tests")),
+            ("agent", text("codex")),
+            ("repo", text("demo")),
+            ("user_id", text("user")),
+            (
+                "observed_time",
+                Arc::new(TimestampNanosecondArray::from(vec![10_000_000, 20_000_000])) as ArrayRef,
+            ),
+            (
+                "event_time",
+                Arc::new(TimestampNanosecondArray::from(vec![Some(9_000_000), None])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let hits = prompts_in(&batch).unwrap();
+        assert_eq!((hits[0].started_at, hits[1].started_at), (9, 20));
+        assert_eq!(hits[0].root_session_id, "root");
+        assert_eq!(folded(hits, RESULTS)[0].alike, 2);
     }
 
     #[test]

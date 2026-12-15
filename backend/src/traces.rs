@@ -9,9 +9,8 @@
 //! - the next trace's arrival plus `GRACE`;
 //! - `QUIET` after a row of it arrived, when none of it arrived since.
 //!
-//! Arrival is `observed_time`, the table's own clock, so a stalled stream closes nothing early,
-//! and `GRACE` waits for the rows an agent exports after the signal. Rows of a trace that arrive
-//! after it closed are left out of it.
+//! The indexer uses `observed_time` until it reaches the last event.
+//! After a pause, it allows `REREAD_NS` for late writes before it closes the last turns.
 //!
 //! Rows are taken in the order they arrived, and each joins the trace whose prompt happened last
 //! before it. An open trace keeps what its row and document need rather than its rows, so the
@@ -580,19 +579,28 @@ pub async fn run(config: Arc<Config>, store: Store, mut stopping: watch::Receive
     let project = config.platform.project.clone();
     while !*stopping.borrow() {
         let served: Result<()> = async {
-            let Some(_lease) = store.lease("indexer", &project, &mut stopping).await? else {
+            let Some(lease) = store.lease("indexer", &project, &mut stopping).await? else {
                 return Ok(());
             };
             log!("indexer: holding the lease for {project}");
             let client = embedded_installation_client(&config.platform).await?;
-            let pool = PoolVectors::read(&main_head(&client, &project).await?).await?;
+            let head = main_head(&client, &project).await?;
+            if !has_table(&head, TRACES).await? || !has_table(&head, POOL_TRACES).await? {
+                log!("Demo search needs setup and embed-pool. Prompt search remains available.");
+                wait(&mut stopping, Duration::from_secs(300)).await;
+                return Ok(());
+            }
+            let pool = PoolVectors::read(&head).await?;
             log!("indexer: read {} embeddings of {POOL_TRACES}", pool.len());
             if pool.len() == 0 {
-                log!("indexer: played traces are left out until embed-pool fills {POOL_TRACES}");
+                log!("The demo pool has no vectors. The indexer will retry.");
+                wait(&mut stopping, EVERY).await;
+                return Ok(());
             }
             let embedder = Embedder::from_env()?;
             let mut indexer = Indexer::start(client, project.clone(), embedder, pool).await?;
             loop {
+                lease.check_connection().await?;
                 let Cycle {
                     written,
                     is_caught_up,
@@ -668,6 +676,18 @@ struct Written {
     left_out: usize,
 }
 
+fn read_start(latest: Option<i64>, wall: i64) -> i64 {
+    latest.unwrap_or(wall).min(wall) - LOOKBACK_NS
+}
+
+// Never advance past unread events. After a pause, allow time for late writes.
+fn cycle_end(read: i64, latest: i64, wall: i64) -> i64 {
+    if read < latest {
+        return latest.min(read + MOST_READ_NS);
+    }
+    (wall - REREAD_NS).min(latest + QUIET_NS).max(read)
+}
+
 impl Indexer {
     /// An indexer that reads from `LOOKBACK` ago, for the traces open then, and writes those that
     /// close after the newest in `traces`.
@@ -678,7 +698,12 @@ impl Indexer {
         pool: PoolVectors,
     ) -> Result<Self> {
         let head = main_head(&client, &project).await?;
-        let read_from = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) - LOOKBACK_NS;
+        let events = head.table(LIVE).await?;
+        let latest = newest(&events, "observed_time", None).await?;
+        let read_from = read_start(
+            latest,
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        );
         let traces = traces_table(&head).await?;
         let since = newest(&traces, "closed_at", None)
             .await?
@@ -691,7 +716,7 @@ impl Indexer {
             since,
             read_through: read_from,
             stored_through: read_from,
-            newest_arrival: read_from,
+            newest_arrival: latest.unwrap_or(read_from),
             held: Held::default(),
         })
     }
@@ -708,13 +733,17 @@ impl Indexer {
                 self.newest_arrival = newer;
             }
         }
-        if self.newest_arrival <= self.read_through {
+        let now = cycle_end(
+            self.read_through,
+            self.newest_arrival,
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
+        );
+        if now <= self.read_through {
             return Ok(Cycle {
                 written: Written::default(),
                 is_caught_up: true,
             });
         }
-        let now = self.newest_arrival.min(self.read_through + MOST_READ_NS);
         let mut closed = Vec::new();
         self.take_arrived(&events, now, &mut closed).await?;
         self.read_through = now;
@@ -735,7 +764,7 @@ impl Indexer {
         let written = self.write(&head, &traces, closing).await?;
         Ok(Cycle {
             written,
-            is_caught_up: now == self.newest_arrival,
+            is_caught_up: now >= self.newest_arrival,
         })
     }
 
@@ -1061,7 +1090,7 @@ impl<'a> RowColumns<'a> {
 }
 
 /// The newest value of the timestamp `name` in `table`, among the rows `filter` keeps.
-async fn newest(table: &Table, name: &str, filter: Option<Expr>) -> Result<Option<i64>> {
+pub(crate) async fn newest(table: &Table, name: &str, filter: Option<Expr>) -> Result<Option<i64>> {
     let scan = table
         .scan(ScanOptions {
             columns: Some(vec![name.to_owned()]),
@@ -1103,6 +1132,19 @@ mod tests {
     use super::*;
 
     const MIN: i64 = 60 * NS_PER_S;
+
+    #[test]
+    fn a_paused_demo_indexes_the_last_sample_and_closes_the_final_prompt() {
+        let latest = 600 * MIN;
+        let wall = latest + 7 * 60 * MIN;
+        assert!(read_start(Some(latest), wall) < latest - 15 * MIN);
+        assert_eq!(cycle_end(latest - 2 * MIN, latest, wall), latest - MIN);
+        assert_eq!(cycle_end(latest, latest, latest + MIN), latest);
+        let end = cycle_end(latest, latest, wall);
+        assert_eq!(end, latest + QUIET_NS);
+        assert_eq!(closed_traces(&[prompt(600, "last")], end).len(), 1);
+        assert_eq!(cycle_end(end, latest, wall + MIN), end);
+    }
 
     fn row(at_min: i64, kind: &str) -> Row {
         Row {

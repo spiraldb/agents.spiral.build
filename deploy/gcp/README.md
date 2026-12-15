@@ -76,6 +76,27 @@ Every step below is for an operator.
    the Application's registered callback exactly. The app's former hostname,
    `agent-traces.spiral.build`, keeps its domain mapping; `web` redirects it to the origin.
 
+## Demo search
+
+The Sessions page searches only the demo. If the selected range has no indexed turns, the app searches top-level prompts in `events`.
+If Vertex AI fails, the app can still search words in indexed turns.
+
+The dedicated replayer starts the indexer by default. The indexer waits for `traces` and a nonempty `pool_traces`.
+The app and the replayer use Vertex AI in `spiral-agent-traces` and `us-east4` by default.
+The variables `AGENT_TRACES_VERTEX_PROJECT` and `AGENT_TRACES_VERTEX_REGION` override these defaults.
+
+### Prepare semantic search
+
+1. Check that the runtime accounts and the operator can use `gemini-embedding-001` in the target project.
+2. Set `AGENT_TRACES_INDEXER=off` on the replayer before the first pool import.
+3. Run `target/release/agent-traces setup` with the operator environment from step 1 of the initial setup.
+4. For a local import, set `AGENT_TRACES_VERTEX_TOKEN` to a short-lived Google Cloud access token.
+5. Run `target/release/agent-traces embed-pool` with the same operator environment.
+6. Set `AGENT_TRACES_INDEXER=on` on the replayer after the import.
+7. Check the replayer logs for the number of indexed turns.
+8. In the demo, search for a known prompt in Sessions.
+9. After a pool change, repeat the import before the next replayer restart.
+
 ## Enable releases from GitHub
 
 Create a `gcp` environment in the repository, restricted to `main`, with these variables:
