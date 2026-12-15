@@ -34,6 +34,7 @@ use flate2::read::GzDecoder;
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsServiceRequest, ExportLogsServiceResponse,
 };
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use parking_lot::Mutex;
 use prost::Message as _;
 use rand::RngCore as _;
@@ -360,13 +361,46 @@ pub async fn logs(
     };
     let received_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
     let rows = otlp::rows(&request, received_ns).map_err(ApiError::internal)?;
+    store(&state, &tenant, encoding, rows).await
+}
+
+/// `POST /v1/traces`: an OTLP/HTTP traces export. Claude Code's turn spans are stored like a logs
+/// export's records, which close each turn's trace (see `otlp::span_rows`); other spans are
+/// dropped.
+pub async fn spans(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let encoding = Encoding::of(&headers)?;
+    let tenant = state.tenants.keyed(&state.store, &headers).await?;
+    let bytes = decoded(&headers, &body)?;
+    let request = match encoding {
+        Encoding::Protobuf => ExportTraceServiceRequest::decode(&bytes[..])
+            .map_err(|_| ApiError::new(400, "The body is not an OTLP traces export."))?,
+        Encoding::Json => serde_json::from_slice(&bytes)
+            .map_err(|_| ApiError::new(400, "The body is not an OTLP traces export."))?,
+    };
+    let received_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let rows = otlp::span_rows(&request, received_ns).map_err(ApiError::internal)?;
+    store(&state, &tenant, encoding, rows).await
+}
+
+/// Store an export's `rows` in `tenant`'s Project, and answer once the batch that holds them is
+/// stored.
+async fn store(
+    state: &AppState,
+    tenant: &Tenant,
+    encoding: Encoding,
+    rows: RecordBatch,
+) -> Result<Response, ApiError> {
     if rows.num_rows() == 0 {
         return Ok(encoding.accepted());
     }
     let (stored, is_stored) = oneshot::channel();
     state
         .tenants
-        .writer(&state, &tenant)
+        .writer(state, tenant)
         .try_send(Export { rows, stored })
         .map_err(|_| ApiError::new(503, "Too many exports are waiting; send them again."))?;
     if is_stored.await != Ok(true) {
@@ -378,8 +412,8 @@ pub async fn logs(
     Ok(encoding.accepted())
 }
 
-/// `POST /v1/metrics` and `POST /v1/traces`: accepted from a keyed exporter and dropped, so an
-/// agent that exports every signal does not log failures; the pages read events only.
+/// `POST /v1/metrics`: accepted from a keyed exporter and dropped, so an agent that exports every
+/// signal does not log failures; the pages read events only.
 pub async fn dropped(
     State(state): State<AppState>,
     headers: HeaderMap,

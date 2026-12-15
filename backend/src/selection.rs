@@ -174,6 +174,19 @@ fn in_range(time: &str, from_ms: i64, to_ms: i64) -> Result<Expr> {
     ))
 }
 
+/// Whether `string` matches the regular expression `pattern` anywhere.
+pub fn matches(string: Expr, pattern: &str) -> Expr {
+    expr::call(
+        "spql.str.contains",
+        vec![string, expr::lit(pattern), expr::lit(true)],
+    )
+}
+
+/// Whether `string` contains `needle`, ignoring case.
+pub fn contains(string: Expr, needle: &str) -> Expr {
+    matches(string, &format!("(?i){}", regex::escape(needle)))
+}
+
 /// A row's own usage in `column`: the replay's `session` rows repeat their session's totals, so
 /// they count none.
 pub fn usage(column: &str) -> Expr {

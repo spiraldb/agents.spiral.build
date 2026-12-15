@@ -97,7 +97,7 @@ impl ReplayerRole {
             let served = async {
                 let Some(lease) = self
                     .store
-                    .lease(&self.config.platform.project, &mut stopping)
+                    .lease("replayer", &self.config.platform.project, &mut stopping)
                     .await?
                 else {
                     return Ok(());

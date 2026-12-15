@@ -20,13 +20,16 @@ type Item =
  * them as compact rows, and its subagents' runs collapsed where they ran. A subagent's run sits
  * under the `Task` call that started it when the rows link them, else where it began.
  */
-export function Transcript({ session, sessions, origin }: {
+export function Transcript({ session, sessions, origin, focusAt }: {
   session: ConversationSession;
   sessions: SessionsById;
   /** When the conversation began, which every row's time counts from. */
   origin: number;
+  /** When the prompt the reader came for was written, which the transcript marks and scrolls to. */
+  focusAt?: number;
 }) {
   const items = itemsOf(session, sessions);
+  const focused = focusAt === undefined ? undefined : promptAt(session, focusAt);
   if (items.length === 0) return <p className="at-note">No prompts, answers or tool calls in this session's events.</p>;
   // Consecutive tool calls read as one group.
   const groups: Item[][] = [];
@@ -47,7 +50,7 @@ export function Transcript({ session, sessions, origin }: {
           );
         }
         if (first.kind === "run") return <SubagentRun key={`r${first.session.id}`} session={first.session} sessions={sessions} origin={origin} />;
-        return <Message key={`m${first.event.sessionId}/${first.event.seq}`} event={first.event} origin={origin} />;
+        return <Message key={`m${first.event.sessionId}/${first.event.seq}`} event={first.event} origin={origin} isFocused={first.event === focused} />;
       })}
     </div>
   );
@@ -81,14 +84,28 @@ function order(item: Item): number {
   return item.event.kind === "prompt" ? 0 : 2;
 }
 
-function Message({ event: e, origin }: { event: ConversationEvent; origin: number }) {
+/** How far a prompt's time may be from the time a link names for it: the two are read from
+ * different columns, rounded apart. */
+const FOCUS_SLACK_MS = 2_000;
+
+/** The session's prompt written nearest `at`, if one is near enough to be the one meant. */
+function promptAt(session: ConversationSession, at: number): ConversationEvent | undefined {
+  let nearest: ConversationEvent | undefined;
+  for (const e of session.events) {
+    if (e.kind !== "prompt" || Math.abs(timeOf(e) - at) > FOCUS_SLACK_MS) continue;
+    if (!nearest || Math.abs(timeOf(e) - at) < Math.abs(timeOf(nearest) - at)) nearest = e;
+  }
+  return nearest;
+}
+
+function Message({ event: e, origin, isFocused }: { event: ConversationEvent; origin: number; isFocused: boolean }) {
   const marker = markerText(e);
   const isUser = e.kind === "prompt" || e.kind === "queued_prompt";
   const author: ReactNode = marker ? marker.label.replace(/^./, (c) => c.toUpperCase()) : isUser ? "Developer" : agentName(e.agent);
   const tokens = usageOf(e);
   const meta = !isUser && !marker ? [modelName(e.model), tokens > 0 ? `${compact(tokens)} tokens` : undefined].filter(Boolean).join(" · ") : undefined;
   return (
-    <MessageBlock author={author} at={offset(timeOf(e) - origin)} meta={meta || undefined} isUser={isUser}>
+    <MessageBlock author={author} at={offset(timeOf(e) - origin)} meta={meta || undefined} isUser={isUser} isFocused={isFocused}>
       <RichText text={marker?.text ?? e.prompt ?? e.response ?? ""} />
     </MessageBlock>
   );

@@ -90,6 +90,8 @@ pub struct Config {
     pub migrations: Migrations,
     pub bind: String,
     pub run_replayer: bool,
+    /// Whether the replayer's process also indexes the demo's traces (see `traces`).
+    pub run_indexer: bool,
     /// Whether to serve the app's routes; a backend that only replays serves its readiness alone.
     pub serve_app: bool,
     /// Where the replayer's sessions export their OTLP logs, as connected agents do: the app's own
@@ -111,6 +113,9 @@ impl Config {
             })?;
         let run_replayer = optional("AGENT_TRACES_REPLAYER").as_deref().unwrap_or("on") == "on";
         let serve_app = optional("AGENT_TRACES_APP").as_deref().unwrap_or("on") == "on";
+        // Only a dedicated replayer starts the indexer by default.
+        let run_indexer = run_replayer
+            && optional("AGENT_TRACES_INDEXER").map_or(!serve_app, |value| value == "on");
         if !run_replayer && !serve_app {
             bail!(
                 "AGENT_TRACES_REPLAYER and AGENT_TRACES_APP are both off: the backend would do nothing"
@@ -141,6 +146,7 @@ impl Config {
             migrations,
             bind: optional("AGENT_TRACES_BIND").unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
             run_replayer,
+            run_indexer,
             serve_app,
             platform,
         })

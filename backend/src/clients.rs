@@ -6,7 +6,10 @@
 //!   once a tool returns, with its input and the sizes of its input and result but not the result.
 //!   A subagent's events carry the parent's `session.id` and the subagent's `agent_id`. It exports
 //!   every 5 s, its `OTEL_LOGS_EXPORT_INTERVAL` default.
-//! - Codex, with `log_user_prompt`, exports `codex.user_prompt`, `codex.agent_response`, a
+//!   A prompt the user queues while a turn runs (`delivery.mode` `mid_turn`) keeps the turn's
+//!   `prompt.id`.
+//! - Codex, with `log_user_prompt` and `log_agent_responses`, exports `codex.user_prompt`, a
+//!   `codex.agent_response` with the `turn.id` for each turn's final answer, its last reply, a
 //!   `codex.sse_event` for each completed response with its usage, and `codex.tool_result` with
 //!   the call's arguments and the start of its output, keyed by `conversation.id`. Its
 //!   OpenTelemetry batch processor exports every second.
@@ -378,12 +381,17 @@ pub fn exports_of(mut process: Process) -> Option<SessionExports> {
         records: Vec::new(),
         sequence: 0,
         prompt_id: None,
+        turn_id: None,
+        last_replies: HashMap::new(),
         model: None,
     };
     let mut calls: HashMap<&str, &Event> = HashMap::new();
     for event in &process.events {
         builder.add(event, &mut calls);
     }
+    builder.end_turns();
+    // A turn's final answer goes out once the turn ended, behind records that came after it.
+    builder.records.sort_by_key(|record| record.at);
     let every = agent.every_ns();
     let mut exports: Vec<Export> = Vec::new();
     for record in builder.records {
@@ -435,6 +443,11 @@ struct Builder<'a> {
     sequence: i64,
     /// Claude Code's `prompt.id` of the latest user prompt, which its later events repeat.
     prompt_id: Option<String>,
+    /// Codex's `turn.id` of the top-level session's running turn.
+    turn_id: Option<String>,
+    /// Each Codex session's latest reply in its running turn: the turn's final answer once it
+    /// ends.
+    last_replies: HashMap<&'a str, &'a Event>,
     /// The model of the latest response, which Codex names on every event.
     model: Option<String>,
 }
@@ -456,6 +469,11 @@ impl<'a> Builder<'a> {
         }
         match event.kind.as_str() {
             PROMPT | QUEUED_PROMPT if self.subagent(event).is_none() => self.prompt(event),
+            RESPONSE if self.agent == Agent::Codex => {
+                if event.response.is_some() {
+                    self.last_replies.insert(&event.session_id, event);
+                }
+            }
             RESPONSE => self.response(event),
             TOOL_CALL => {
                 if let Some(id) = event.tool_call_id.as_deref() {
@@ -481,49 +499,81 @@ impl<'a> Builder<'a> {
         let mut attributes = vec![pair("prompt_length", int(event.prompt_chars as i64))];
         match self.agent {
             Agent::ClaudeCode => {
-                self.prompt_id = Some(Uuid::new_v4().to_string());
+                let queued = event.kind == QUEUED_PROMPT;
+                if !queued || self.prompt_id.is_none() {
+                    self.prompt_id = Some(Uuid::new_v4().to_string());
+                }
                 attributes.extend(content("prompt", prompt));
-                if event.kind == QUEUED_PROMPT {
+                if queued {
                     attributes.push(pair("delivery.mode", text("mid_turn")));
                 }
             }
-            Agent::Codex => attributes.push(pair("prompt", text(&prompt.text))),
+            Agent::Codex => {
+                self.end_turn(&self.root.clone());
+                self.turn_id = Some(Uuid::new_v4().to_string());
+                attributes.push(pair("prompt", text(&prompt.text)));
+            }
         }
         self.push(event, "user_prompt", attributes);
     }
 
+    /// Codex's final answer of session `session_id`'s running turn, its last reply.
+    fn end_turn(&mut self, session_id: &str) {
+        let Some(reply) = self.last_replies.remove(session_id) else {
+            return;
+        };
+        let turn_id = match self.subagent(reply) {
+            None => self.turn_id.clone(),
+            Some(_) => None,
+        }
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+        self.final_answer(reply, &turn_id);
+    }
+
+    /// Every session's running turn ends with the replay.
+    fn end_turns(&mut self) {
+        let mut sessions: Vec<&str> = self.last_replies.keys().copied().collect();
+        sessions.sort_unstable();
+        for session in sessions {
+            self.end_turn(session);
+        }
+    }
+
+    /// Claude Code's `assistant_response`; Codex sends only a turn's final answer
+    /// (`final_answer`).
     fn response(&mut self, event: &Event) {
         let Some(response) = &event.response else {
             return;
         };
-        let length = pair("response_length", int(event.response_chars as i64));
-        match self.agent {
-            Agent::ClaudeCode => {
-                let mut attributes = vec![length];
-                attributes.extend(content("response", response));
-                attributes.extend(
-                    event
-                        .model
-                        .as_deref()
-                        .map(|model| pair("model", text(model))),
-                );
-                self.push(event, "assistant_response", attributes);
-            }
-            Agent::Codex => {
-                let kind = if self.subagent(event).is_some() {
-                    "subagent"
-                } else {
-                    "main"
-                };
-                let attributes = vec![
-                    pair("agent.type", text(kind)),
-                    pair("response", text(&response.text)),
-                    length,
-                    pair("response_truncated", boolean(response.cut_from.is_some())),
-                ];
-                self.push(event, "agent_response", attributes);
-            }
-        }
+        let mut attributes = vec![pair("response_length", int(event.response_chars as i64))];
+        attributes.extend(content("response", response));
+        attributes.extend(
+            event
+                .model
+                .as_deref()
+                .map(|model| pair("model", text(model))),
+        );
+        self.push(event, "assistant_response", attributes);
+    }
+
+    /// Codex's `agent_response` for `event`, the final answer of turn `turn_id`.
+    fn final_answer(&mut self, event: &Event, turn_id: &str) {
+        let Some(response) = &event.response else {
+            return;
+        };
+        let kind = if self.subagent(event).is_some() {
+            "subagent"
+        } else {
+            "main"
+        };
+        let attributes = vec![
+            pair("agent.type", text(kind)),
+            pair("turn.id", text(turn_id)),
+            pair("response", text(&response.text)),
+            pair("response_length", int(event.response_chars as i64)),
+            pair("response_truncated", boolean(response.cut_from.is_some())),
+        ];
+        self.push(event, "agent_response", attributes);
     }
 
     /// A model request's usage, as the agent reports a completed request.
@@ -922,6 +972,62 @@ mod tests {
         assert_eq!(texts(&batches[0], "agent"), [Some("codex".to_owned())]);
         let tokens = i64_values(column(&batches[1], "input_tokens").unwrap().as_ref()).unwrap();
         assert_eq!(tokens, [Some(100)]);
+    }
+
+    #[test]
+    fn a_queued_prompt_keeps_its_turn_and_codex_sends_each_turns_last_reply() {
+        let events = || {
+            let prompt = |at, kind| Event {
+                prompt: uncut("go"),
+                prompt_chars: 2,
+                ..event(at, "s", kind)
+            };
+            let reply = |at, text: &str| Event {
+                response: uncut(text),
+                response_chars: text.len(),
+                ..event(at, "s", RESPONSE)
+            };
+            vec![
+                prompt(0, PROMPT),
+                reply(S, "looking"),
+                reply(2 * S, "done"),
+                prompt(3 * S, QUEUED_PROMPT),
+                prompt(4 * S, PROMPT),
+                reply(5 * S, "again"),
+            ]
+        };
+        let play = |agent| {
+            let process = Process {
+                agent: Some(agent),
+                last_row_ns: 6 * S,
+                events: events(),
+                ..Process::default()
+            };
+            stored(exports_of(process).unwrap(), 1_000 * S)
+        };
+        // Each stored row's `prompt_id` and `column`, where its `kind` is `kind`.
+        let of_kind = |batches: &[RecordBatch], kind: &str, column: &str| {
+            batches
+                .iter()
+                .flat_map(|b| {
+                    let ids = texts(b, "prompt_id");
+                    let values = texts(b, column);
+                    let kinds = texts(b, "kind");
+                    (0..b.num_rows())
+                        .filter(|&i| kinds[i].as_deref() == Some(kind))
+                        .map(|i| (ids[i].clone(), values[i].clone()))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        let prompts = of_kind(&play(Agent::ClaudeCode), PROMPT, "prompt_text");
+        assert_eq!(prompts.len(), 3);
+        assert_eq!(prompts[0].0, prompts[1].0);
+        assert_ne!(prompts[1].0, prompts[2].0);
+        let replies = of_kind(&play(Agent::Codex), RESPONSE, "response_text");
+        let texts: Vec<Option<&str>> = replies.iter().map(|(_, text)| text.as_deref()).collect();
+        assert_eq!(texts, [Some("done"), Some("again")]);
+        assert!(replies[0].0.is_some() && replies[0].0 != replies[1].0);
     }
 
     #[test]

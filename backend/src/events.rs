@@ -64,6 +64,8 @@ pub const API_REQUEST: &str = "api_request";
 pub const API_ERROR: &str = "api_error";
 /// The session as a whole, which carries its outcome once it ended.
 pub const SESSION: &str = "session";
+/// Claude Code's span over one prompt's turn, which arrives once the turn ended (see `traces`).
+pub const INTERACTION: &str = "interaction";
 /// Harness bookkeeping: attachments, progress, streamed output.
 pub const OTHER: &str = "other";
 

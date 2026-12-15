@@ -7,6 +7,10 @@
 //! that only stream a response's progress (Codex's `sse_event`s before `response.completed`)
 //! carry nothing a reader shows and are left out.
 //!
+//! Of the spans agents export, only Claude Code's `claude_code.interaction` is kept: it wraps one
+//! prompt's turn and arrives once the turn ended, so its row, of kind `interaction`, closes the
+//! turn's trace (see `traces`).
+//!
 //! A tool call's input arrives as JSON text in a string attribute. What the pages group tool calls
 //! by is read out of it here, into narrow columns: the file a tool named, a shell tool's command
 //! and the program it starts, and an MCP call's server and tool. Classifying them (sensitive
@@ -22,6 +26,7 @@ use arrow_array::{
     TimestampNanosecondArray,
 };
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value as Any;
 use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
 use opentelemetry_proto::tonic::logs::v1::LogRecord;
@@ -30,11 +35,14 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::events::{
-    API_ERROR, API_REQUEST, COMPACTION, OTHER, PROMPT, RESPONSE, TOOL_RESULT, agent_id, schema,
+    API_ERROR, API_REQUEST, COMPACTION, INTERACTION, OTHER, PROMPT, RESPONSE, TOOL_RESULT,
+    agent_id, schema,
 };
 
 /// The prefixes agents put before an event's name.
 const NAME_PREFIXES: [&str; 3] = ["claude_code.", "codex.", "gemini_cli."];
+/// Claude Code's span over one prompt's turn.
+const INTERACTION_SPAN: &str = "claude_code.interaction";
 /// What agents send in place of text they keep back.
 const REDACTED: &str = "[REDACTED]";
 
@@ -149,6 +157,53 @@ pub fn rows(request: &ExportLogsServiceRequest, received_ns: i64) -> Result<Reco
                     rows.push(row);
                 }
             }
+        }
+    }
+    columns(&rows, received_ns)
+}
+
+/// Claude Code's turn spans in `request`, received at `received_ns`, as `interaction` rows; other
+/// spans are left out. A row happens when its turn ended. Its duration stays in `attributes`, so
+/// that the turn counts no time apart from the calls it made.
+pub fn span_rows(request: &ExportTraceServiceRequest, received_ns: i64) -> Result<RecordBatch> {
+    let mut rows = Vec::new();
+    for resource_spans in &request.resource_spans {
+        let resource = resource_spans
+            .resource
+            .as_ref()
+            .map_or(&[][..], |resource| &resource.attributes[..]);
+        let spans = resource_spans
+            .scope_spans
+            .iter()
+            .flat_map(|scope| &scope.spans)
+            .filter(|span| span.name == INTERACTION_SPAN);
+        for span in spans {
+            let attributes = Attributes {
+                record: by_key(&span.attributes),
+                resource: by_key(resource),
+            };
+            let mut row = Row {
+                kind: INTERACTION,
+                event_name: Some(span.name.clone()),
+                agent: attributes
+                    .text(&["service.name"])
+                    .as_deref()
+                    .and_then(agent_id),
+                agent_version: attributes.text(&["app.version", "service.version"]),
+                sequence: attributes.int(&["interaction.sequence"]),
+                event_id: Some(Uuid::new_v4().to_string()),
+                trace_id: hex(&span.trace_id),
+                span_id: hex(&span.span_id),
+                event_time: nanos(span.end_time_unix_nano),
+                user_id: attributes.text(&["user.id", "user.account_uuid"]),
+                organization_id: attributes.text(&["organization.id"]),
+                terminal: attributes.text(&["terminal.type"]),
+                attributes: json_object(&span.attributes, None),
+                resource: json_object(resource, None),
+                ..Row::default()
+            };
+            sessions(&mut row, &attributes);
+            rows.push(row);
         }
     }
     columns(&rows, received_ns)
@@ -717,6 +772,37 @@ mod tests {
         let cache_write =
             i64_values(column(&rows, "cache_write_tokens").unwrap().as_ref()).unwrap();
         assert_eq!((input[2], cache_write[2]), (Some(10), Some(40)));
+    }
+
+    #[test]
+    fn claude_codes_turn_span_ends_its_turn_and_other_spans_are_dropped() {
+        let request: ExportTraceServiceRequest = serde_json::from_str(
+            r#"{"resourceSpans": [{
+              "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+              "scopeSpans": [{"spans": [
+                {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b174",
+                 "name": "claude_code.interaction",
+                 "startTimeUnixNano": "1796000000000000000", "endTimeUnixNano": "1796000060000000000",
+                 "attributes": [
+                   {"key": "session.id", "value": {"stringValue": "s1"}},
+                   {"key": "interaction.sequence", "value": {"intValue": "2"}},
+                   {"key": "interaction.duration_ms", "value": {"intValue": "60000"}}]},
+                {"traceId": "5b8efff798038103d269b633813fc60c", "spanId": "eee19b7ec3c1b175",
+                 "name": "claude_code.llm_request",
+                 "attributes": [{"key": "session.id", "value": {"stringValue": "s1"}}]}
+              ]}]}]}"#,
+        )
+        .unwrap();
+        let rows = span_rows(&request, 42).unwrap();
+        assert_eq!(rows.num_rows(), 1);
+        assert_eq!(text_of(&rows, "kind", 0).as_deref(), Some(INTERACTION));
+        assert_eq!(text_of(&rows, "root_session_id", 0).as_deref(), Some("s1"));
+        assert_eq!(text_of(&rows, "parent_session_id", 0), None);
+        let ended = i64_values(column(&rows, "event_time").unwrap().as_ref()).unwrap();
+        assert_eq!(ended, [Some(1_796_000_060_000_000_000)]);
+        let duration = i64_values(column(&rows, "duration_ms").unwrap().as_ref()).unwrap();
+        assert_eq!(duration, [None]);
     }
 
     #[test]

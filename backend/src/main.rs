@@ -18,6 +18,7 @@ mod control;
 mod conversations;
 mod datasets;
 mod db;
+mod embedder;
 mod engine;
 mod events;
 mod exposure;
@@ -27,16 +28,19 @@ mod new_projects;
 mod otlp;
 mod outcomes;
 mod platform;
+mod pool_traces;
 mod prices;
 mod projects;
 mod reads;
 mod role;
 mod rollups;
+mod search;
 mod selection;
 mod server;
 mod setup;
 mod slices;
 mod subagents;
+mod traces;
 
 use std::process::ExitCode;
 
@@ -44,6 +48,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use crate::config::{Config, Platform};
+use crate::embedder::Embedder;
 use crate::platform::{bearer_client, installation_client};
 
 /// Print a line with the local time, as the replayer's log reads.
@@ -84,6 +89,9 @@ enum Command {
         #[arg(long, default_value_t = setup::MAINTAIN_EVERY)]
         maintain_every: u32,
     },
+    /// Embed each trace of the replay pool that `pool_traces` lacks, for the indexer to give the
+    /// replay's copies of it. Run it again after `build_pool.py` rebuilds the pool.
+    EmbedPool,
 }
 
 /// The client operator commands act through: the setup token's holder when it is set, else the
@@ -122,6 +130,12 @@ async fn run(cli: Cli) -> Result<ExitCode> {
                 maintain_every,
             };
             setup::ensure_live(&client, &platform, reset, &intervals).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::EmbedPool => {
+            let platform = Platform::from_env()?;
+            let client = operator_client(&platform).await?;
+            pool_traces::embed_pool(&client, &platform.project, &Embedder::from_env()?).await?;
             Ok(ExitCode::SUCCESS)
         }
     }

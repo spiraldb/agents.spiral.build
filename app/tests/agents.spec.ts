@@ -153,3 +153,73 @@ test("The 30-day timeline keeps labels apart as the window changes size", async 
     })).toBe(true);
   }
 });
+
+const turn = {
+  trace_id: "turn", root_session_id: "one", agent: "codex", user_id: null, repo: "demo",
+  started_at: lastExport, ended_at: lastExport + 1000, prompt: "Fix a flaky test", response: "Done",
+  tool_calls: 1, tool_failures: 0, by_meaning: true, by_words: false, alike: 1,
+};
+
+test("Search keeps the paused demo range and links to the turn", async ({ page }) => {
+  await page.route("**/api/projects/demo/traces?*", (route) => route.fulfill({ json: { mode: "hybrid", traces: [turn] } }));
+  await page.goto(sample + "?repo=demo");
+  const field = page.getByRole("searchbox", { name: "Search turns by meaning or words" });
+  await field.fill(" unstable tests ");
+  const request = page.waitForRequest("**/api/projects/demo/traces?*");
+  await field.press("Enter");
+  const query = new URL((await request).url()).searchParams;
+  expect(query.get("q")).toBe("unstable tests");
+  expect(query.get("repo")).toBe("demo");
+  expect(Number(query.get("from_ms"))).toBeLessThanOrEqual(lastExport);
+  expect(Number(query.get("to_ms"))).toBeGreaterThan(lastExport);
+  await expect(page.getByRole("link", { name: /Fix a flaky test/ })).toHaveAttribute("href", sample + "/one?since=" + lastExport + "&trace=turn");
+  await field.fill("");
+  await expect(page.getByLabel("Order", { exact: true })).toBeVisible();
+  await expect(page).not.toHaveURL(/[?&]q=/);
+});
+
+test("Prompt search opens the right message without a trace lookup", async ({ page }) => {
+  let traceReads = 0;
+  await page.route("**/api/projects/demo/traces/**", (route) => {
+    traceReads++;
+    return route.fulfill({ status: 404 });
+  });
+  await page.route("**/api/projects/demo/traces?*", (route) => route.fulfill({ json: {
+    mode: "prompts", traces: [{ ...turn, response: null, by_meaning: false, by_words: true }],
+  } }));
+  await page.route("**/conversations/one?*", (route) => route.fulfill({ json: {
+    rows: {
+      session_id: ["one", "one"], kind: ["prompt", "prompt"], prompt_text: ["First turn", turn.prompt],
+      event_time: [lastExport - 5000, lastExport], observed_time: [lastExport - 5000, lastExport],
+    }, outcome: null,
+  } }));
+  await page.goto(sample + "?q=fix");
+  await expect(page.getByText(/Results match words in prompts only/)).toBeVisible();
+  const result = page.getByRole("link", { name: /Fix a flaky test/ });
+  await expect(result).not.toContainText("tool calls");
+  await result.click();
+  await expect(page.locator("article.is-focused")).toContainText(turn.prompt);
+  expect(traceReads).toBe(0);
+});
+
+test("Word search explains the fallback and offers a new query", async ({ page }) => {
+  await page.route("**/api/projects/demo/traces?*", (route) => route.fulfill({ json: {
+    mode: "words", traces: new URL(route.request().url()).searchParams.get("q") === "fix" ? [turn] : [],
+  } }));
+  await page.goto(sample + "?q=invalid");
+  await expect(page.getByText(/Semantic search is unavailable/)).toBeVisible();
+  await page.getByRole("button", { name: "fix", exact: true }).click();
+  await expect(page.getByRole("link", { name: /Fix a flaky test/ })).toBeVisible();
+});
+
+test("A private Project ignores a demo search URL", async ({ page }) => {
+  let searches = 0;
+  await page.route("**/api/projects/team-123456/**", (route) => {
+    if (route.request().url().includes("/traces")) searches++;
+    return route.fulfill({ json: { total: 0, rows: {}, titles: {}, conversations: {}, offset: 0, groups: {}, sessions: {}, bucketMs: 600000 } });
+  });
+  await page.goto(project + "/sessions?q=fix");
+  await expect(page.getByLabel("Order", { exact: true })).toBeVisible();
+  await expect(page.getByRole("searchbox", { name: /Search turns/ })).toHaveCount(0);
+  expect(searches).toBe(0);
+});
