@@ -1,9 +1,6 @@
 /* The Agents app's own layout and charts. Appkit draws the frame and @spiraldb/react the controls;
    everything here is built from their `--sp-*` tokens. */
 
-/* Appkit does not bundle the display face; this app ships its own. */
-@font-face { font-family: "Acid Grotesk"; src: url("./fonts/acid-grotesk-medium.woff2") format("woff2"); font-weight: 500; font-style: normal; font-display: swap; }
-
 .sp-theme {
   /* Harness colors. No harness is Spiral's, so none takes Blue: Blue stays for focus, selection and
      the live marker. Claude Code takes the orange chart hue (chart-2). Codex takes teal (chart-5)
