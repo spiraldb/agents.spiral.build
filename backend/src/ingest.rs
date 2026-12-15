@@ -40,6 +40,7 @@ use rand::RngCore as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use spiral::api::authorization::PermissionBatchRequest;
+use spiral::api::catalog::CatalogError;
 use spiral::scandal::api::Segment;
 use spiral::{Application, Installation, Run, Table};
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, mpsc, oneshot};
@@ -136,6 +137,16 @@ impl Tenants {
     /// The Application's installation in `organization`, authenticated as it. One lookup runs at
     /// a time per Organization, and its result is kept (see `Lookup::holds`).
     pub async fn installation(&self, config: &Config, organization: &str) -> Result<Installation> {
+        self.lookup_installation(config, organization, false).await
+    }
+
+    /// An explicit setup request needs the current grant, even after a failed lookup.
+    async fn lookup_installation(
+        &self,
+        config: &Config,
+        organization: &str,
+        refresh: bool,
+    ) -> Result<Installation> {
         let slot = Arc::clone(
             self.installations
                 .lock()
@@ -143,7 +154,7 @@ impl Tenants {
                 .or_default(),
         );
         let mut lookup = slot.lock().await;
-        if let Some(kept) = lookup.as_ref().filter(|kept| kept.holds()) {
+        if !refresh && let Some(kept) = lookup.as_ref().filter(|kept| kept.holds()) {
             return kept.found.clone().map_err(|error| anyhow!(error));
         }
         let found = async {
@@ -557,20 +568,23 @@ pub(crate) async fn connect_project(
     user: &str,
 ) -> Result<(), ApiError> {
     let project = &tenant.project;
-    let created = async {
-        let installation = state
-            .tenants
-            .installation(&state.config, &tenant.organization)
-            .await?;
-        ensure_tenant(installation.project(project)?.client(), project).await
-    };
-    created.await.map_err(|error| {
-        log!("connecting {project} failed: {error:#}");
-        ApiError::new(
-            502,
-            "Agents could not create the Project's tables. Can it reach this Project?",
-        )
-    })?;
+    let installation = state
+        .tenants
+        .lookup_installation(&state.config, &tenant.organization, true)
+        .await
+        .map_err(|error| {
+            log!("installation lookup for {project} failed: {error:#}");
+            ApiError::new(
+                502,
+                "Agents cannot open the installation for your Organization.",
+            )
+        })?;
+    ensure_tenant(installation.client(), project)
+        .await
+        .map_err(|error| {
+            log!("connecting {project} failed: {error:#}");
+            setup_error(&error)
+        })?;
     state
         .store
         .connect_tenant(tenant, user)
@@ -578,6 +592,26 @@ pub(crate) async fn connect_project(
         .map_err(ApiError::internal)?;
     state.tenants.reopen(project);
     Ok(())
+}
+
+fn setup_error(error: &anyhow::Error) -> ApiError {
+    let sdk = match error.downcast_ref::<spiral::PublishError>() {
+        Some(spiral::PublishError::Failed(error)) => Some(error),
+        _ => error.downcast_ref::<spiral::Error>(),
+    };
+    if let Some(spiral::Error::Catalog(call)) = sdk
+        && let spiral::CallError::Service(failure) = call.as_ref()
+        && let Some(CatalogError::NotFound { .. }) = failure.declared()
+    {
+        return ApiError::new(
+            502,
+            "Spiral cannot find the Project catalog or the Agents installation lacks access. An Organization owner can check Project access in Spiral Studio.",
+        );
+    }
+    ApiError::new(
+        502,
+        "Spiral did not finish table setup. Support can trace the error with the Project ID and time.",
+    )
 }
 
 /// `POST /api/projects/{project}/connect/keys`: a new ingest key, whose secret this response
@@ -687,6 +721,25 @@ pub async fn maintain(tenants: Arc<Tenants>, store: Store, config: Arc<Config>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_reports_catalog_access_without_exposing_service_details() {
+        let missing = || {
+            spiral::Error::Catalog(Box::new(spiral::CallError::from(CatalogError::NotFound {
+                resource: "private-resource".to_owned(),
+            })))
+        };
+        for error in [
+            anyhow!(missing()).context("read main"),
+            anyhow!(spiral::PublishError::Failed(missing())),
+        ] {
+            let detail = setup_error(&error).detail.to_string();
+            assert!(detail.contains("Project access"));
+            assert!(!detail.contains("private-resource"));
+        }
+        let other = setup_error(&anyhow!("network error"));
+        assert!(!other.detail.to_string().contains("Project access"));
+    }
 
     #[test]
     fn requests_that_miss_a_key_together_share_its_lookup() {

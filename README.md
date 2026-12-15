@@ -65,11 +65,10 @@ The app has five pages, each for the Project picked in the top bar:
 - **Datasets** (`/datasets`): saves the sessions a filter picks as a named, versioned table of
   the Project, for evals and replay, and lists each dataset's versions with how to read them in
   Python. See [Datasets](#datasets).
-- **Setup** (`/setup`): creates the Project's tables when the viewer arrives (for a Project they
-  picked; a default selection waits for a click), lists its keys and makes new ones, shows each
-  agent's settings with the key filled in once one is made, and the newest session once the
-  agent's exports arrive. For the sample data it offers the viewer's Projects instead, how to let
-  Agents reach every Project, and a new Project.
+- **Setup** (`/setup`) creates the events table only after a viewer with write access selects
+  **Create the tables**. A new key appears once in the agent configuration. Setup tracks use
+  of that key and shows the latest Project session since key creation. Sample data is read-only,
+  so its Setup page offers a choice of Projects.
 
 **Cost** is an estimate: each model's input, output, cache-read and cache-write tokens at its list
 prices (`backend/src/prices.rs`, which names its sources and the day they were checked). A model
@@ -94,6 +93,10 @@ administrators also find the load generator under Admin, which replays into the 
 their own credential, so Spiral's permissions decide what they can read there; the app holds no
 access rules of its own. The sample data is read by the app itself, for anyone signed in whose
 Organization has installed it.
+
+**Sample data.** If the last demo key use was more than 15 minutes ago, the default range covers
+the last 15 minutes of replay. The time selector shows the dates. An explicit range such as
+`?range=15m` still ends at the current time. A fixed range keeps its original dates.
 
 **At scale.** The sample data replays thousands of real coding sessions from SWE-chat at once,
 as Claude Code and Codex sending their logs to this app the way a viewer's agents do once set

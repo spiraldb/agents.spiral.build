@@ -5,8 +5,6 @@ import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { AgentSetup } from "./AgentSetup.tsx";
 
-import { ListSkeleton } from "../components/Skeletons.tsx";
-
 import { conversationPath } from "../components/ConversationTable.tsx";
 import { conversationsUrl, conversationTitle, loadConversations, type ConversationSummary } from "../data/conversations.ts";
 import { useNow } from "../data/now.ts";
@@ -22,9 +20,7 @@ interface ConnectStatus {
   keys: { id: string; prefix: string; createdBy: string; createdAt: number; lastUsedAt: number | null }[];
 }
 
-/** Sets agents up to send to the current Project: its tables, its keys, each agent's settings, and
- * the first session that arrives. Sample data takes no events, so there it picks a Project and
- * shows each agent's settings with a placeholder key. */
+/** Sample data is read-only. Setup starts with a Project that can receive events. */
 export function SetupPage() {
   const { current } = useProjects();
   const [search, setSearch] = useSearchParams();
@@ -120,9 +116,9 @@ function ChooseProject() {
 
   return (
     <Page
-      layout="workspace"
+      layout="document"
       title="Set up agents"
-      description={<p>Sample data replays recorded sessions and takes no events. Send your own agents' telemetry to a Project of yours.</p>}
+      description="Sample data is read-only. Your agents need a Project of their own."
     >
       <Section title="Pick a Project" description="Agents writes your agents' events to the Project's own tables. Whoever can read the Project sees them.">
         {own.length > 0 ? (
@@ -130,12 +126,6 @@ function ChooseProject() {
         ) : (
           <p className="at-note">Agents can't reach any of your Projects yet.</p>
         )}
-      </Section>
-      <Section
-        title="What each agent needs"
-        description="The settings for each agent, with a placeholder where the Project's key goes. Pick a Project above to create its key."
-      >
-        <AgentSetup endpoint={`${window.location.origin}/v1/logs`} agentKey={undefined} />
       </Section>
       {access && !access.allProjects && (
         <Section
@@ -240,15 +230,23 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
   const [status, setStatus] = useState<ConnectStatus>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [newKey, setNewKey] = useState<string>();
+  const [newKey, setNewKey] = useState<{ id: string; key: string }>();
   const [preparing, setPreparing] = useState<Preparing>({ kind: "idle" });
 
   const refresh = useCallback(async () => {
     try {
-      setStatus(await api<ConnectStatus>(projectApi("/connect")));
+      const next = await api<ConnectStatus>(projectApi("/connect"));
+      setStatus(next);
+      if (!next.canManage) setNewKey(undefined);
       setError(undefined);
     } catch (e) {
-      setError(e instanceof ApiError && e.status === 404 ? "You cannot read or set up this Project." : e instanceof Error ? e.message : String(e));
+      if (e instanceof ApiError && e.status === 404) {
+        setStatus(undefined);
+        setNewKey(undefined);
+        setError("You need access to the events table or permission to set up this Project.");
+      } else {
+        setError(e instanceof Error ? e.message : String(e));
+      }
     }
   }, []);
   useEffect(() => {
@@ -268,15 +266,17 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
   // Tables are created only when the viewer asks: opening or switching to a Project changes nothing in it.
 
   // Read again while waiting for the agent, so the last step follows the exports by itself.
-  const keyExport = Math.max(0, ...(status?.keys ?? []).map((key) => key.lastUsedAt ?? 0));
-  const lastExport = Math.max(keyExport, project.lastExportAt ?? 0);
+  const activeKey = status?.keys.find((key) => key.id === newKey?.id);
+  const lastExport = newKey
+    ? activeKey?.lastUsedAt ?? 0
+    : Math.max(project.lastExportAt ?? 0, ...(status?.keys ?? []).map((key) => key.lastUsedAt ?? 0));
   const watching = !!status?.ready && status.canManage && status.keys.length > 0;
   useEffect(() => {
     if (!watching) return;
-    const every = Date.now() - keyExport <= RECENT_EXPORT_MS ? 30_000 : 5_000;
+    const every = Date.now() - lastExport <= RECENT_EXPORT_MS ? 30_000 : 5_000;
     const timer = setInterval(() => void refresh(), every);
     return () => clearInterval(timer);
-  }, [watching, keyExport, refresh]);
+  }, [watching, lastExport, refresh]);
   // The first export changes where the app opens this Project: on its sessions.
   useEffect(() => {
     if (lastExport > 0 && project.lastExportAt === undefined) void loadProjects();
@@ -293,32 +293,54 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
       setBusy(false);
     }
   };
-  const createKey = () => act(async () => setNewKey((await api<{ key: string }>(projectApi("/connect/keys"), { method: "POST" })).key));
-
-  let step = 0;
-  const numbered = (title: string) => `${++step}. ${title}`;
+  const createKey = () => act(async () => {
+    const key = await api<{ id: string; key: string }>(projectApi("/connect/keys"), { method: "POST" });
+    setNewKey(key);
+  });
+  const revokeKey = (id: string) => act(async () => {
+    await api(projectApi(`/connect/keys/${encodeURIComponent(id)}`), { method: "DELETE" });
+    if (newKey?.id === id) setNewKey(undefined);
+  });
+  const showSettings = status?.ready && (!!newKey || !status.canManage || status.keys.length > 0);
+  const step = !status?.ready ? 0 : !showSettings ? 1 : !lastExport ? 2 : 3;
   return (
     <Page
-      layout="workspace"
+      layout="document"
       title="Set up agents"
-      description={<p>Send Claude Code, Codex or Gemini CLI telemetry to {project.id}. Agents writes it to the Project's tables, and its pages read it.</p>}
+      description={<p>Anyone with read access to the events table in <code>{project.id}</code> can see agent telemetry.</p>}
     >
-      {error && <Callout tone="error" title="Setup failed">{error}</Callout>}
-      {!status && !error && <SetupSkeleton />}
+      {error && (
+        <Callout tone="error" title="Setup failed">
+          <p>{error}</p>
+          <Button onClick={() => void refresh()}>Check status</Button>
+        </Callout>
+      )}
+      {!status && !error && <Skeleton width="40%" aria-label="Project status" />}
       {status && (
         <>
-          <Section title={numbered(status.ready ? "Project ready" : "Prepare the Project")}>
-            <ProjectReady project={project.id} status={status} preparing={preparing} onCreate={() => void createTables()} />
-          </Section>
           {status.canManage && (
+            <ol className="at-setup-progress" aria-label="Setup progress">
+              {["Project", "Key", "Agent", "Session"].map((label, i) => (
+                <li key={label} aria-current={i === step ? "step" : undefined} className={i < step ? "is-done" : undefined}>
+                  {i + 1}. {label}
+                </li>
+              ))}
+            </ol>
+          )}
+          {!status.ready && (
+            <Section title="Prepare the Project">
+              <ProjectReady project={project.id} preparing={preparing} canManage={status.canManage} onCreate={() => void createTables()} />
+            </Section>
+          )}
+          {status.ready && status.canManage && (
             <Section
-              title={numbered("Create a key")}
-              description="Your agent sends it with each export. A key can only add events to this Project."
-              actions={<Button variant={newKey ? "secondary" : "primary"} disabled={busy || !status.ready} onClick={() => void createKey()}>New key</Button>}
+              title={status.keys.length ? "Project keys" : "Create a key"}
+              description="Your agent sends a key with each export. A key can only add events to this Project."
+              actions={<Button variant={newKey ? "secondary" : "primary"} disabled={busy} onClick={() => void createKey()}>New key</Button>}
             >
               {newKey && (
                 <Callout tone="info" title="Your new key is in the settings below">
-                  <p>Agents shows it only now. Save it if you'll set up more agents with it.</p>
+                  <p>Agents shows the key only once.</p>
                 </Callout>
               )}
               <List empty="No keys yet">
@@ -335,7 +357,7 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
                         description="Agents sending with this key stop being accepted. Their events so far stay."
                         subject={<code>{key.prefix}…</code>}
                         confirmLabel="Revoke key"
-                        onConfirm={() => act(() => api(projectApi(`/connect/keys/${encodeURIComponent(key.id)}`), { method: "DELETE" }))}
+                        onConfirm={() => revokeKey(key.id)}
                       >
                         Revoke
                       </DangerButton>
@@ -345,72 +367,52 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
               </List>
             </Section>
           )}
-          <Section
-            title={numbered("Add it to your agent")}
-            description={newKey ? undefined : status.canManage ? "Create a key above and it fills in below." : `Ask someone who can write to ${project.id} for a key.`}
-          >
-            <AgentSetup endpoint={status.endpoint} agentKey={newKey} />
-          </Section>
-          <Section title={numbered("Start a session")}>
-            <FirstSession project={project.id} lastExport={lastExport} />
-          </Section>
+          {showSettings && (
+            <>
+              <Section
+                title="Configure your agent"
+                description={newKey ? undefined : status.canManage ? "Replace the placeholder with your key or create a new key above." : `Ask someone who can write to ${project.id} for a key.`}
+              >
+                <AgentSetup endpoint={status.endpoint} agentKey={newKey?.key} />
+              </Section>
+              <Section title={lastExport ? "Latest Project session" : "Start a session"}>
+                <FirstSession key={newKey?.id} project={project.id} lastExport={lastExport} since={activeKey?.createdAt} />
+              </Section>
+            </>
+          )}
         </>
       )}
     </Page>
   );
 }
 
-/** The steps while the Project's state is read: most viewers who open Setup can manage it. */
-function SetupSkeleton() {
-  return (
-    <>
-      <Section title="1. Project ready">
-        <Skeleton width="40%" />
-      </Section>
-      <Section title="2. Create a key" description="Your agent sends it with each export. A key can only add events to this Project.">
-        <ListSkeleton rows={2} />
-      </Section>
-      <Section title="3. Add it to your agent">
-        <div className="at-code at-code-skeleton" aria-busy="true">
-          {["30%", "70%", "55%", "80%", "62%", "45%"].map((width, i) => (
-            <Skeleton key={i} width={width} />
-          ))}
-        </div>
-      </Section>
-    </>
-  );
-}
-
-/** Whether the Project has its tables, and creating them when it has not. */
-function ProjectReady({ project, status, preparing, onCreate }: {
+function ProjectReady({ project, canManage, preparing, onCreate }: {
   project: string;
-  status: ConnectStatus;
+  canManage: boolean;
   preparing: Preparing;
   onCreate: () => void;
 }) {
-  if (status.ready) {
-    return (
-      <p className="at-first-export">
-        <Status tone="ok">Ready</Status>
-        <span>Agents writes your agents' events to {project}'s tables.</span>
-      </p>
-    );
-  }
-  if (!status.canManage) return <p className="at-note">Someone who can write to {project} has to set it up.</p>;
+  const { access } = useProjects();
+  if (!canManage) return <p className="at-note">Someone with write access to {project} must set it up.</p>;
   if (preparing.kind === "creating") {
-    return <p className="at-note at-loading"><Spinner size="sm" />Creating the tables Agents writes events to…</p>;
+    return <p className="at-note at-loading"><Spinner size="sm" />Table setup in progress…</p>;
   }
   if (preparing.kind === "failed") {
     return (
-      <Callout tone="error" title="Could not create the tables">
+      <Callout tone="error" title="Table setup failed">
         <p>{preparing.message}</p>
-        <Button onClick={onCreate}>Try again</Button>
+        <div className="at-toolbar">
+          {access?.configurationUrl && (
+            <Button asChild><a href={access.configurationUrl} target="_blank" rel="noreferrer">Check Project access</a></Button>
+          )}
+          <Button onClick={onCreate}>Try again</Button>
+        </div>
       </Callout>
     );
   }
   return (
     <>
-      <p>Agents creates the tables it writes events to in {project}.</p>
+      <p>Agents needs an events table in <code>{project}</code> before you can create a key.</p>
       <Button variant="primary" onClick={onCreate}>Create the tables</Button>
     </>
   );
@@ -426,7 +428,7 @@ const SESSION_SHOWN_MS = 30_000;
 
 /** The newest session once the agent sends: exports arrive at once, and its session appears
  * once the Project folds them into its table. */
-function FirstSession({ project, lastExport }: { project: string; lastExport: number }) {
+function FirstSession({ project, lastExport, since }: { project: string; lastExport: number; since?: number }) {
   const now = useNow(5_000);
   const [newest, setNewest] = useState<ConversationSummary>();
   const isShown = newest !== undefined;
@@ -436,7 +438,8 @@ function FirstSession({ project, lastExport }: { project: string; lastExport: nu
     let stopped = false;
     const stop = pollLoop(
       async () => {
-        const query = new URLSearchParams({ from_ms: String(Math.floor(lastExport - SESSION_LOOKBACK_MS)), to_ms: String(Date.now() + 60_000) });
+        const start = Math.max(since ?? 0, lastExport - SESSION_LOOKBACK_MS);
+        const query = new URLSearchParams({ from_ms: String(Math.floor(start)), to_ms: String(Date.now() + 60_000) });
         const page = await loadConversations(conversationsUrl(query, "recent", 0));
         if (!stopped && page.conversations[0]) setNewest(page.conversations[0]);
       },
@@ -446,13 +449,13 @@ function FirstSession({ project, lastExport }: { project: string; lastExport: nu
       stopped = true;
       stop();
     };
-  }, [project, lastExport, isShown]);
+  }, [project, lastExport, isShown, since]);
 
   if (!lastExport) {
     return (
       <p className="at-first-export">
         <Spinner size="sm" />
-        <span>Waiting for your agent's first export. Start a new session and send it a prompt.</span>
+        <span>Send a prompt in a new session.</span>
       </p>
     );
   }
@@ -460,8 +463,8 @@ function FirstSession({ project, lastExport }: { project: string; lastExport: nu
   return (
     <div className="at-first-session">
       <p className="at-first-export">
-        {isSending ? <Status tone="live">Receiving events</Status> : <Status tone="idle">Waiting for your agent</Status>}
-        <span className="at-note">Last export {ago(lastExport, now)}.</span>
+        {isSending ? <Status tone="live">Key in use</Status> : <Status tone="idle">Key inactive</Status>}
+        <span className="at-note">Last key use {ago(lastExport, now)}.</span>
       </p>
       {newest ? (
         <div className="at-newest-session">

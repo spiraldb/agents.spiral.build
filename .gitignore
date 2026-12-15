@@ -4,5 +4,6 @@
 __pycache__/
 /app/node_modules/
 /app/dist/
+/app/test-results/
 /app/tsconfig.tsbuildinfo
 /target/

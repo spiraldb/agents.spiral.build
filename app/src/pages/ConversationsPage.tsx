@@ -3,7 +3,7 @@ import { Button, NativeSelect } from "@spiraldb/react/controls";
 import { useSearchParams } from "react-router-dom";
 
 import { ConversationTable } from "../components/ConversationTable.tsx";
-import { LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
+import { EventsUnavailable, LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
 import { FleetTimeline } from "../components/FleetTimeline.tsx";
 import { agentsIn, useActivity, useBreakdownValues } from "../data/activity.ts";
 import { ORDERS, conversationsUrl, loadConversations, type Order } from "../data/conversations.ts";
@@ -23,6 +23,9 @@ export function ConversationsPage() {
   const url = conversationsUrl(selection.query, order, offset);
   const loaded = useLoad(url, () => loadConversations(url), { keepPrevious: true });
   const fleet = useFleet(selection.query);
+  if (loaded.status === "error" && loaded.httpStatus === 404 && fleet.status === "error" && fleet.httpStatus === 404) {
+    return <EventsUnavailable title="Sessions" onRetry={selection.refresh} />;
+  }
   const page = loaded.status === "ready" ? loaded.value : undefined;
   const setParam = (name: string, value: string | undefined) =>
     setParams(
