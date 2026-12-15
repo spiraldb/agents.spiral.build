@@ -474,3 +474,10 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 - The replayer needs CPU between requests and one instance that stays up: its Cloud Run service
   disables CPU throttling and keeps one instance.
 - The app cannot delete a dataset or one of its versions; every version stays readable by its ID.
+
+## License
+
+Copyright 2026 Spiral
+
+Spiral licenses the source code in this repository under the [Apache License 2.0](LICENSE).
+Third-party dependencies and external datasets retain their own licenses.
