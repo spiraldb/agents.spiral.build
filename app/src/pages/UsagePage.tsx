@@ -4,7 +4,7 @@ import { useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 
 import { conversationPath } from "../components/ConversationTable.tsx";
-import { ChartCard, EmptyRange, LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
+import { ChartCard, EmptyRange, EventsUnavailable, LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
 import { ChartSkeleton, ListSkeleton, TilesSkeleton } from "../components/Skeletons.tsx";
 import {
   OTHER,
@@ -202,6 +202,9 @@ export function UsagePage() {
 
   const needs = byRead(spec, by);
   const byLoaded = useBreakdown(needs === "user" ? undefined : needs);
+  if (loaded.status === "error" && loaded.httpStatus === 404) {
+    return <EventsUnavailable title="Usage" onRetry={selection.refresh} />;
+  }
   const readLoaded = needs === "user" ? people : needs ? byLoaded : undefined;
   const read = readLoaded?.status === "ready" ? readLoaded.value : undefined;
   const peopleRead = people.status === "ready" ? people.value : undefined;

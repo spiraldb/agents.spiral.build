@@ -1,14 +1,34 @@
-import { Icon } from "@spiraldb/appkit";
+import { Icon, Page } from "@spiraldb/appkit";
 import { BucketView, plotColumn, type BucketSeries, type NumberUnit } from "@spiraldb/react/charts";
-import { Card, EmptyState, IconButton, NativeSelect } from "@spiraldb/react/controls";
+import { Button, Callout, Card, EmptyState, IconButton, NativeSelect } from "@spiraldb/react/controls";
 import type { ReactNode } from "react";
+import { Link } from "react-router-dom";
 
 import type { NamedSeries } from "../data/activity.ts";
 import type { Loaded } from "../data/load.ts";
+import { projectPath, useProjects } from "../data/projects.ts";
 import { PRESETS, type PresetId, type useSelection } from "../data/selection.ts";
 import { agentName, personName, repoName } from "../format.ts";
 
 type SelectionControls = ReturnType<typeof useSelection>;
+
+/** A missing table and a table the viewer cannot read both return 404. */
+export function EventsUnavailable({ title, onRetry }: { title: string; onRetry: () => void }) {
+  const { current, projects } = useProjects();
+  const demo = projects.find((p) => p.isDemo);
+  return (
+    <Page layout="workspace" title={title}>
+      <Callout tone="info" title={current?.isDemo ? "Sample data is unavailable" : "Agents cannot read events for this Project"}>
+        {!current?.isDemo && <p>The Project needs setup or you lack read access to its events table.</p>}
+        <div className="at-toolbar">
+          {!current?.isDemo && <Button variant="primary" asChild><Link to={projectPath("/setup")}>Set up agents</Link></Button>}
+          {!current?.isDemo && demo && <Button asChild><Link to={projectPath("/sessions", demo.id)}>View sample data</Link></Button>}
+          <Button onClick={onRetry}>Try again</Button>
+        </div>
+      </Callout>
+    </Page>
+  );
+}
 
 /** The values a filter offers: those in the range, and the one picked even when it has none. */
 function offer(values: readonly string[], picked: string | undefined): readonly string[] {
@@ -41,8 +61,11 @@ export function SelectionBar({ selection, agents, people = [], repos = [], child
         {PRESETS.map((p) => (
           <option key={p.id} value={p.id}>{p.label}</option>
         ))}
-        {selection.preset === undefined && <option value="custom">{rangeLabel(selection.range.fromMs, selection.range.toMs)}</option>}
+        {selection.preset === undefined && (
+          <option value="custom">{selection.recentSample ? "Latest sample" : rangeLabel(selection.range.fromMs, selection.range.toMs)}</option>
+        )}
       </NativeSelect>
+      {selection.recentSample && <span className="at-note">{rangeLabel(selection.range.fromMs, selection.range.toMs)}</span>}
       <NativeSelect aria-label="Agent" className="at-select" value={selection.agent ?? ""} onChange={(e) => selection.setAgent(e.target.value || undefined)}>
         <option value="">All agents</option>
         {offered.map((agent) => (
