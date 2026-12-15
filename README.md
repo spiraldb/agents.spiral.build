@@ -7,6 +7,11 @@ security sign-off; a single session's page is the drill-down. Its shared demo is
 real [SWE-chat](https://huggingface.co/datasets/SALT-NLP/SWE-chat) Claude Code and Codex sessions
 as a fleet of agents exporting their logs to the app, exactly as connected agents do.
 
+Only the production build at `https://agents.spiral.build` loads [Plausible](https://plausible.io/data-policy)
+to measure page views and engagement. It reports fixed screen paths without Project or session IDs,
+query strings, fragments, referrers or trace data. Local and self-hosted copies do not load the tracker.
+[Spiral privacy policy](https://spiraldb.com/privacy)
+
 - `backend/` is one Rust service, the `agent-traces` binary: it signs users in with Spiral,
   serves shared demo reads as the Application's installation and tenant reads as each user,
   takes agents' OTLP exports at `/v1/logs`, keeps keys and the replayer's settings in PostgreSQL,
