@@ -15,6 +15,7 @@ import { Button, Callout, Skeleton } from "@spiraldb/react/controls";
 import { useEffect, type ReactNode } from "react";
 import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useParams } from "react-router-dom";
 
+import { trackPageview } from "./analytics.ts";
 import { homePath, loadProjects, projectAt, projectName, projectPath, projectSegment, selectProject, useProjects, type ProjectChoice } from "./data/projects.ts";
 import { AdminPage } from "./pages/AdminPage.tsx";
 import { ConversationPage } from "./pages/ConversationPage.tsx";
@@ -31,6 +32,11 @@ const LEDE = "See what a team's coding agents do and cost, from the OpenTelemetr
 
 export function App() {
   const state = useSession();
+  const { pathname } = useLocation();
+  useEffect(() => {
+    if (state.status === "signed-out") void trackPageview("/");
+    if (state.status === "signed-in" && pathname !== "/") void trackPageview(pathname);
+  }, [pathname, state.status]);
   if (state.status === "restoring") return <LoadingScreen label="Restoring your session…" />;
   if (state.status !== "signed-in") {
     return (

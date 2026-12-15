@@ -9,6 +9,7 @@
     "typecheck": "tsc -b"
   },
   "dependencies": {
+    "@plausible-analytics/tracker": "^0.4.7",
     "@spiraldb/appkit": "^0.0.3",
     "@spiraldb/react": "^0.1.15",
     "apache-arrow": "^21.2.0",
