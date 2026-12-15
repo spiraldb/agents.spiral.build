@@ -1,6 +1,8 @@
 import { useMemo, useState, useSyncExternalStore } from "react";
 import { useSearchParams } from "react-router-dom";
 
+import { useProjects } from "./projects.ts";
+
 /** Rows observed from `fromMs` up to `toMs`, in milliseconds since the epoch. */
 export interface TimeRange {
   fromMs: number;
@@ -18,7 +20,7 @@ export const PRESETS = [
 ] as const;
 
 export type PresetId = (typeof PRESETS)[number]["id"];
-const DEFAULT_PRESET: PresetId = "15m";
+const DEFAULT_PRESET = PRESETS[0];
 
 /** How old the end of the ranges up to now may be when a page opens before it moves to now. */
 const STALE_MS = 60_000;
@@ -53,6 +55,8 @@ function useRangeEnd(): number {
 export interface Selection {
   /** The preset, or undefined for a fixed range. */
   preset: PresetId | undefined;
+  /** The default demo range follows the last key use when the replay stops. */
+  recentSample: boolean;
   range: TimeRange;
   agent: string | undefined;
   /** The person, as agents report them (`user_id`). */
@@ -79,14 +83,22 @@ export function useSelection(): Selection & {
 } {
   const [params, setParams] = useSearchParams();
   const end = useRangeEnd();
+  const { current } = useProjects();
   const rangeParam = params.get("range");
-  const from = Number(params.get("from"));
-  const to = Number(params.get("to"));
+  // A deploy can pause the demo. Keep its last active interval available on an
+  // unfiltered visit. Explicit time choices always keep their usual meaning.
+  const latest = current?.isDemo ? current.lastExportAt : undefined;
+  const span = DEFAULT_PRESET.ms;
+  const recentSample = latest !== undefined && latest < end - span &&
+    !rangeParam && !params.has("from") && !params.has("to");
+  // The key timestamp can precede the last export by the key cache's ten seconds.
+  const to = recentSample ? latest + 10_000 : Number(params.get("to"));
+  const from = recentSample ? to - span : Number(params.get("from"));
   const agent = params.get("agent") || undefined;
   const user = params.get("user") || undefined;
   const repo = params.get("repo") || undefined;
   const isFixed = Number.isFinite(from) && Number.isFinite(to) && from > 0 && to > from;
-  const preset = isFixed ? undefined : (PRESETS.find((p) => p.id === rangeParam)?.id ?? DEFAULT_PRESET);
+  const preset = isFixed ? undefined : (PRESETS.find((p) => p.id === rangeParam)?.id ?? DEFAULT_PRESET.id);
   const range = useMemo<TimeRange>(
     () => (preset === undefined ? { fromMs: from, toMs: to } : { fromMs: end - PRESETS.find((p) => p.id === preset)!.ms, toMs: end }),
     [preset, from, to, end],
@@ -98,7 +110,7 @@ export function useSelection(): Selection & {
     setParams(next, { replace: true });
   };
   const kept = new URLSearchParams();
-  if (preset !== undefined && preset !== DEFAULT_PRESET) kept.set("range", preset);
+  if (preset !== undefined && (preset !== DEFAULT_PRESET.id || current?.isDemo)) kept.set("range", preset);
   if (preset === undefined) {
     kept.set("from", String(from));
     kept.set("to", String(to));
@@ -116,6 +128,7 @@ export function useSelection(): Selection & {
     });
   return {
     preset,
+    recentSample,
     range,
     agent,
     user,
@@ -126,7 +139,7 @@ export function useSelection(): Selection & {
       update((next) => {
         next.delete("from");
         next.delete("to");
-        if (id === DEFAULT_PRESET) next.delete("range");
+        if (id === DEFAULT_PRESET.id && !current?.isDemo) next.delete("range");
         else next.set("range", id);
       }),
     setRange: ({ fromMs, toMs }) =>
@@ -138,6 +151,7 @@ export function useSelection(): Selection & {
     setAgent: setFilter("agent"),
     setUser: setFilter("user"),
     setRepo: setFilter("repo"),
-    refresh: moveRangeEndToNow,
+    // A fixed query keeps the same cache key. Reload its data and the demo timestamp.
+    refresh: isFixed ? () => window.location.reload() : moveRangeEndToNow,
   };
 }

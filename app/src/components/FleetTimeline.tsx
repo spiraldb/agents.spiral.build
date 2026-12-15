@@ -1,5 +1,5 @@
 import { Skeleton } from "@spiraldb/react/controls";
-import { useMemo, type CSSProperties } from "react";
+import { useCallback, useMemo, useState, type CSSProperties } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { fleetRows, timeSpent, type Fleet, type FleetRow, type Segment, type SegmentKind } from "../data/fleet.ts";
@@ -10,8 +10,8 @@ import { agentName, ago, compact, harnessKey } from "../format.ts";
 import { conversationPath, type ConversationLinkState } from "./ConversationTable.tsx";
 import { LoadState, staleClass } from "./Dashboard.tsx";
 
-/** How many ticks the axis aims for. */
-const TICKS = 6;
+const TICK_SPACE_PX = 88;
+const DAY_MS = 86_400_000;
 const TICK_STEPS_MS = [10, 30, 60, 300, 600, 900, 1_800, 3_600, 7_200, 10_800, 21_600, 43_200, 86_400].map((s) => s * 1_000);
 /** The track's width in the drawing's own units; segments narrower than one unit draw as one. */
 const TRACK_UNITS = 1_000;
@@ -32,15 +32,24 @@ export function FleetTimeline({ selection, search, loaded }: {
   const shown = useMemo(() => (fleet ? fleetRows(fleet) : undefined), [fleet]);
   const navigate = useNavigate();
   const now = useNow(5_000);
+  const [trackWidth, setTrackWidth] = useState(0);
+  const measure = useCallback((track: HTMLSpanElement | null) => {
+    if (!track) return;
+    const observer = new ResizeObserver(([entry]) => setTrackWidth(entry.contentRect.width));
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, []);
   if (loaded.status === "error") return <LoadState loaded={loaded} what="the fleet's activity" />;
   if (loaded.status === "loading") return <FleetSkeleton />;
   if (!fleet || !shown || shown.rows.length === 0) return null;
 
   const { fromMs, toMs } = selection.range;
   const width = Math.max(1, toMs - fromMs);
-  const step = TICK_STEPS_MS.find((s) => width / s <= TICKS) ?? TICK_STEPS_MS[TICK_STEPS_MS.length - 1];
+  const count = Math.max(1, Math.min(6, Math.floor(trackWidth / TICK_SPACE_PX)));
+  const step = TICK_STEPS_MS.find((s) => width / s <= count) ?? Math.ceil(width / count / DAY_MS) * DAY_MS;
   const ticks: number[] = [];
-  for (let t = Math.ceil(fromMs / step) * step; t <= toMs; t += step) ticks.push(t);
+  for (let t = Math.ceil(fromMs / step) * step; t < toMs; t += step) ticks.push(t);
+  if (!ticks.length) ticks.push(fromMs);
   const at = (ms: number) => ((Math.min(Math.max(ms, fromMs), toMs) - fromMs) / width) * TRACK_UNITS;
   const spent = timeSpent(shown.rows, fromMs, toMs);
   const busy = spent.model + spent.tool + spent.waiting;
@@ -74,7 +83,7 @@ export function FleetTimeline({ selection, search, loaded }: {
       <div className="at-timeline" style={{ "--tl-step": `${(step / width) * 100}%`, "--tl-offset": `${((ticks[0] ?? fromMs) - fromMs) / width * 100}%` } as CSSProperties}>
         <div className="at-tl-axis" aria-hidden="true">
           <span className="at-tl-label" />
-          <span className="at-tl-track">
+          <span className="at-tl-track" ref={measure}>
             {ticks.map((t) => (
               <span key={t} className="at-tl-tick" style={{ left: `${(at(t) / TRACK_UNITS) * 100}%` }}>{tickLabel(t, step)}</span>
             ))}

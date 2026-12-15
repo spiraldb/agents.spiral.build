@@ -63,6 +63,8 @@ jobs:
           node-version: 24.14.1
       - run: npm ci
       - run: npm run build
+      - run: npx playwright install --with-deps --only-shell chromium
+      - run: npm test
 
   # A push to main deploys, and the deploy builds and smoke-tests the same images first.
   images:

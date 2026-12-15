@@ -242,12 +242,20 @@ async fn create_table_automations(
 /// receiver's writers ask for folds as they ingest and the backend asks for maintenance itself
 /// (see `ingest`).
 pub async fn ensure_tenant(client: &Client, project_id: &str) -> Result<()> {
-    if has_table(&main_head(client, project_id).await?, LIVE).await? {
+    let head = main_head(client, project_id).await.context("open main")?;
+    if has_table(&head, LIVE)
+        .await
+        .context("list tables on main")?
+    {
         return Ok(());
     }
     let project = client.project(project_id)?;
-    create_empty(client, &project, project_id, LIVE, events::schema()).await?;
-    order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP)).await
+    create_empty(client, &project, project_id, LIVE, events::schema())
+        .await
+        .context("create events")?;
+    order(client, project_id, LIVE, &LIVE_ORDERING, Some(LIVE_LOOKUP))
+        .await
+        .context("set the sort order and bloom filter on events")
 }
 
 /// Create the live table, its Automations and its rollups where they are missing, after dropping

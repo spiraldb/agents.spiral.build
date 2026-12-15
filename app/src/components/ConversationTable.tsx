@@ -115,7 +115,7 @@ export function ConversationTable({ conversations, search, emptyText }: {
             <tr>
               <td className="at-table-empty" colSpan={9}>
                 <strong>No sessions.</strong>
-                {emptyText ?? "Pick a longer range, or another agent, person or repository."}
+                {emptyText ?? "Try a longer time range."}
               </td>
             </tr>
           )}

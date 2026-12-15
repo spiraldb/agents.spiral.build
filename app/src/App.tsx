@@ -183,6 +183,7 @@ function MovedSession() {
 function ProjectSwitcher() {
   const { projects, current } = useProjects();
   const navigate = useNavigate();
+  const inSetup = useMatch("/projects/:project/setup");
   if (!current) return null;
   return (
     <ScopeSwitcher
@@ -193,7 +194,7 @@ function ProjectSwitcher() {
       choices={projects.map((p) => ({ id: p.id, name: projectName(p), detail: p.isDemo ? "Replayed sessions, read-only" : undefined }))}
       currentId={current.id}
       onSelect={(id) => navigate(projectPath("", id))}
-      actions={[{ label: "Set up agents…", icon: "settings", onSelect: () => navigate(projectPath("/setup")) }]}
+      actions={inSetup ? [] : [{ label: "Set up agents…", icon: "settings", onSelect: () => navigate(projectPath("/setup")) }]}
     />
   );
 }

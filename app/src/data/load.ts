@@ -1,11 +1,13 @@
 import { useEffect, useState } from "react";
 
+import { ApiError } from "../spiral/session.ts";
+
 /** A read a page waits on: what it got, or why it failed, and how long it took. A ready read
  * marked `isStale` is the previous key's answer, shown while the current key's read runs. */
 export type Loaded<T> =
   | { status: "loading" }
   | { status: "ready"; value: T; ms: number; isStale?: boolean }
-  | { status: "error"; error: string };
+  | { status: "error"; error: string; httpStatus?: number };
 
 /** How long a read's answer serves other pages that ask the same, such as Overview, Models and
  * Tools, which draw from one read of the range. */
@@ -38,7 +40,14 @@ export function useLoad<T>(key: string | undefined, load: () => Promise<T>, { ke
     setState((prev) => ({ key, loaded: keepPrevious && prev.loaded.status === "ready" ? { ...prev.loaded, isStale: true } : { status: "loading" } }));
     shared(key, load).then(
       ({ value, ms }) => current && setState({ key, loaded: { status: "ready", value, ms } }),
-      (e: unknown) => current && setState({ key, loaded: { status: "error", error: e instanceof Error ? e.message : String(e) } }),
+      (e: unknown) => current && setState({
+        key,
+        loaded: {
+          status: "error",
+          error: e instanceof Error ? e.message : String(e),
+          httpStatus: e instanceof ApiError ? e.status : undefined,
+        },
+      }),
     );
     return () => {
       current = false;

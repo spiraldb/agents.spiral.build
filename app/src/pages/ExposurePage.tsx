@@ -3,7 +3,7 @@ import { Card, DescriptionItem, DescriptionList, Metric, SearchField } from "@sp
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useSearchParams } from "react-router-dom";
 
-import { LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
+import { EventsUnavailable, LoadState, ReadTime, SelectionBar, TruncatedNote, staleClass } from "../components/Dashboard.tsx";
 import { ListSkeleton, TableSkeleton, TilesSkeleton, type SkeletonColumn } from "../components/Skeletons.tsx";
 import { callsUrl, loadCalls, type CallFilter } from "../data/calls.ts";
 import {
@@ -74,6 +74,9 @@ export function ExposurePage() {
       },
       { replace: true },
     );
+  if (totals.status === "error" && totals.httpStatus === 404 && loaded.status === "error" && loaded.httpStatus === 404) {
+    return <EventsUnavailable title="Exposure" onRetry={selection.refresh} />;
+  }
   const page = loaded.status === "ready" ? loaded.value : undefined;
   const agents = [...new Set((page?.rows ?? []).flatMap((r) => r.agents))].sort();
   return (
