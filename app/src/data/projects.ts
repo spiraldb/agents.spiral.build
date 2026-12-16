@@ -14,6 +14,8 @@ export interface ProjectChoice {
 export interface ProjectAccess {
   /** Every Project, including ones created later; otherwise only the ones the Organization picked. */
   allProjects: boolean;
+  /** Scopes that the installation lacks for setup and ingest. */
+  missingScopes?: string[];
   /** The Spiral page for this app and Organization, when Spiral names one. */
   configurationUrl?: string;
 }

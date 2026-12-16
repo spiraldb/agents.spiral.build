@@ -639,7 +639,9 @@ fn setup_error(error: &anyhow::Error) -> ApiError {
     {
         return ApiError::new(
             502,
-            "Spiral cannot find the Project catalog or the Agents installation lacks access. An Organization owner can check Project access in Spiral Studio.",
+            "Spiral cannot open the Project catalog. An Organization owner can check Project \
+             access in Spiral Studio. Agents needs catalog:write for table setup and \
+             compute:read and compute:run for Tasks.",
         );
     }
     ApiError::new(
@@ -769,6 +771,7 @@ mod tests {
         ] {
             let detail = setup_error(&error).detail.to_string();
             assert!(detail.contains("Project access"));
+            assert!(detail.contains("catalog:write"));
             assert!(!detail.contains("private-resource"));
         }
         let other = setup_error(&anyhow!("network error"));

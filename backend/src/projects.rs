@@ -17,6 +17,7 @@ use axum::http::request::Parts;
 use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 
+use crate::auth::INSTALLATION_SCOPES;
 use crate::log;
 use crate::server::{ApiError, AppState};
 
@@ -52,12 +53,19 @@ fn is_project_id(id: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+fn missing_scopes(approved: &[String]) -> Vec<&'static str> {
+    INSTALLATION_SCOPES
+        .split_whitespace()
+        .filter(|scope| !approved.iter().any(|granted| granted == scope))
+        .collect()
+}
+
 /// `GET /api/projects`: the viewer's Projects that this app's installation in their Organization
 /// reaches, then the demo, as `{projects: [{id, isDemo, lastExportAt}], demo, access}`.
 /// `lastExportAt` is when the Project's keys last delivered an export, in milliseconds, or null:
 /// one PostgreSQL read tells the pages whether a Project has had events without scanning it.
-/// `access` says whether the installation reaches every Project, including ones created later,
-/// and links to the Spiral page where the Organization changes which Projects it reaches.
+/// `access` describes Project access and lists the scopes that the installation lacks.
+/// It links to the installation in Spiral Studio when Spiral supplies a URL.
 pub async fn list(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -71,10 +79,12 @@ pub async fn list(
         configuration_url(&state, &caller.organization)
     );
     let installation = installation.map_err(ApiError::internal)?;
-    let all_projects = installation
+    let info = installation
         .as_ref()
-        .and_then(|installation| installation.info().approved_all_projects)
-        .unwrap_or(false);
+        .map(|installation| installation.info());
+    let missing = info
+        .map(|info| missing_scopes(&info.approved_scopes))
+        .unwrap_or_default();
     let mut ids: Vec<String> = match &installation {
         Some(installation) => installation
             .projects()
@@ -106,7 +116,11 @@ pub async fn list(
     Ok(Json(json!({
         "projects": projects,
         "demo": demo,
-        "access": { "allProjects": all_projects, "configurationUrl": configuration_url },
+        "access": {
+            "allProjects": info.and_then(|info| info.approved_all_projects).unwrap_or(false),
+            "configurationUrl": configuration_url,
+            "missingScopes": missing,
+        },
     })))
 }
 
@@ -129,6 +143,21 @@ async fn configuration_url(state: &AppState, organization: &str) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_lists_only_the_scopes_an_older_installation_lacks() {
+        let approved = [
+            "projects:read",
+            "catalog:read",
+            "tables:read",
+            "tables:write",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            missing_scopes(&approved),
+            ["catalog:write", "compute:read", "compute:run"]
+        );
+    }
 
     #[test]
     fn project_ids_are_slugs() {

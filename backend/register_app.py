@@ -5,7 +5,7 @@ Organization, who approves the installation. It is safe to rerun: it finds the A
 name and brings its callback, scopes and key up to date.
 
 - Users sign in through the backend at `<origin>/oauth/callback` on the Application's public
-  client registration, with read scopes.
+  client registration. Spiral uses the scopes from sign-in to propose the installation grant.
 - The replayer signs in as the Application with a private key and acts as the installation. The
   key lives in `data/app-key.json` (git ignores `data/`); its public half is registered here. In
   production, store the private key in Secret Manager instead.

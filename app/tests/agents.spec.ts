@@ -33,6 +33,33 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("Setup shows missing installation scopes and checks them again after Studio approval", async ({ page }) => {
+  let missingScopes = ["catalog:write", "compute:read", "compute:run"];
+  await page.route("**/api/projects", (route) => route.fulfill({ json: {
+    projects: [{ id: "team-123456", isDemo: false, lastExportAt: null }],
+    access: { allProjects: true, missingScopes, configurationUrl: "https://studio.example/agents" },
+  } }));
+  await page.route("**/connect", (route) => route.fulfill({ json: {
+    canManage: true, ready: false, endpoint: "https://agents.example/v1/logs", keys: [],
+  } }));
+  let attempts = 0;
+  await page.route("**/connect/setup", (route) => {
+    attempts++;
+    return route.fulfill({ json: { ready: true } });
+  });
+  await page.goto(project + "/setup");
+  const studio = page.getByRole("link", { name: "Check Project access" });
+  await expect(studio).toHaveAttribute("href", "https://studio.example/agents");
+  const scopes = page.getByRole("list", { name: "Missing scopes" });
+  await expect(scopes.getByRole("listitem")).toHaveText(missingScopes);
+
+  missingScopes = [];
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(scopes).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Create the tables" })).toBeVisible();
+  expect(attempts).toBe(0);
+});
+
 test("Setup shows the next action and recovers after a failed table creation", async ({ page }) => {
   let attempts = 0;
   let keys = 0;

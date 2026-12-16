@@ -47,10 +47,11 @@ pub const LOGIN: &str = "at_login";
 pub const SESSION: &str = "at_session";
 pub const ACCESS: &str = "at_access";
 pub const GRANT: &str = "at_grant";
-/// `tables:write` lets the permission check report whether the user can write the live table,
-/// which decides who may steer the replayer; the backend uses the token only to read and check.
-const USER_SCOPES: &str =
-    "openid profile email projects:read catalog:read tables:read tables:write";
+/// Spiral uses the sign-in request to propose the installation grant. The installation
+/// publishes the events table and runs fold and maintenance Tasks. The backend uses the
+/// user token only for reads and permission checks.
+pub const INSTALLATION_SCOPES: &str = "projects:read catalog:read catalog:write tables:read \
+                                       tables:write compute:read compute:run";
 /// Renew an access token this long before it expires.
 const ACCESS_MARGIN: f64 = 30.0;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -699,7 +700,10 @@ pub async fn login(
         .append_pair("response_type", "code")
         .append_pair("client_id", &auth.config.platform.client_id)
         .append_pair("redirect_uri", &auth.callback)
-        .append_pair("scope", USER_SCOPES)
+        .append_pair(
+            "scope",
+            &format!("openid profile email {INSTALLATION_SCOPES}"),
+        )
         .append_pair("state", &login_state)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256");
@@ -927,11 +931,13 @@ pub async fn logout(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     use axum::routing::get;
     use axum::{Json, Router};
     use tokio::net::TcpListener;
+    use url::Url;
 
     use crate::config::{Migrations, Platform};
     use crate::embedder::Embedder;
@@ -1068,6 +1074,51 @@ mod tests {
                 embedder: Arc::new(Embedder::from_env().unwrap()),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sign_in_requests_the_scopes_for_setup_and_ingest() {
+        let fixture = DemoFixture::new().await;
+        let auth = &fixture.auth;
+        auth.metadata
+            .set(Map::from_iter([(
+                "authorization_endpoint".to_owned(),
+                json!("https://auth.example/authorize"),
+            )]))
+            .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(ORIGIN, auth.config.origin.parse().unwrap());
+        let response = login(
+            State(fixture.state()),
+            headers,
+            Form(LoginForm {
+                return_to: "/setup".to_owned(),
+                prompt: String::new(),
+            }),
+        )
+        .await
+        .unwrap();
+        let redirect = Url::parse(response.headers()[LOCATION].to_str().unwrap()).unwrap();
+        let scopes = redirect
+            .query_pairs()
+            .find(|(name, _)| name == "scope")
+            .unwrap()
+            .1;
+        assert_eq!(
+            scopes.split_whitespace().collect::<HashSet<_>>(),
+            HashSet::from([
+                "openid",
+                "profile",
+                "email",
+                "projects:read",
+                "catalog:read",
+                "catalog:write",
+                "tables:read",
+                "tables:write",
+                "compute:read",
+                "compute:run",
+            ])
+        );
     }
 
     #[tokio::test]

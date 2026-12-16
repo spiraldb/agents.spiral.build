@@ -317,9 +317,12 @@ the shared demo is read with the server's installation and has the replay's cont
 - **Write.** The exports that reach a Project within half a second become one batch of `events`,
   as described above. A Project needs a Worker pool
   to fold and maintain it.
-- **Grant.** The installation must reach the Project. When it reaches only the Projects an
-  Organization picked, the Setup page links to Spiral's page for the installation
-  (`configurationUrl`), where an owner chooses every Project, including ones created later.
+- **Grant.** The installation must reach the Project. At sign-in, Agents requests
+  `catalog:write` to publish the events table. It requests `compute:read` and `compute:run`
+  for fold and maintenance Tasks. Setup lists the scopes that the installation lacks.
+  When Spiral supplies a `configurationUrl`, **Check Project access** opens the installation
+  in Spiral Studio. An Organization owner can approve the scopes there and choose which
+  Projects the installation can access.
 - **New Project.** An Application cannot create a Project, so once the installation reaches
   every Project, the Setup page's "Create a Project" has the backend propose a Spiral Action
   (`createProject`, `backend/src/new_projects.rs`) as the installation. The viewer approves the
