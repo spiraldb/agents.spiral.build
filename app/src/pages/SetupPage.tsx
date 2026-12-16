@@ -22,8 +22,16 @@ interface ConnectStatus {
 
 /** Sample data is read-only. Setup starts with a Project that can receive events. */
 export function SetupPage() {
-  const { current } = useProjects();
+  const { current, access } = useProjects();
   const [search, setSearch] = useSearchParams();
+  // Studio opens in another tab. Check the grant again when the viewer returns.
+  const refreshOnFocus = !current || current.isDemo || !!access?.missingScopes?.length;
+  useEffect(() => {
+    if (!refreshOnFocus) return;
+    const reload = () => void loadProjects();
+    window.addEventListener("focus", reload);
+    return () => window.removeEventListener("focus", reload);
+  }, [refreshOnFocus]);
   // Studio sends the viewer back here with the request that created their new Project.
   const requestId = search.get("request_id");
   if (requestId) return <FinishNewProject requestId={requestId} onDone={() => setSearch({}, { replace: true })} />;
@@ -107,12 +115,6 @@ function FinishNewProject({ requestId, onDone }: { requestId: string; onDone: ()
 function ChooseProject() {
   const { projects, access } = useProjects();
   const own = projects.filter((p) => !p.isDemo);
-  // Changing access or creating a Project happens in Spiral, in another tab: list again on return.
-  useEffect(() => {
-    const reload = () => void loadProjects();
-    window.addEventListener("focus", reload);
-    return () => window.removeEventListener("focus", reload);
-  }, []);
 
   return (
     <Page
@@ -120,6 +122,7 @@ function ChooseProject() {
       title="Set up agents"
       description="Sample data is read-only. Your agents need a Project of their own."
     >
+      <InstallationNotice />
       <Section title="Pick a Project" description="Agents writes your agents' events to the Project's own tables. Whoever can read the Project sees them.">
         {own.length > 0 ? (
           <ProjectPicker projects={own} />
@@ -154,6 +157,22 @@ function ChooseProject() {
         )}
       </Section>
     </Page>
+  );
+}
+
+function InstallationNotice() {
+  const { access } = useProjects();
+  if (!access?.missingScopes?.length) return null;
+  return (
+    <Callout tone="info" title="Agents needs more access">
+      <p>An Organization owner can approve these scopes in Spiral Studio.</p>
+      <ul aria-label="Missing scopes">
+        {access.missingScopes.map((scope) => <li key={scope}><code>{scope}</code></li>)}
+      </ul>
+      {access.configurationUrl && (
+        <Button asChild><a href={access.configurationUrl} target="_blank" rel="noreferrer">Check Project access</a></Button>
+      )}
+    </Callout>
   );
 }
 
@@ -327,6 +346,7 @@ function ProjectSetup({ project }: { project: ProjectChoice }) {
               ))}
             </ol>
           )}
+          {status.canManage && preparing.kind === "idle" && <InstallationNotice />}
           {!status.ready && (
             <Section title="Prepare the Project">
               <ProjectReady project={project.id} preparing={preparing} canManage={status.canManage} onCreate={() => void createTables()} />
