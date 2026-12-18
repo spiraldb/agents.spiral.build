@@ -136,8 +136,15 @@ def read_env(path: Path) -> dict[str, str]:
 
 
 def write_env(path: Path, values: dict[str, str]) -> None:
-    path.write_text("".join(f"{name}={value}\n" for name, value in values.items()))
-    os.chmod(path, 0o600)
+    """Write settings, secrets included, to a git-ignored file only the owner can read.
+
+    `wrangler dev` and the backend read their local secrets from these files by design. The file
+    is created owner-only, so the secrets are never readable by others, even briefly.
+    """
+    path.unlink(missing_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as file:
+        file.write("".join(f"{name}={value}\n" for name, value in values.items()))
     log(f"wrote {path}")
 
 

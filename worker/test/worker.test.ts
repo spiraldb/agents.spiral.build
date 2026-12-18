@@ -293,7 +293,7 @@ describe("the API", () => {
       kind: "demo",
       details: [{ type: "spiral:access", restrictions: [[{ resource_id: DEMO, scopes: ["projects:read", "catalog:read", "tables:read"] }]] }],
     });
-    const forwarded = platform.requests.find((r) => r.url.startsWith(BACKEND))!;
+    const forwarded = platform.requests.find((r) => new URL(r.url).origin === BACKEND)!;
     expect(forwarded.url).toBe(`${BACKEND}/api/projects/${DEMO}/activity?range=1h`);
     // The installation token came from the app's own token, for the publisher's installation.
     const bearer = platform.requests.find((r) => new URLSearchParams(r.body).get("grant_type") === "urn:ietf:params:oauth:grant-type:jwt-bearer")!;
@@ -304,7 +304,7 @@ describe("the API", () => {
     expect((await call("/api/projects/team-project-aaaaaa/activity")).status).toBe(404);
     const write = await call(`/api/projects/${DEMO}/datasets`, { method: "POST", headers: { origin: ORIGIN, "content-type": "application/json" }, body: "{}" });
     expect(write.status).toBe(404);
-    expect(platform.requests.some((r) => r.url.startsWith(BACKEND))).toBe(false);
+    expect(platform.requests.some((r) => new URL(r.url).origin === BACKEND)).toBe(false);
   });
 
   it("refuses a change from another site", async () => {
@@ -318,7 +318,7 @@ describe("the API", () => {
     const response = await call("/api/projects/team-project-aaaaaa/conversations?order=recent", { headers: { cookie: header(jar) } });
     const body = (await response.json()) as { authorization: string };
     expect(claimsOf(body.authorization)).toMatchObject({ kind: "user", sub: "user_ada" });
-    const forwarded = platform.requests.find((r) => r.url.startsWith(BACKEND))!;
+    const forwarded = platform.requests.find((r) => new URL(r.url).origin === BACKEND)!;
     expect(forwarded.headers.get("cookie")).toBeNull();
   });
 
@@ -334,7 +334,7 @@ describe("the API", () => {
     const jar = await signIn();
     const found = await call("/api/sessions/team-session?project=team-project-aaaaaa", { headers: { cookie: header(jar) } });
     expect(await found.json()).toMatchObject({ project: "team-project-aaaaaa" });
-    const tried = platform.requests.filter((r) => r.url.startsWith(BACKEND)).map((r) => new URL(r.url));
+    const tried = platform.requests.filter((r) => new URL(r.url).origin === BACKEND).map((r) => new URL(r.url));
     expect(tried[0].pathname).toBe("/api/projects/team-project-aaaaaa/conversations/team-session");
     expect(tried[0].searchParams.has("project")).toBe(false);
   });
