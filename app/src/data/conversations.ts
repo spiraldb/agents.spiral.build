@@ -1,5 +1,5 @@
 import { promptTitle } from "../sessionTitle.ts";
-import { api } from "../spiral/session.ts";
+import { api } from "../spiral/api.ts";
 import { num, rowsOf, str } from "./load.ts";
 import { projectApi } from "./projects.ts";
 import { withRollupSwitch } from "./rollups.ts";
@@ -129,19 +129,26 @@ export interface ConversationEvent extends TraceEvent {
 
 export interface Conversation {
   id: string;
+  /** The Project that holds it: its address names none, so the backend finds it. */
+  project: string;
   /** Every event, its sessions' rows in their own order, sessions by when they began. */
   events: ConversationEvent[];
   outcome?: SessionOutcome;
 }
 
-/** The read of conversation `id`, from `fromMs` on when the list knows when it began. */
-export function conversationUrl(id: string, fromMs: number | undefined): string {
-  const query = fromMs === undefined ? "" : `?from_ms=${Math.floor(fromMs)}`;
-  return projectApi(`/conversations/${encodeURIComponent(id)}${query}`);
+/**
+ * The read of conversation `id`, from `fromMs` on when the list knows when it began. Its address
+ * names no Project: the backend looks in the Projects the viewer can open, `hint` first.
+ */
+export function conversationUrl(id: string, fromMs: number | undefined, hint: string | undefined): string {
+  const query = new URLSearchParams();
+  if (fromMs !== undefined) query.set("from_ms", String(Math.floor(fromMs)));
+  if (hint) query.set("project", hint);
+  return `/api/sessions/${encodeURIComponent(id)}${query.size ? `?${query}` : ""}`;
 }
 
 export async function loadConversation(id: string, url: string): Promise<Conversation> {
-  const got = await api<{ rows: Record<string, unknown[]>; outcome: SessionOutcome | null }>(url);
+  const got = await api<{ rows: Record<string, unknown[]>; outcome: SessionOutcome | null; project: string }>(url);
   const events = rowsOf(got.rows).map(
     (r, i): ConversationEvent => ({
       seq: num(r.sequence) ?? i,
@@ -175,7 +182,7 @@ export async function loadConversation(id: string, url: string): Promise<Convers
   );
   // Rows of one export share their arrival, so the agent's time orders them, then its sequence.
   events.sort((a, b) => (a.at ?? a.observedAt) - (b.at ?? b.observedAt) || a.seq - b.seq);
-  return { id, events, outcome: got.outcome ?? undefined };
+  return { id, project: got.project, events, outcome: got.outcome ?? undefined };
 }
 
 /** One session of a conversation: the top-level one or a subagent's. */

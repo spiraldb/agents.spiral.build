@@ -4,9 +4,9 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { pollLoop } from "../data/poll.ts";
-import { projectApi, projectName, projectPath, useProjects } from "../data/projects.ts";
+import { projectApi, projectName, projectPath, useOpenProject, useProjects } from "../data/projects.ts";
 import { compact } from "../format.ts";
-import { ApiError, api } from "../spiral/session.ts";
+import { ApiError, api } from "../spiral/api.ts";
 
 /** What `/api/projects/<project>/replayer` reports: the replay into that Project. */
 interface Replayer {
@@ -54,6 +54,7 @@ const perSecond = (rate: number) => (rate < 10 ? rate.toFixed(1) : compact(Math.
 /** The demo's replay into the current Project: how fast it sends, and its controls. */
 export function LoadGenerator() {
   const { current, projects } = useProjects();
+  const openProject = useOpenProject();
   const projectId = current?.id;
   const [replayer, setReplayer] = useState<Replayer>();
   const [error, setError] = useState<string>();
@@ -161,7 +162,7 @@ export function LoadGenerator() {
       {elsewhere && (
         <p className="at-note">
           The replay is sending to{" "}
-          <Link to={projectPath("/admin", elsewhere)}>{elsewhereProject ? projectName(elsewhereProject) : elsewhere}</Link>.
+          <Button variant="ghost" size="sm" onClick={() => openProject(elsewhere, "/admin")}>{elsewhereProject ? projectName(elsewhereProject) : elsewhere}</Button>.
           {replayer.canChange && " Starting it here moves it to this Project."}
         </p>
       )}

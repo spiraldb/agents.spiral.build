@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 
-import { ApiError } from "../spiral/session.ts";
+import { ApiError } from "../spiral/api.ts";
 
 /** A read a page waits on: what it got, or why it failed, and how long it took. A ready read
  * marked `isStale` is the previous key's answer, shown while the current key's read runs. */

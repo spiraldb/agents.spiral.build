@@ -1,4 +1,4 @@
-import { api } from "../spiral/session.ts";
+import { api } from "../spiral/api.ts";
 import { conversationTitle } from "./conversations.ts";
 import { num, rowsOf, str, useLoad, type Loaded } from "./load.ts";
 import { projectApi } from "./projects.ts";

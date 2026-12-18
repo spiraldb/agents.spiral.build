@@ -26,6 +26,12 @@ server {
     gzip_min_length 1024;
     gzip_types application/json application/javascript text/css image/svg+xml;
     location = /healthz { access_log off; return 204; }
+    # appkit's session report, `SessionResponse` JSON.
+    location = /session {
+        proxy_pass ${AGENT_TRACES_BACKEND_ORIGIN};
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
     location /oauth/ {
         proxy_pass ${AGENT_TRACES_BACKEND_ORIGIN};
         proxy_set_header Host $host;

@@ -6,7 +6,7 @@ import { Link } from "react-router-dom";
 
 import type { NamedSeries } from "../data/activity.ts";
 import type { Loaded } from "../data/load.ts";
-import { projectPath, useProjects } from "../data/projects.ts";
+import { projectPath, useOpenProject, useProjects } from "../data/projects.ts";
 import { PRESETS, type PresetId, type useSelection } from "../data/selection.ts";
 import { agentName, personName, repoName } from "../format.ts";
 
@@ -15,6 +15,7 @@ type SelectionControls = ReturnType<typeof useSelection>;
 /** A missing table and a table the viewer cannot read both return 404. */
 export function EventsUnavailable({ title, onRetry }: { title: string; onRetry: () => void }) {
   const { current, projects } = useProjects();
+  const openProject = useOpenProject();
   const demo = projects.find((p) => p.isDemo);
   return (
     <Page layout="workspace" title={title}>
@@ -22,7 +23,7 @@ export function EventsUnavailable({ title, onRetry }: { title: string; onRetry: 
         {!current?.isDemo && <p>The Project needs setup or you lack read access to its events table.</p>}
         <div className="at-toolbar">
           {!current?.isDemo && <Button variant="primary" asChild><Link to={projectPath("/setup")}>Set up agents</Link></Button>}
-          {!current?.isDemo && demo && <Button asChild><Link to={projectPath("/sessions", demo.id)}>View sample data</Link></Button>}
+          {!current?.isDemo && demo && <Button onClick={() => openProject(demo.id, "/sessions")}>View sample data</Button>}
           <Button onClick={onRetry}>Try again</Button>
         </div>
       </Callout>

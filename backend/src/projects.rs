@@ -1,24 +1,24 @@
 //! Projects: the demo, which the replay fills, and the viewer's own Spiral Projects that this
 //! app's installation reaches, which agents fill through the OTLP receiver.
 //!
-//! Every page's route names its Project (`/api/projects/{project}/...`). Tenant reads use the
+//! Every page's API route names its Project (`/api/projects/{project}/...`); the page's own
+//! addresses do not, and `/session` lists the Projects it may switch between. Tenant reads use the
 //! viewer's credential; a Project they cannot read answers like a missing one. The shared demo
 //! reads as the app's installation for viewers with an active Agents installation. Only the demo
 //! has the backend's in-memory copies; a tenant's pages read its tables. The load generator
 //! replays into the demo or any connected Project (`control`).
 
 use std::collections::HashMap;
-use std::iter::once;
 
 use axum::Json;
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::HeaderMap;
 use axum::http::request::Parts;
-use futures::TryStreamExt as _;
 use serde_json::{Value, json};
 
 use crate::auth::INSTALLATION_SCOPES;
 use crate::log;
+use crate::reads::read_head;
 use crate::server::{ApiError, AppState};
 
 /// The Project a request names in its path, and whether it is the demo.
@@ -60,23 +60,22 @@ fn missing_scopes(approved: &[String]) -> Vec<&'static str> {
         .collect()
 }
 
-/// `GET /api/projects`: the viewer's Projects that this app's installation in their Organization
-/// reaches, then the demo, as `{projects: [{id, isDemo, lastExportAt}], demo, access}`.
-/// `lastExportAt` is when the Project's keys last delivered an export, in milliseconds, or null:
-/// one PostgreSQL read tells the pages whether a Project has had events without scanning it.
-/// `access` describes Project access and lists the scopes that the installation lacks.
-/// It links to the installation in Spiral Studio when Spiral supplies a URL.
-pub async fn list(
+/// `GET /api/viewer`: what the signed-in viewer may do in the app, as `{isAdmin, access}`.
+/// `isAdmin` is whether they administer the app (the publisher's members). `access` describes
+/// which of the Organization's Projects the installation reaches and the scopes it lacks, and
+/// links to the installation in Spiral Studio when Spiral supplies a URL. `/session` lists the
+/// Projects themselves.
+pub async fn viewer(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let caller = state.auth.caller(&headers)?;
     let client = state.auth.client(&caller)?;
-    let demo = state.config.platform.project.clone();
     let installations = client.installations();
-    let (installation, configuration_url) = tokio::join!(
+    let (installation, configuration_url, admin) = tokio::join!(
         installations.for_user(),
-        configuration_url(&state, &caller.organization)
+        configuration_url(&state, &caller.organization),
+        state.auth.admin(&headers),
     );
     let installation = installation.map_err(ApiError::internal)?;
     let info = installation
@@ -85,42 +84,32 @@ pub async fn list(
     let missing = info
         .map(|info| missing_scopes(&info.approved_scopes))
         .unwrap_or_default();
-    let mut ids: Vec<String> = match &installation {
-        Some(installation) => installation
-            .projects()
-            .stream()
-            .map_ok(|project| project.id().to_string())
-            .try_collect()
-            .await
-            .map_err(ApiError::internal)?,
-        None => Vec::new(),
-    };
-    ids.retain(|id| *id != demo);
-    ids.sort();
-    let listed: Vec<String> = ids.iter().cloned().chain(once(demo.clone())).collect();
-    let last_exports = state
-        .store
-        .last_exports(&listed)
-        .await
-        .map_err(ApiError::internal)?;
-    let projects: Vec<Value> = listed
-        .iter()
-        .map(|id| {
-            json!({
-                "id": id,
-                "isDemo": *id == demo,
-                "lastExportAt": last_exports.get(id).map(|at| at.timestamp_millis()),
-            })
-        })
-        .collect();
     Ok(Json(json!({
-        "projects": projects,
-        "demo": demo,
+        "isAdmin": admin.is_ok(),
         "access": {
             "allProjects": info.and_then(|info| info.approved_all_projects).unwrap_or(false),
             "configurationUrl": configuration_url,
             "missingScopes": missing,
         },
+    })))
+}
+
+/// `GET /api/projects/{project}/summary`: `{lastExportAt}`, when the Project's keys last delivered
+/// an export, in milliseconds, or null. One PostgreSQL read tells the pages whether a Project has
+/// had events without scanning it; the viewer must be able to read the Project first.
+pub async fn summary(
+    State(state): State<AppState>,
+    scope: ProjectScope,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    read_head(&state, &headers, &scope.id).await?;
+    let last_exports = state
+        .store
+        .last_exports(std::slice::from_ref(&scope.id))
+        .await
+        .map_err(ApiError::internal)?;
+    Ok(Json(json!({
+        "lastExportAt": last_exports.get(&scope.id).map(|at| at.timestamp_millis()),
     })))
 }
 

@@ -1,10 +1,17 @@
-import { useSyncExternalStore } from "react";
+import { useSpiralApp } from "@spiraldb/appkit";
+import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useNavigate } from "react-router-dom";
 
-import { api } from "../spiral/session.ts";
+import { api } from "../spiral/api.ts";
 
-/** A Project the pages can show: the replayed demo, or one of the viewer's own. */
+/**
+ * The Projects the pages can show and the one they show, as `SpiralApp` reports them. Addresses
+ * name no Project: `SpiralApp`'s switcher chooses it, and a session's page reports its own. The
+ * data modules read the Project from here, outside React.
+ */
 export interface ProjectChoice {
   id: string;
+  name?: string;
   isDemo: boolean;
   /** When the Project's keys last delivered an export, in milliseconds; undefined if never. */
   lastExportAt?: number;
@@ -21,89 +28,24 @@ export interface ProjectAccess {
 }
 
 export interface ProjectsState {
-  status: "loading" | "ready" | "error";
-  /** The viewer's own Projects, then the demo. */
+  /** `ready` once the Project on screen and its summary are known. */
+  status: "loading" | "ready";
+  /** The viewer's own Projects, then the demos. */
   projects: ProjectChoice[];
-  /** The Project the URL names, or before one does, the one `/` opens. */
+  /** The Project on screen. */
   current?: ProjectChoice;
+  /** What a signed-in viewer may do: their installation's access, and whether they administer the app. */
   access?: ProjectAccess;
-  error?: string;
+  isAdmin: boolean;
 }
 
-const STORAGE_KEY = "agents.project";
-
-let state: ProjectsState = { status: "loading", projects: [] };
+let state: ProjectsState = { status: "loading", projects: [], isAdmin: false };
 const listeners = new Set<() => void>();
+let refreshSession: () => Promise<void> = async () => {};
 
 function publish(next: ProjectsState) {
   state = next;
   for (const listener of listeners) listener();
-}
-
-function saved(): string | undefined {
-  try {
-    return localStorage.getItem(STORAGE_KEY) ?? undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Reads the Projects the viewer can pick. Keeps the current choice while it is still listed,
- * else the one opened last, else the viewer's first own Project, else the demo.
- */
-export async function loadProjects(): Promise<void> {
-  try {
-    const got = await api<{ projects: (ProjectChoice & { lastExportAt: number | null })[]; access: ProjectAccess }>("/api/projects");
-    const projects = got.projects.map((p): ProjectChoice => ({ id: p.id, isDemo: p.isDemo, lastExportAt: p.lastExportAt ?? undefined }));
-    const find = (id: string | undefined) => projects.find((p) => p.id === id);
-    const current = find(state.current?.id) ?? find(saved()) ?? projects.find((p) => !p.isDemo) ?? projects[0];
-    publish({ status: "ready", projects, current, access: got.access });
-  } catch (e) {
-    publish({ ...state, status: "error", error: e instanceof Error ? e.message : String(e) });
-  }
-}
-
-/** Makes `id` the Project the pages read, as its URL names it, and remembers it for `/`. Only
- * the URL's Project scope calls this: elsewhere, navigate to `projectPath`. */
-export function selectProject(id: string): void {
-  const current = state.projects.find((p) => p.id === id);
-  if (!current || current === state.current) return;
-  try {
-    localStorage.setItem(STORAGE_KEY, id);
-  } catch {
-    // The choice lasts for this page only.
-  }
-  publish({ ...state, current });
-}
-
-/** The demo's part of the app's addresses, in place of its Project ID. Spiral ends every Project
- * ID it generates with six characters after a dash, so this names no Project. */
-const DEMO_SEGMENT = "sample-data";
-
-/** The part of the app's addresses that names `project`. */
-export function projectSegment(project: ProjectChoice): string {
-  return project.isDemo ? DEMO_SEGMENT : encodeURIComponent(project.id);
-}
-
-/** The Project among `projects` that the address part `segment` names. */
-export function projectAt(projects: ProjectChoice[], segment: string): ProjectChoice | undefined {
-  return projects.find((p) => (segment === DEMO_SEGMENT ? p.isDemo : p.id === segment));
-}
-
-/** The app's page `path` in Project `id`, by default the current one: `/sessions` becomes
- * `/projects/<project>/sessions`, and the demo's `/projects/sample-data/sessions`. */
-export function projectPath(path: string, id = state.current?.id): string {
-  if (!id) throw new Error("No project is selected.");
-  const project = state.projects.find((p) => p.id === id);
-  return `/projects/${project ? projectSegment(project) : encodeURIComponent(id)}${path}`;
-}
-
-/** `path` in the current Project's API: `/activity` becomes `/api/projects/<project>/activity`. */
-export function projectApi(path: string): string {
-  const id = state.current?.id;
-  if (!id) throw new Error("No project is selected.");
-  return `/api/projects/${encodeURIComponent(id)}${path}`;
 }
 
 export function useProjects(): ProjectsState {
@@ -116,13 +58,78 @@ export function useProjects(): ProjectsState {
   );
 }
 
-/** How the dropdown names a Project. */
-export function projectName(project: ProjectChoice): string {
-  return project.isDemo ? "Sample data" : project.id;
+/** Reads the Projects again: the session's list, the viewer's access and the summary of the one on screen. */
+export async function loadProjects(): Promise<void> {
+  await refreshSession();
+  await Promise.all([loadViewer(), state.current ? loadSummary(state.current) : undefined]);
 }
 
-/** The page a Project opens on, under `projectPath`: its sessions once it has had events, else its
- * setup. The demo always has sessions. */
+async function loadViewer(): Promise<void> {
+  const viewer = await api<{ isAdmin: boolean; access: ProjectAccess }>("/api/viewer").catch(() => undefined);
+  publish({ ...state, isAdmin: viewer?.isAdmin ?? false, access: viewer?.access });
+}
+
+const summaries = new Map<string, number | undefined>();
+
+async function loadSummary(project: ProjectChoice): Promise<void> {
+  const summary = await api<{ lastExportAt: number | null }>(projectApi("/summary", project.id)).catch(() => undefined);
+  const lastExportAt = summary?.lastExportAt ?? undefined;
+  summaries.set(project.id, lastExportAt);
+  if (state.current?.id !== project.id) return;
+  const current = { ...project, lastExportAt };
+  publish({ ...state, status: "ready", current, projects: state.projects.map((p) => (p.id === current.id ? current : p)) });
+}
+
+/**
+ * Keeps the store in step with `SpiralApp`: its session's Projects, the Project on screen and, for
+ * a signed-in viewer, what they may do. Render it once, inside `SpiralApp`.
+ */
+export function ProjectsFromSession() {
+  const app = useSpiralApp();
+  const { session, project } = app;
+  refreshSession = app.refreshSession;
+  const signedIn = session.status === "signed-in";
+  useEffect(() => {
+    const projects = session.projects.map((p): ProjectChoice => ({ ...p, lastExportAt: summaries.get(p.id) }));
+    const current = projects.find((p) => p.id === project?.id);
+    const known = current && summaries.has(current.id);
+    publish({ ...state, projects, current, status: known ? "ready" : "loading" });
+    if (current && !known) void loadSummary(current);
+  }, [session, project]);
+  useEffect(() => {
+    if (signedIn) void loadViewer();
+    else publish({ ...state, isAdmin: false, access: undefined });
+  }, [signedIn]);
+  return null;
+}
+
+/** The pages' addresses name no Project, so a page's path is its address. */
+export function projectPath(path: string): string {
+  return path;
+}
+
+/** Opens `path` in Project `id`, as choosing it in the switcher does. */
+export function useOpenProject(): (id: string, path: string) => void {
+  const { selectProject } = useSpiralApp();
+  const navigate = useNavigate();
+  return useCallback((id: string, path: string) => {
+    selectProject(id);
+    navigate(path);
+  }, [selectProject, navigate]);
+}
+
+/** `path` in a Project's API, by default the one on screen: `/activity` becomes `/api/projects/<project>/activity`. */
+export function projectApi(path: string, id = state.current?.id): string {
+  if (!id) throw new Error("No project is selected.");
+  return `/api/projects/${encodeURIComponent(id)}${path}`;
+}
+
+/** How the pages name a Project. */
+export function projectName(project: ProjectChoice): string {
+  return project.name ?? project.id;
+}
+
+/** The page a Project opens on: its sessions once it has had events, else its setup. A demo always has sessions. */
 export function homePath(project: ProjectChoice): string {
   return project.isDemo || project.lastExportAt !== undefined ? "/sessions" : "/setup";
 }

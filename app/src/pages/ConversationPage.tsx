@@ -1,4 +1,4 @@
-import { Icon, Page } from "@spiraldb/appkit";
+import { Icon, Page, SignInRequired, useProjectOnScreen } from "@spiraldb/appkit";
 import { Button, CopyButton, Skeleton, Tabs } from "@spiraldb/react/controls";
 import { useMemo, useState } from "react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
@@ -13,7 +13,7 @@ import { TraceList } from "../components/TraceList.tsx";
 import { Transcript, startOf, timeOf, usageOf } from "../components/Transcript.tsx";
 import { conversationUrl, loadConversation, sessionsOf, transcriptMarkdown, type Conversation } from "../data/conversations.ts";
 import { useLoad } from "../data/load.ts";
-import { projectPath } from "../data/projects.ts";
+import { useProjects } from "../data/projects.ts";
 import { isFailure } from "../data/sessionEvents.ts";
 import { loadTrace, loadTraces, similarUrl, traceUrl, type Trace } from "../data/traces.ts";
 import { agentName, clock, compact, duration, harnessKey, personName, repoName, shortId } from "../format.ts";
@@ -33,13 +33,19 @@ export function ConversationPage() {
   const navigate = useNavigate();
   const since = Number(params.get("since")) || undefined;
   const fromMs = since === undefined ? undefined : since - LOOKBACK_MS;
-  const url = conversationUrl(id, fromMs);
+  // The Project on screen when the page opened is where the session most likely is.
+  const { current } = useProjects();
+  const [hint] = useState(current?.id);
+  const url = conversationUrl(id, fromMs, hint);
   const loaded = useLoad(url, () => loadConversation(id, url));
   const conversation = loaded.status === "ready" ? loaded.value : undefined;
+  useProjectOnScreen(conversation?.project);
+  const missing = loaded.status === "error" && loaded.httpStatus === 404;
   const title = link.title ?? firstTitle(conversation) ?? `Session ${shortId(id)}`;
   const call = callOf(params.get("call"));
   const traceId = params.get("trace") ?? undefined;
-  const trace = useLoad(traceId ? traceUrl(traceId) : undefined, () => loadTrace(traceUrl(traceId!)));
+  const traceAt = traceId && conversation ? traceUrl(traceId, conversation.project) : undefined;
+  const trace = useLoad(traceAt, () => loadTrace(traceAt!));
   const view = params.get("view") ?? (call ? "timeline" : "transcript");
   const setParam = (name: string, value: string) =>
     setParams(
@@ -56,10 +62,20 @@ export function ConversationPage() {
     <Page
       layout="workspace"
       title={loaded.status === "loading" && !link.title ? <Skeleton width="min(480px, 60%)" /> : clipTitle(title)}
-      back={{ label: "Sessions", onClick: () => navigate(projectPath(`/sessions${link.back ?? ""}`)) }}
+      back={{ label: "Sessions", onClick: () => navigate(`/sessions${link.back ?? ""}`) }}
       actions={conversation && <CopyButton label="Copy the transcript as Markdown" value={transcriptMarkdown(title, sessionsOf(conversation)[0]?.events ?? [])} />}
     >
-      <LoadState loaded={loaded} what="the session" />
+      {missing ? (
+        // Outside the Projects this viewer can open, a session answers as if it did not exist:
+        // a visitor is asked to sign in, and anyone else is told it was not found.
+        <>
+          <SignInRequired />
+          <p className="at-note">
+            No session {shortId(id)} in your Projects{since === undefined ? "" : " in the time read"}.
+            {readEarlier && <Button variant="ghost" size="sm" onClick={readEarlier}>Read a day earlier</Button>}
+          </p>
+        </>
+      ) : <LoadState loaded={loaded} what="the session" />}
       {loaded.status === "loading" && <SessionSkeleton />}
       {conversation && (conversation.events.length === 0 ? <p className="at-note">This session has no events in the read.</p> : <ConversationBody conversation={conversation} view={view} onView={(v) => setParam("view", v)} call={call} promptAt={Number(params.get("prompt")) || undefined} trace={trace.status === "ready" ? trace.value : undefined} readEarlier={readEarlier} />)}
       <ReadTime reads={[loaded]} />

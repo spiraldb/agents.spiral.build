@@ -1,7 +1,7 @@
-import { DangerButton, List, ListItem, Page, Section } from "@spiraldb/appkit";
+import { DangerButton, List, ListItem, Page, Section, SignInRequired, useSpiralApp } from "@spiraldb/appkit";
 import { Button, Callout, SearchField, Skeleton, Spinner, Status } from "@spiraldb/react/controls";
 import { useCallback, useEffect, useState } from "react";
-import { Link, useNavigate, useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 
 import { AgentSetup } from "./AgentSetup.tsx";
 
@@ -9,9 +9,9 @@ import { conversationPath } from "../components/ConversationTable.tsx";
 import { conversationsUrl, conversationTitle, loadConversations, type ConversationSummary } from "../data/conversations.ts";
 import { useNow } from "../data/now.ts";
 import { pollLoop } from "../data/poll.ts";
-import { loadProjects, projectApi, projectPath, useProjects, type ProjectChoice } from "../data/projects.ts";
+import { loadProjects, projectApi, useOpenProject, useProjects, type ProjectChoice } from "../data/projects.ts";
 import { agentName, ago, compact, shortId } from "../format.ts";
-import { api, ApiError } from "../spiral/session.ts";
+import { api, ApiError } from "../spiral/api.ts";
 
 interface ConnectStatus {
   ready: boolean;
@@ -22,6 +22,7 @@ interface ConnectStatus {
 
 /** Sample data is read-only. Setup starts with a Project that can receive events. */
 export function SetupPage() {
+  const { session } = useSpiralApp();
   const { current, access } = useProjects();
   const [search, setSearch] = useSearchParams();
   // Studio opens in another tab. Check the grant again when the viewer returns.
@@ -34,6 +35,8 @@ export function SetupPage() {
   }, [refreshOnFocus]);
   // Studio sends the viewer back here with the request that created their new Project.
   const requestId = search.get("request_id");
+  // Setting up needs a signed-in viewer whose Organization has installed Agents.
+  if (session.status !== "signed-in" || session.installation?.status !== "active") return <SignInRequired />;
   if (requestId) return <FinishNewProject requestId={requestId} onDone={() => setSearch({}, { replace: true })} />;
   if (!current || current.isDemo) return <ChooseProject />;
   return <ProjectSetup key={current.id} project={current} />;
@@ -51,7 +54,7 @@ const FINISH_EVERY_MS = 2000;
 
 /** Back from Studio: connect the Project the viewer approved, once Spiral has created it. */
 function FinishNewProject({ requestId, onDone }: { requestId: string; onDone: () => void }) {
-  const navigate = useNavigate();
+  const openProject = useOpenProject();
   const [finishing, setFinishing] = useState<Finishing>({ kind: "waiting" });
   useEffect(() => {
     let stopped = false;
@@ -67,7 +70,7 @@ function FinishNewProject({ requestId, onDone }: { requestId: string; onDone: ()
         if (stopped) return;
         if (got.status === "ready" && got.projectId) {
           await loadProjects();
-          navigate(projectPath("/setup", got.projectId), { replace: true });
+          openProject(got.projectId, "/setup");
           return;
         }
         if (got.status === "rejected") {
@@ -181,7 +184,7 @@ const SEARCH_FROM = 8;
 
 /** The viewer's Projects to set up: a search field over a list that scrolls on its own. */
 function ProjectPicker({ projects }: { projects: ProjectChoice[] }) {
-  const navigate = useNavigate();
+  const openProject = useOpenProject();
   const [query, setQuery] = useState("");
   const needle = query.trim().toLowerCase();
   const matches = needle ? projects.filter((project) => project.id.includes(needle)) : projects;
@@ -193,7 +196,7 @@ function ProjectPicker({ projects }: { projects: ProjectChoice[] }) {
           value={query}
           onValueChange={setQuery}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && matches.length === 1) navigate(projectPath("/setup", matches[0].id));
+            if (event.key === "Enter" && matches.length === 1) openProject(matches[0].id, "/setup");
           }}
         />
       )}
@@ -201,7 +204,7 @@ function ProjectPicker({ projects }: { projects: ProjectChoice[] }) {
         <ul className="at-list at-projects">
           {matches.map((project) => (
             <li key={project.id}>
-              <button type="button" onClick={() => navigate(projectPath("/setup", project.id))}>
+              <button type="button" onClick={() => openProject(project.id, "/setup")}>
                 <code>{project.id}</code>
                 <span>Set up</span>
               </button>
