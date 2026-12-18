@@ -10,9 +10,9 @@ const signedIn = {
   installation: { status: "active" },
   projects: [team, demo],
 };
-const visitor = { status: "anonymous", projects: [] };
+const visitor = { status: "anonymous", projects: [demo] };
 
-/** Answers `/session` as the backend would, and the API's reads as an empty team Project and a sample. */
+/** Answers `/session` as the app's Worker would, and the API's reads as an empty team Project and a sample. */
 async function serve(page: Page, session: unknown = signedIn, access: Record<string, unknown> = { allProjects: false, configurationUrl: "https://studio.example/agents" }) {
   await page.route("**/session", (route) => route.fulfill({ json: session }));
   await page.route("**/api/**", (route) => {
@@ -45,21 +45,19 @@ async function inSample(page: Page) {
 }
 const sample = "/sessions";
 
-test("A visitor sees the splash at home and signs in to explore", async ({ page }) => {
+test("A visitor sees the splash at home and can explore the demo without signing in", async ({ page }) => {
   await serve(page, visitor);
   await page.goto("/");
   await expect(page.getByRole("button", { name: "Sign in with Spiral" })).toBeVisible();
-  // The demo needs a signed-in viewer, so the splash offers no way in without signing in.
-  await expect(page.getByRole("link", { name: "Explore the demo" })).toHaveCount(0);
+  await page.getByRole("link", { name: "Explore the demo" }).click();
+  await expect(page).toHaveURL("/sessions");
+  await expect(page.getByText("This is a read-only demo.")).toBeVisible();
+  await expect(page.getByText("Sample session")).toBeVisible();
+  await expect(page.getByRole("button", { name: "Project: Sample data" })).toBeVisible();
 });
 
-test("A session link asks a visitor to sign in", async ({ page }) => {
+test("A demo session opens for a visitor, in its Project, from an address that names none", async ({ page }) => {
   await serve(page, visitor);
-  await page.goto("/sessions/private-session");
-  await expect(page.getByRole("button", { name: "Sign in with Spiral" })).toBeVisible();
-});
-
-test("A signed-in viewer opens a session in its Project from an address that names none", async ({ page }) => {
   await page.route("**/api/sessions/one?*", (route) => {
     return route.fulfill({ json: {
       project: "demo",
@@ -71,6 +69,13 @@ test("A signed-in viewer opens a session in its Project from an address that nam
   await expect(page.getByText("Fix a flaky test").first()).toBeVisible();
   await expect(page.getByRole("button", { name: "Project: Sample data" })).toBeVisible();
   await expect(page).toHaveURL(`/sessions/one?since=${lastExport}`);
+});
+
+test("A session the Worker conceals asks a visitor to sign in", async ({ page }) => {
+  await serve(page, visitor);
+  await page.route("**/api/sessions/**", (route) => route.fulfill({ status: 404, json: { detail: "Not Found" } }));
+  await page.goto("/sessions/private-session");
+  await expect(page.getByRole("button", { name: "Sign in with Spiral" })).toBeVisible();
 });
 
 test("The app declares no icon of its own and frames its pages in SpiralApp", async ({ page }) => {
