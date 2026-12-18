@@ -144,17 +144,16 @@ async fn can_change(state: &AppState, caller: &Caller, project: &str, fresh: boo
     allowed
 }
 
-/// Admit an administrator to `scope`'s replay: the demo's as a demo viewer, another Project's
-/// only if they can read or manage it, else 404 like a missing route.
+/// Admit an administrator to `scope`'s replay: the demo's, or another Project's only if they can
+/// read or manage it, else 404 like a missing route.
 async fn admit(
     state: &AppState,
     scope: &ProjectScope,
     headers: &HeaderMap,
 ) -> Result<Caller, ApiError> {
     let caller = state.auth.admin(headers).await?;
-    if scope.is_demo {
-        state.auth.admit_demo(headers).await?;
-    } else {
+    // The demo's administrators are the publisher's members, whom `admin` admitted.
+    if !scope.is_demo {
         let (readable, manage) = tokio::join!(
             read_table(state, headers, &scope.id, LIVE),
             may_manage(state, headers, &scope.id)
@@ -249,9 +248,6 @@ pub async fn put_replayer(
     body: Bytes,
 ) -> Result<Json<Value>, ApiError> {
     let change = Change::parse(&body)?;
-    if !state.auth.same_origin(&headers) {
-        return Err(ApiError::new(403, "change the replayer from the app"));
-    }
     let caller = admit(&state, &scope, &headers).await?;
     let project = &scope.id;
     if !can_change(&state, &caller, project, true).await {

@@ -192,15 +192,15 @@ pub(crate) fn timestamp_literal(nanos: i64) -> Result<Expr> {
     Ok(Expr::decode(literal.encode_to_vec().as_slice())?)
 }
 
-/// Table `name` of Project `project` as the viewer reads it: the demo as the app's installation,
-/// any other Project with the viewer's own credential. A 404 when the viewer cannot read it.
+/// Table `name` of Project `project` as the viewer reads it, with the token the Worker forwarded:
+/// the viewer's own, or for the demo one narrowed to it. A 404 when the viewer cannot read it.
 pub(crate) async fn read_table(
     state: &AppState,
     headers: &HeaderMap,
     project: &str,
     name: &str,
 ) -> Result<Table, ApiError> {
-    let client = state.auth.read_client(headers, project).await?;
+    let client = state.auth.read_client(headers)?;
     open_table(&client, project, name).await
 }
 
@@ -211,7 +211,7 @@ pub(crate) async fn read_head(
     headers: &HeaderMap,
     project: &str,
 ) -> Result<BranchHead, ApiError> {
-    let client = state.auth.read_client(headers, project).await?;
+    let client = state.auth.read_client(headers)?;
     let not_readable = |_| ApiError::new(404, format!("{project} is not readable"));
     client
         .project(project)

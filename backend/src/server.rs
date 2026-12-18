@@ -21,7 +21,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use crate::activity;
-use crate::auth::{self, Auth};
+use crate::auth::Auth;
 use crate::calls;
 use crate::config::{Config, Migrations};
 use crate::control::{self, Decisions};
@@ -144,24 +144,11 @@ pub fn router(state: AppState) -> Router {
             .layer(middleware::from_fn(no_store))
             .with_state(state);
     }
-    // The page's API renews a due access token as it serves a request. `/session` renews itself,
-    // and the sign-in routes set the session's cookies themselves, which a renewal must not undo.
-    let api = Router::new()
+    Router::new()
         .route("/api/viewer", get(projects::viewer))
-        .route(
-            "/api/sessions/{conversation_id}",
-            get(conversations::locate),
-        )
         .route("/api/new-projects", post(new_projects::propose))
         .route("/api/new-projects/{request_id}", post(new_projects::finish))
         .nest("/api/projects/{project}", project_routes())
-        .layer(middleware::from_fn_with_state(state.clone(), auth::renew));
-    Router::new()
-        .route("/oauth/cookie/login", post(auth::login))
-        .route("/oauth/cookie/callback", get(auth::callback))
-        .route("/oauth/cookie/logout", post(auth::logout))
-        .route("/session", get(auth::session))
-        .merge(api)
         .merge(otlp_routes())
         .route("/api/readiness", get(readiness))
         .fallback(|| async { ApiError::new(404, "Not Found") })
@@ -240,7 +227,7 @@ pub async fn serve(config: Config) -> Result<()> {
     tokio::spawn(store.clone().close_idle_connections());
     let config = Arc::new(config);
     let state = AppState {
-        auth: Arc::new(Auth::new(&config)?),
+        auth: Arc::new(Auth::new(&config)),
         store: store.clone(),
         decisions: Arc::new(Decisions::default()),
         config: Arc::clone(&config),

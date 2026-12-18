@@ -12,7 +12,6 @@ name = "agent-traces"
 path = "src/main.rs"
 
 [dependencies]
-aes-gcm = "0.10"
 anyhow = "1"
 arrow-array = "60.2"
 arrow-buffer = "60.2"
@@ -28,7 +27,6 @@ deadpool-postgres = "0.14"
 flate2 = "1"
 futures = "0.3"
 gethostname = "1"
-hkdf = "0.12"
 # The OTLP/HTTP messages agents export, in protobuf or the OTLP JSON encoding.
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "logs", "trace", "with-serde"] }
 parking_lot = "0.12"

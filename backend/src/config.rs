@@ -4,8 +4,6 @@ use std::env;
 use std::fs;
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use url::Url;
 
 /// Where Spiral is and who the backend acts as there: what every command needs.
@@ -75,17 +73,14 @@ pub enum Migrations {
     Verify,
 }
 
-/// Everything `serve` needs: the platform, the browser origin, cookies, the database and where
-/// the replayer exports.
+/// Everything `serve` needs: the platform, the app's public origin, the database and where the
+/// replayer exports.
 #[derive(Clone, Debug)]
 pub struct Config {
     pub platform: Platform,
-    /// The exact browser origin; sign-in redirects only to `<origin>/oauth/cookie/callback`.
+    /// The app's public origin, where its Worker serves the page: agents export to
+    /// `<origin>/v1/logs`, and Spiral Studio returns to `<origin>/setup`.
     pub origin: String,
-    /// The OAuth audience of user sessions: the API unless the stack grants another.
-    pub resource: String,
-    pub scandal_audience: String,
-    pub cookie_key: Vec<u8>,
     pub database_url: String,
     pub migrations: Migrations,
     pub bind: String,
@@ -102,15 +97,6 @@ pub struct Config {
 impl Config {
     pub fn from_env() -> Result<Self> {
         let platform = Platform::from_env()?;
-        let cookie_key = STANDARD
-            .decode(required("AGENT_TRACES_BROWSER_COOKIE_KEY")?)
-            .ok()
-            .filter(|key| key.len() == 64)
-            .ok_or_else(|| {
-                anyhow!(
-                    "AGENT_TRACES_BROWSER_COOKIE_KEY must be 64 random bytes in standard base64"
-                )
-            })?;
         let run_replayer = optional("AGENT_TRACES_REPLAYER").as_deref().unwrap_or("on") == "on";
         let serve_app = optional("AGENT_TRACES_APP").as_deref().unwrap_or("on") == "on";
         // Only a dedicated replayer starts the indexer by default.
@@ -137,11 +123,6 @@ impl Config {
             otlp_endpoint: optional("AGENT_TRACES_OTLP_ENDPOINT")
                 .unwrap_or_else(|| format!("{origin}/v1/logs")),
             origin,
-            resource: optional("AGENT_TRACES_PLATFORM_RESOURCE_URL")
-                .unwrap_or_else(|| platform.api_url.clone()),
-            scandal_audience: optional("AGENT_TRACES_SCANDAL_AUDIENCE")
-                .unwrap_or_else(|| platform.scandal_url.clone()),
-            cookie_key,
             database_url: required("AGENT_TRACES_DATABASE_URL")?,
             migrations,
             bind: optional("AGENT_TRACES_BIND").unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
@@ -150,10 +131,6 @@ impl Config {
             serve_app,
             platform,
         })
-    }
-
-    pub fn secure_cookies(&self) -> bool {
-        self.origin.starts_with("https://")
     }
 }
 

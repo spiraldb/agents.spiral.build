@@ -1068,51 +1068,6 @@ pub async fn conversation(
     ))
 }
 
-/// `GET /api/sessions/{id}`: session `id` from whichever Project the viewer may open holds it,
-/// as `/conversations/{id}` answers, with its `project`. The page's addresses name no Project, so
-/// a shared link opens for whoever can read it. `?project=` names the Project to try first, the
-/// one on screen; the others follow in the Project switcher's order. Nothing found is 404.
-pub async fn locate(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(conversation_id): Path<String>,
-    Query(query): Query<HashMap<String, String>>,
-) -> Result<Json<Value>, ApiError> {
-    let caller = state.auth.caller(&headers)?;
-    let selection = Selection {
-        agent: None,
-        user: None,
-        repo: None,
-        ..Selection::from_query(&query, Some(CONVERSATION_SPAN_MS))?
-    };
-    let mut candidates = state.auth.openable(&caller).await?;
-    if let Some(hint) = query.get("project")
-        && let Some(at) = candidates.iter().position(|id| id == hint)
-    {
-        let first = candidates.remove(at);
-        candidates.insert(0, first);
-    }
-    for project in candidates {
-        // A Project without readable events cannot hold it.
-        let Ok(table) = read_table(&state, &headers, &project, LIVE).await else {
-            continue;
-        };
-        let mut found = read_conversation(&table, &selection, &conversation_id)
-            .await
-            .map_err(ApiError::internal)?;
-        let has_rows = found["rows"].as_object().is_some_and(|columns| {
-            columns
-                .values()
-                .any(|values| values.as_array().is_some_and(|rows| !rows.is_empty()))
-        });
-        if has_rows {
-            found["project"] = json!(project);
-            return Ok(Json(found));
-        }
-    }
-    Err(ApiError::new(404, "Not Found"))
-}
-
 /// Conversation `id`'s rows in the selection and its outcome, as `/conversations/{id}` answers.
 async fn read_conversation(table: &Table, selection: &Selection, id: &str) -> Result<Value> {
     let observed = selection.filter()?;
