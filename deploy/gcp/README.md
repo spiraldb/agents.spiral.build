@@ -27,7 +27,7 @@ Every step below is for an operator.
    rm -r "${auth%/*}"
    ```
 
-   This registers the callback `https://agents.spiral.build/oauth/callback`, the scopes,
+   This registers the callback `https://agents.spiral.build/oauth/cookie/callback`, the scopes,
    and the public half of a new Application key, and approves the installation. Run it in a
    checkout without a local stack's `data/`: it writes `data/backend.env` and reuses an existing
    `data/app-key.json`. Keep the key only long enough to store it in Secret Manager.

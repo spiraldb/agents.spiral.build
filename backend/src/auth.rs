@@ -1,14 +1,18 @@
 //! Browser sign-in through the backend, so the browser never holds a Spiral token.
 //!
-//! The backend runs the authorization code flow with PKCE on the Application's public client
-//! registration. After the callback it checks that the user's token works for this Application's
-//! active installation in the user's Organization, then seals the session, the access token and
-//! the refresh grant in separate host-only HttpOnly cookies. One sign-in lasts up to seven days.
+//! It serves the session routes `@spiraldb/appkit` expects: `POST /oauth/cookie/login` (the form
+//! fields `returnTo` and `prompt`), `GET /oauth/cookie/callback`, `POST /oauth/cookie/logout` and
+//! `GET /session`. The backend runs the authorization code flow with PKCE on the Application's
+//! public client registration. After the callback it checks that the user's token works for this
+//! Application's active installation in the user's Organization, then seals the session, the
+//! access token and the refresh grant in separate host-only HttpOnly cookies. One sign-in lasts
+//! up to seven days.
 //!
 //! Tenant reads and permission checks use the user's delegated credential. The shared demo
 //! reads as the app's installation, after checking the viewer's own installation is active.
-//! When the access token expires, the browser asks `/api/browser/session` to redeem
-//! the refresh grant. Cookie-authenticated changes must come from the app's own origin.
+//! Any request renews a due access token from the refresh grant as it is served (`renew`), so
+//! the page renews nothing itself. Cookie-authenticated changes must come from the app's own
+//! origin.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -16,13 +20,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Result, anyhow};
-use axum::Form;
+use axum::extract::Request;
 use axum::extract::{Query, State};
 use axum::http::header::{CONTENT_TYPE, COOKIE, LOCATION, ORIGIN, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use axum::{Form, Json};
 use base64::Engine as _;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
+use futures::TryStreamExt as _;
 use hkdf::Hkdf;
 use parking_lot::Mutex;
 use rand::RngCore as _;
@@ -33,6 +40,8 @@ use sha2::{Digest, Sha256};
 use spiral::Client;
 use spiral::resources::applications::InstallationStatus;
 use spiral::resources::organization::OrganizationDetails;
+use std::sync::Arc;
+
 use tokio::sync::OnceCell;
 
 use crate::config::Config;
@@ -155,24 +164,6 @@ struct SignedIn {
     profile: Map<String, Value>,
 }
 
-/// The session's description for the page: who is signed in, with their profile.
-fn described(session: &Map<String, Value>) -> Map<String, Value> {
-    let mut found = session
-        .get("profile")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    found.insert(
-        "user".to_owned(),
-        session.get("user").cloned().unwrap_or(Value::Null),
-    );
-    found.insert(
-        "organization".to_owned(),
-        session.get("organization").cloned().unwrap_or(Value::Null),
-    );
-    found
-}
-
 /// The cookies a request carries, by name.
 pub fn cookies(headers: &HeaderMap) -> HashMap<String, String> {
     let mut found = HashMap::new();
@@ -211,19 +202,33 @@ pub struct Auth {
     demo_viewers: Mutex<HashMap<String, i64>>,
     /// The Organization of the app's own installation, which publishes the demo: Spiral's.
     publisher: OnceCell<String>,
+    /// Each refresh grant's redemption, by the grant's hash, kept for `RENEWAL_REUSE` seconds.
+    renewals: Mutex<HashMap<String, RenewalSlot>>,
 }
+
+/// A refresh grant's redemption: the issued tokens and the user's profile, or why it failed.
+type Renewal = Result<(Map<String, Value>, String, Map<String, Value>), (u16, String)>;
+
+/// A grant's redemption once it has run, with when it ran.
+type RenewalSlot = Arc<tokio::sync::Mutex<Option<(f64, Renewal)>>>;
+
+/// How long a grant's redemption serves the requests that still carry the grant. The page's
+/// parallel requests all arrive with it when the access token is due, and Spiral revokes the
+/// whole sign-in when a public client redeems a spent refresh token, so only the first redeems it.
+const RENEWAL_REUSE: f64 = 60.0;
 
 impl Auth {
     pub fn new(config: &Config) -> Result<Self> {
         Ok(Self {
             sealer: Sealer::new(&config.cookie_key),
-            callback: format!("{}/oauth/callback", config.origin),
+            callback: format!("{}/oauth/cookie/callback", config.origin),
             http: spiral::http::default_http_client()?,
             metadata: OnceCell::new(),
             clients: Mutex::new(HashMap::new()),
             demo_client: OnceCell::new(),
             demo_viewers: Mutex::new(HashMap::new()),
             publisher: OnceCell::new(),
+            renewals: Mutex::new(HashMap::new()),
             config: config.clone(),
         })
     }
@@ -327,8 +332,13 @@ impl Auth {
             .send()
             .await
             .map_err(ApiError::internal)?;
-        if response.status() != StatusCode::OK {
-            return Err(ApiError::new(401, "Spiral did not issue a token"));
+        match response.status() {
+            StatusCode::OK => {}
+            // The grant or the code was refused.
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => {
+                return Err(ApiError::new(401, "Spiral did not issue a token"));
+            }
+            _ => return Err(ApiError::new(503, "Spiral is unavailable; try again")),
         }
         let issued: Map<String, Value> = response
             .json()
@@ -356,11 +366,18 @@ impl Auth {
             .bearer_token(token)
             .build()
             .map_err(ApiError::internal)?;
-        let installation = client
-            .installations()
-            .for_user()
-            .await
-            .map_err(|_| ApiError::new(401, "the token was not accepted"))?;
+        let installation =
+            client
+                .installations()
+                .for_user()
+                .await
+                .map_err(|error| match error {
+                    // Spiral could not be reached; the token may still be good.
+                    spiral::Error::Http(_) => {
+                        ApiError::new(503, "Spiral is unavailable; try again")
+                    }
+                    _ => ApiError::new(401, "the token was not accepted"),
+                })?;
         let info = installation.as_ref().map(|found| found.info());
         let Some(info) = info.filter(|info| {
             info.application_id == self.config.platform.client_id
@@ -442,13 +459,13 @@ impl Auth {
             .ok()
     }
 
-    /// Seal a token response into the session's cookies; return the session's description.
+    /// Seal a token response into the session's cookies.
     fn signed_in(
         &self,
         headers: &mut HeaderMap,
         issued: &Map<String, Value>,
         session: &Map<String, Value>,
-    ) -> Value {
+    ) {
         let now = now_seconds();
         let session_expiry = int_of(session, "exp");
         let expires_in = issued
@@ -486,11 +503,98 @@ impl Auth {
                 false,
             );
         }
-        let mut description = described(session);
-        description.insert("project".to_owned(), json!(self.config.platform.project));
-        description.insert("accessExpiry".to_owned(), json!(access_expiry));
-        description.insert("sessionExpiry".to_owned(), json!(session_expiry));
-        Value::Object(description)
+    }
+
+    /// Redeem `refresh` once for the session's user, sharing the outcome with every request that
+    /// carries the same grant for `RENEWAL_REUSE` seconds. The redemption runs on its own task, so
+    /// a request the browser abandons still records it.
+    async fn redeem(self: &Arc<Self>, refresh: &str, session: &Map<String, Value>) -> Renewal {
+        let key = URL_SAFE_NO_PAD.encode(Sha256::digest(refresh.as_bytes()));
+        let slot = {
+            let mut renewals = self.renewals.lock();
+            let now = now();
+            // Forget redemptions past reuse; one in flight or never finished stays.
+            renewals.retain(|_, slot| {
+                slot.try_lock().map_or(true, |done| {
+                    !done
+                        .as_ref()
+                        .is_some_and(|(at, _)| now - at >= RENEWAL_REUSE)
+                })
+            });
+            Arc::clone(renewals.entry(key).or_default())
+        };
+        let mut slot = slot.lock_owned().await;
+        if let Some((at, renewal)) = slot.as_ref()
+            && now() - at < RENEWAL_REUSE
+        {
+            return renewal.clone();
+        }
+        let auth = Arc::clone(self);
+        let (refresh, session) = (refresh.to_owned(), session.clone());
+        tokio::spawn(async move {
+            let renewal = auth.redeem_now(&refresh, &session).await;
+            *slot = Some((now(), renewal.clone()));
+            renewal
+        })
+        .await
+        .unwrap_or_else(|error| Err((500, format!("renewing the session failed: {error}"))))
+    }
+
+    async fn redeem_now(&self, refresh: &str, session: &Map<String, Value>) -> Renewal {
+        async {
+            let issued = self
+                .tokens(&[("grant_type", "refresh_token"), ("refresh_token", refresh)])
+                .await?;
+            let token = issued["access_token"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            let signed_in = self.verify(&token).await?;
+            if Some(signed_in.user.as_str()) != session.get("user").and_then(Value::as_str)
+                || Some(signed_in.organization.as_str())
+                    != session.get("organization").and_then(Value::as_str)
+            {
+                return Err(ApiError::new(401, "the account changed; sign in again"));
+            }
+            Ok((issued, token, signed_in.profile))
+        }
+        .await
+        .map_err(|error: ApiError| {
+            let detail = error.detail.as_str().unwrap_or_default().to_owned();
+            (error.status.as_u16(), detail)
+        })
+    }
+
+    /// The Projects that a user's token and this app's installation in their Organization both
+    /// reach, sorted.
+    pub async fn own_projects(&self, token: &str) -> Result<Vec<String>, ApiError> {
+        let client = bearer_client(&self.config.platform, token).map_err(ApiError::internal)?;
+        let installation = client
+            .installations()
+            .for_user()
+            .await
+            .map_err(ApiError::internal)?;
+        let mut ids: Vec<String> = match &installation {
+            Some(installation) => installation
+                .projects()
+                .stream()
+                .map_ok(|project| project.id().to_string())
+                .try_collect()
+                .await
+                .map_err(ApiError::internal)?,
+            None => Vec::new(),
+        };
+        ids.sort();
+        Ok(ids)
+    }
+
+    /// The Projects a signed-in caller may open, the demo last: what `/session` lists.
+    pub async fn openable(&self, caller: &Caller) -> Result<Vec<String>, ApiError> {
+        let demo = &self.config.platform.project;
+        let mut ids = self.own_projects(&caller.token).await?;
+        ids.retain(|id| id != demo);
+        ids.push(demo.clone());
+        Ok(ids)
     }
 
     /// The signed-in user of a request, with a current access token, or 401.
@@ -833,21 +937,35 @@ pub async fn callback(
     Ok(redirect(&target, headers))
 }
 
-/// The session, renewing its access token from the refresh grant when it is due.
-pub async fn session(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, ApiError> {
-    let auth = &state.auth;
-    let cookies = cookies(&headers);
+/// A request's session, after renewing its access token from the refresh grant when it is due.
+pub enum Current {
+    /// No session cookie.
+    Anonymous,
+    /// A session Spiral would no longer renew, or for another account; its cookies are cleared.
+    Expired(HeaderMap),
+    /// The session, a current access token, and any renewed cookies to send back.
+    SignedIn {
+        session: Map<String, Value>,
+        token: String,
+        cookies: HeaderMap,
+    },
+}
+
+/// The request's session, renewed if its access token is due. A refusal from Spiral ends the
+/// session; only a failure to reach Spiral is an error.
+pub async fn current(auth: &Arc<Auth>, headers: &HeaderMap) -> Result<Current, ApiError> {
+    let cookies = cookies(headers);
     let Some(session) = auth
         .sealer
         .open(SESSION, cookies.get(SESSION).map(String::as_str))
     else {
-        return Err(ApiError::new(401, "sign in with Spiral"));
+        return Ok(Current::Anonymous);
     };
-    let organization = text_of(&session, "organization").unwrap_or_default();
-    let is_admin = auth.is_publisher(&organization).await;
+    let expired = || {
+        let mut cleared = HeaderMap::new();
+        auth.clear(&mut cleared, &[SESSION, ACCESS, GRANT]);
+        Current::Expired(cleared)
+    };
     let access = auth
         .sealer
         .open(ACCESS, cookies.get(ACCESS).map(String::as_str));
@@ -855,46 +973,159 @@ pub async fn session(
         access.get("marker") == session.get("marker")
             && int_of(access, "exp") as f64 - ACCESS_MARGIN > now()
     }) {
-        let mut description = described(&session);
-        description.insert("project".to_owned(), json!(auth.config.platform.project));
-        description.insert("accessExpiry".to_owned(), json!(int_of(&access, "exp")));
-        description.insert("sessionExpiry".to_owned(), json!(int_of(&session, "exp")));
-        description.insert("isAdmin".to_owned(), json!(is_admin));
-        return Ok(axum::Json(Value::Object(description)).into_response());
+        let token = text_of(&access, "token").unwrap_or_default();
+        return Ok(Current::SignedIn {
+            session,
+            token,
+            cookies: HeaderMap::new(),
+        });
     }
     let grant = auth
         .sealer
         .open(GRANT, cookies.get(GRANT).map(String::as_str));
     let Some(grant) = grant.filter(|grant| grant.get("marker") == session.get("marker")) else {
-        return Err(ApiError::new(401, "sign in with Spiral"));
+        return Ok(expired());
     };
     let refresh = text_of(&grant, "token").unwrap_or_default();
-    let mut issued = auth
-        .tokens(&[("grant_type", "refresh_token"), ("refresh_token", &refresh)])
-        .await?;
-    let token = issued["access_token"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    let signed_in = auth.verify(&token).await?;
-    if Some(signed_in.user.as_str()) != session.get("user").and_then(Value::as_str)
-        || Some(signed_in.organization.as_str())
-            != session.get("organization").and_then(Value::as_str)
-    {
-        return Err(ApiError::new(401, "the account changed; sign in again"));
-    }
+    let (mut issued, token, profile) = match auth.redeem(&refresh, &session).await {
+        Ok(renewed) => renewed,
+        // Spiral refused the grant, or the account or installation changed: the session is over.
+        Err((401 | 403, detail)) => {
+            log!("renewing a session failed: {detail}");
+            return Ok(expired());
+        }
+        // Spiral could not be reached: keep the session for the next request to try again.
+        Err((status, detail)) => return Err(ApiError::new(status, detail)),
+    };
     // Renewing picks up a changed name, picture or Organization avatar.
     let mut session = session;
-    session.insert("profile".to_owned(), Value::Object(signed_in.profile));
+    session.insert("profile".to_owned(), Value::Object(profile));
     issued
         .entry("refresh_token")
         .or_insert_with(|| json!(refresh));
-    let mut headers = HeaderMap::new();
-    let mut described = auth.signed_in(&mut headers, &issued, &session);
-    described["isAdmin"] = json!(is_admin);
-    Ok((headers, axum::Json(described)).into_response())
+    let mut cookies = HeaderMap::new();
+    auth.signed_in(&mut cookies, &issued, &session);
+    Ok(Current::SignedIn {
+        session,
+        token,
+        cookies,
+    })
 }
 
+/// Middleware: renew a due access token while serving the request, so the route sees the new
+/// cookies and the response sets them. A session Spiral will not renew is left for `/session`
+/// to end; the route answers 401 as before.
+pub async fn renew(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+    let renewed = match current(&state.auth, request.headers()).await {
+        Ok(Current::SignedIn { cookies, .. }) if !cookies.is_empty() => cookies,
+        _ => return next.run(request).await,
+    };
+    let mut jar = self::cookies(request.headers());
+    for set in renewed.get_all(SET_COOKIE) {
+        let pair = set
+            .to_str()
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default();
+        if let Some((name, value)) = pair.split_once('=') {
+            jar.insert(name.to_owned(), value.to_owned());
+        }
+    }
+    let header = jar
+        .iter()
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    request.headers_mut().remove(COOKIE);
+    if let Ok(value) = HeaderValue::from_str(&header) {
+        request.headers_mut().insert(COOKIE, value);
+    }
+    let mut response = next.run(request).await;
+    for set in renewed.get_all(SET_COOKIE) {
+        response.headers_mut().append(SET_COOKIE, set.clone());
+    }
+    response
+}
+
+/// The demo Project, as the Project switcher lists it.
+fn demo_project(auth: &Auth) -> Value {
+    json!({ "id": auth.config.platform.project, "name": "Sample data", "isDemo": true })
+}
+
+/// A signed-in `SessionResponse`: the user and Organization from the session's profile, and the
+/// user's own Projects (`own`) then the demo.
+fn signed_in_body(auth: &Auth, session: &Map<String, Value>, own: Vec<String>) -> Value {
+    let demo = &auth.config.platform.project;
+    let mut projects: Vec<Value> = own
+        .into_iter()
+        .filter(|id| id != demo)
+        .map(|id| json!({ "id": id, "isDemo": false }))
+        .collect();
+    projects.push(demo_project(auth));
+    let profile = session
+        .get("profile")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let text = |key: &str| profile.get(key).and_then(Value::as_str);
+    let mut user = Map::new();
+    user.insert("id".to_owned(), json!(text_of(session, "user")));
+    for claim in ["name", "email", "picture"] {
+        if let Some(value) = text(claim) {
+            user.insert(claim.to_owned(), json!(value));
+        }
+    }
+    let mut organization = Map::new();
+    organization.insert("id".to_owned(), json!(text_of(session, "organization")));
+    if let Some(name) = text("organizationName") {
+        organization.insert("name".to_owned(), json!(name));
+    }
+    if let Some(avatar) = text("organizationAvatarUrl") {
+        organization.insert("avatarUrl".to_owned(), json!(avatar));
+    }
+    json!({
+        "status": "signed-in",
+        "user": user,
+        "organization": organization,
+        "installation": { "status": "active" },
+        "projects": projects,
+    })
+}
+
+/// `GET /session`: appkit's `SessionResponse`, always with status 200 unless Spiral cannot be
+/// reached. A signed-in session lists the Projects the user and the app's installation both
+/// reach, then the demo. Sign-in requires the app's active installation in the user's
+/// Organization, and every renewal checks it again, so a session reports it active. Visitors
+/// read nothing: the demo needs a signed-in viewer, so it is listed only once signed in.
+pub async fn session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let auth = &state.auth;
+    match current(auth, &headers).await? {
+        Current::Anonymous => {
+            Ok(Json(json!({ "status": "anonymous", "projects": [] })).into_response())
+        }
+        Current::Expired(cleared) => Ok((
+            cleared,
+            Json(json!({ "status": "expired", "projects": [] })),
+        )
+            .into_response()),
+        Current::SignedIn {
+            session,
+            token,
+            cookies,
+        } => {
+            let own = auth.own_projects(&token).await?;
+            let body = signed_in_body(auth, &session, own);
+            Ok((cookies, Json(body)).into_response())
+        }
+    }
+}
+
+/// `POST /oauth/cookie/logout`, appkit's `signOut` form: revoke the refresh grant, clear the
+/// session and return home.
 pub async fn logout(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -926,7 +1157,7 @@ pub async fn logout(
     }
     let mut cleared = HeaderMap::new();
     auth.clear(&mut cleared, &[SESSION, ACCESS, GRANT]);
-    Ok((StatusCode::NO_CONTENT, cleared).into_response())
+    Ok(redirect("/", cleared))
 }
 
 #[cfg(test)]
@@ -934,7 +1165,7 @@ mod tests {
     use std::collections::HashSet;
     use std::sync::Arc;
 
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use axum::{Json, Router};
     use tokio::net::TcpListener;
     use url::Url;
@@ -948,6 +1179,9 @@ mod tests {
     struct MockPlatform {
         installation: Value,
         tokens: Vec<String>,
+        /// How the token endpoint answers, and how many refresh grants it has redeemed.
+        token_status: StatusCode,
+        redemptions: usize,
     }
 
     struct DemoFixture {
@@ -978,8 +1212,52 @@ mod tests {
                     "approvedScopes": ["tables:read"],
                 }),
                 tokens: Vec::new(),
+                token_status: StatusCode::OK,
+                redemptions: 0,
             }));
+            let issuer = url.clone();
             let app = Router::new()
+                .route(
+                    "/.well-known/oauth-authorization-server",
+                    get(move || async move {
+                        Json(json!({
+                            "issuer": issuer,
+                            "token_endpoint": format!("{issuer}/token"),
+                            "userinfo_endpoint": format!("{issuer}/userinfo"),
+                        }))
+                    }),
+                )
+                .route(
+                    "/token",
+                    post({
+                        let platform = Arc::clone(&platform);
+                        move || {
+                            let platform = Arc::clone(&platform);
+                            async move {
+                                // Slow enough that parallel renewals overlap.
+                                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                                let mut platform = platform.lock();
+                                platform.redemptions += 1;
+                                let body = json!({
+                                    "token_type": "Bearer",
+                                    "access_token": "renewed-token",
+                                    "refresh_token": "next-grant",
+                                    "expires_in": 300,
+                                });
+                                (platform.token_status, Json(body))
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/userinfo",
+                    get(|| async { Json(json!({ "sub": "user_customer", "name": "Customer" })) }),
+                )
+                // The installation reaches one of the viewer's Projects.
+                .route(
+                    "/api/apps/user/installations/{id}/projects/list",
+                    post(|| async { Json(json!({ "projects": [{ "id": "team-project", "organizationId": "org_customer" }] })) }),
+                )
                 .route(
                     "/api/apps/user/installation",
                     get({
@@ -1074,6 +1352,184 @@ mod tests {
                 embedder: Arc::new(Embedder::from_env().unwrap()),
             }
         }
+    }
+
+    /// A session whose access token is due and whose refresh grant is current.
+    fn due(fixture: &DemoFixture) -> HeaderMap {
+        let expires = now_seconds() + 300;
+        let session =
+            json!({ "marker": "test", "user": "user_customer", "organization": "org_customer" });
+        let grant = json!({ "marker": "test", "token": "first-grant" });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "{SESSION}={}; {GRANT}={}",
+                fixture
+                    .auth
+                    .sealer
+                    .seal(SESSION, session.as_object().unwrap(), expires),
+                fixture
+                    .auth
+                    .sealer
+                    .seal(GRANT, grant.as_object().unwrap(), expires),
+            ))
+            .unwrap(),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn parallel_requests_redeem_a_refresh_grant_once() {
+        let fixture = DemoFixture::new().await;
+        let headers = due(&fixture);
+        let renewals = (0..5).map(|_| current(&fixture.auth, &headers));
+        for renewed in futures::future::join_all(renewals).await {
+            let Current::SignedIn { token, cookies, .. } = renewed.unwrap() else {
+                panic!("the session should be renewed");
+            };
+            assert_eq!(token, "renewed-token");
+            assert!(!cookies.is_empty());
+        }
+        assert_eq!(fixture.platform.lock().redemptions, 1);
+    }
+
+    #[tokio::test]
+    async fn spiral_being_unavailable_keeps_the_session() {
+        let fixture = DemoFixture::new().await;
+        fixture.platform.lock().token_status = StatusCode::BAD_GATEWAY;
+        let error = session(State(fixture.state()), due(&fixture))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_refused_grant_ends_the_session() {
+        let fixture = DemoFixture::new().await;
+        fixture.platform.lock().token_status = StatusCode::BAD_REQUEST;
+        let response = session(State(fixture.state()), due(&fixture))
+            .await
+            .unwrap();
+        assert_eq!(
+            session_body(response).await,
+            json!({ "status": "expired", "projects": [] })
+        );
+    }
+
+    #[tokio::test]
+    async fn signing_out_with_a_due_token_is_not_undone_by_a_renewal() {
+        let fixture = DemoFixture::new().await;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app = format!("http://{}", listener.local_addr().unwrap());
+        let router = crate::server::router(fixture.state());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let mut headers = due(&fixture);
+        headers.insert(
+            ORIGIN,
+            HeaderValue::from_str(&fixture.auth.config.origin).unwrap(),
+        );
+        let response = fixture
+            .auth
+            .http
+            .post(format!("{app}/oauth/cookie/logout"))
+            .headers(headers)
+            .send()
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let set: Vec<_> = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(set.len(), 3);
+        assert!(set.iter().all(|cookie| cookie.contains("Max-Age=0")));
+        assert_eq!(fixture.platform.lock().redemptions, 0);
+    }
+
+    async fn session_body(response: Response) -> Value {
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_visitor_has_an_anonymous_session() {
+        let fixture = DemoFixture::new().await;
+        let response = session(State(fixture.state()), HeaderMap::new())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            session_body(response).await,
+            json!({ "status": "anonymous", "projects": [] })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_session_lists_its_projects_then_the_demo() {
+        let fixture = DemoFixture::new().await;
+        let response = session(State(fixture.state()), fixture.headers.clone())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            session_body(response).await,
+            json!({
+                "status": "signed-in",
+                "user": { "id": "user_customer" },
+                "organization": { "id": "org_customer" },
+                "installation": { "status": "active" },
+                "projects": [
+                    { "id": "team-project", "isDemo": false },
+                    { "id": "shared-demo", "name": "Sample data", "isDemo": true },
+                ],
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_without_a_token_or_grant_has_expired_and_is_cleared() {
+        let fixture = DemoFixture::new().await;
+        let session_only =
+            json!({ "marker": "test", "user": "user_customer", "organization": "org_customer" });
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!(
+                "{SESSION}={}",
+                fixture.auth.sealer.seal(
+                    SESSION,
+                    session_only.as_object().unwrap(),
+                    now_seconds() + 300
+                )
+            ))
+            .unwrap(),
+        );
+        let response = session(State(fixture.state()), headers).await.unwrap();
+        let cleared: Vec<_> = response
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .map(|value| {
+                value
+                    .to_str()
+                    .unwrap()
+                    .split('=')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(cleared, [SESSION, ACCESS, GRANT]);
+        assert_eq!(
+            session_body(response).await,
+            json!({ "status": "expired", "projects": [] })
+        );
     }
 
     #[tokio::test]

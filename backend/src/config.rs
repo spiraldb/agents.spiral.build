@@ -80,7 +80,7 @@ pub enum Migrations {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub platform: Platform,
-    /// The exact browser origin; sign-in redirects only to `<origin>/oauth/callback`.
+    /// The exact browser origin; sign-in redirects only to `<origin>/oauth/cookie/callback`.
     pub origin: String,
     /// The OAuth audience of user sessions: the API unless the stack grants another.
     pub resource: String,

@@ -127,13 +127,25 @@ operator commands run in the process too.
 `deploy/native-runtime.sh` downloads the SDK release's libspiral archive and checks it against the
 checksum the release pins; run it once before building, as CI and the image build do.
 
-**Sign-in** follows o11y. The backend runs the authorization code flow with PKCE on the
-Application's public client registration, with the callback `<origin>/oauth/callback`. It checks
-that the token works for this Application's active installation in the user's Organization, then
-seals the session, the access token and the refresh grant in separate host-only, HttpOnly,
-`SameSite=Strict` cookies (AES-GCM under `AGENT_TRACES_BROWSER_COOKIE_KEY`). One sign-in lasts up
-to seven days; the page asks `/api/browser/session` to redeem the refresh grant shortly before
-the access token expires. The browser never holds a Spiral token.
+**Sign-in** serves the session routes of `@spiraldb/appkit`, which draws the page's frame, Project
+switcher, account menu and sign-in screens: `POST /oauth/cookie/login` (form fields `returnTo` and
+`prompt`), `GET /oauth/cookie/callback`, `POST /oauth/cookie/logout`, and `GET /session`, which
+answers appkit's `SessionResponse` (`anonymous`, `expired` or `signed-in` with the user, the
+Organization, the installation and the Projects to switch between: the user's own that the
+installation reaches, then the demo). The backend runs the authorization code flow with PKCE on
+the Application's public client registration. It checks that the token works for this
+Application's active installation in the user's Organization, then seals the session, the access
+token and the refresh grant in separate host-only, HttpOnly, `SameSite=Strict` cookies (AES-GCM
+under `AGENT_TRACES_BROWSER_COOKIE_KEY`). One sign-in lasts up to seven days; any request whose
+access token is due renews it from the refresh grant as it is served, so the page renews nothing.
+The browser never holds a Spiral token. The demo still needs a signed-in viewer, so visitors see
+appkit's sign-in screen.
+
+The page's addresses name no Project (`/sessions`, `/sessions/<id>`, `/setup`); the Project on
+screen is the switcher's, kept in local storage. `GET /api/sessions/<id>` finds a session in
+whichever Project the viewer may open holds it, so a shared link opens for anyone who can read it,
+and the page switches to that Project. Addresses from before (`/projects/<project>/...`) redirect
+to the new ones and select their Project.
 
 **Reads** are typed routes rather than a ScanDAL proxy. A proxy would have kept the browser's
 SDK scans, but the SDK obtains a ScanDAL capability for every Table version it reads, which is a

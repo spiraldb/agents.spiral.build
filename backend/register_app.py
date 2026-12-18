@@ -4,7 +4,7 @@ Run it against the stack the backend will use, signed in as an owner of the proj
 Organization, who approves the installation. It is safe to rerun: it finds the Application by
 name and brings its callback, scopes and key up to date.
 
-- Users sign in through the backend at `<origin>/oauth/callback` on the Application's public
+- Users sign in through the backend at `<origin>/oauth/cookie/callback` on the Application's public
   client registration. Spiral uses the scopes from sign-in to propose the installation grant.
 - The replayer signs in as the Application with a private key and acts as the installation. The
   key lives in `data/app-key.json` (git ignores `data/`); its public half is registered here. In
@@ -88,7 +88,9 @@ def ensure_application(spiral_client: spiral.Client, project: str, name: str, or
         name=name,
         enabled=True,
         scopes=SCOPES,
-        redirect_uris=[f"{origin}/oauth/callback"],
+        # `/oauth/callback` is the backend's callback before appkit's routes; keeping it registered
+        # lets this run before or after the deploy that moves sign-in to `/oauth/cookie/callback`.
+        redirect_uris=[f"{origin}/oauth/cookie/callback", f"{origin}/oauth/callback"],
         allowed_cors_origins=[origin],
         jwks={"keys": [*(k for k in previous if k.get("kid") != key["kid"]), public_jwk(key)]},
     )

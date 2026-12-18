@@ -13,8 +13,9 @@ NGINX
 /docker-entrypoint.sh nginx >/tmp/access.log
 
 web=http://127.0.0.1:8080
-callback='/oauth/callback?code=test-code&state=test-state'
+callback='/oauth/cookie/callback?code=test-code&state=test-state'
 test "$(wget -qO- "$web$callback")" = "$callback"
+test "$(wget -qO- "$web/session")" = /session
 wget -qO /dev/null --user-agent test-browser --header "Referer: https://agents.spiral.build$callback" \
     "$web/sessions?range=test-range"
 
@@ -26,7 +27,7 @@ if grep -Eq 'test-code|test-state|test-range' /tmp/access.log; then
     echo 'nginx logged a query or referrer' >&2
     exit 1
 fi
-grep -Fq '"GET /oauth/callback HTTP/1.1" 200 ' /tmp/access.log
+grep -Fq '"GET /oauth/cookie/callback HTTP/1.1" 200 ' /tmp/access.log
 grep -Eq '"GET /sessions HTTP/1.1" 200 [0-9]+ "-" "test-browser"' /tmp/access.log
-grep -Fq '"GET /oauth/callback HTTP/1.1" 301 ' /tmp/access.log
+grep -Fq '"GET /oauth/cookie/callback HTTP/1.1" 301 ' /tmp/access.log
 TEST
