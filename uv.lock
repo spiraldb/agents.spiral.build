@@ -22,7 +22,7 @@ requires-dist = [
     { name = "cryptography", specifier = ">=50.0.2" },
     { name = "duckdb", specifier = ">=1.3" },
     { name = "pyarrow", specifier = ">=19" },
-    { name = "spiral-sdk", specifier = ">=0.16.67" },
+    { name = "spiral-sdk", specifier = ">=0.16.94" },
 ]
 
 [[package]]
@@ -294,16 +294,16 @@ wheels = [
 
 [[package]]
 name = "spiral-sdk"
-version = "0.16.67"
+version = "0.16.94"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "opentelemetry-api" },
     { name = "pyarrow" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2c/a5/81012d4a33502b3e1cc49c05d8b9d923f9c3d859a837a0b54159e81f9802/spiral_sdk-0.16.67-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:8eee14e939f3d312c39880fa8ec242b6e2d28a4911e7f9dc6aeed5aeb3ce4319", size = 81730954, upload-time = "2026-11-17T17:56:59.797Z" },
-    { url = "https://files.pythonhosted.org/packages/1c/59/56d658436ac90d80d1efa4b8e5172567e43c7ad671ac43d6c427782a5579/spiral_sdk-0.16.67-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:3fd16eca9d094a5162ba19a5d8fd0032ec8dc572ef21fbdc0aff45411814ce65", size = 91798130, upload-time = "2026-11-17T17:57:06.384Z" },
-    { url = "https://files.pythonhosted.org/packages/ca/2e/35fecd98289fd1328ec452c3437edacb4ed39946b0da3143a8c48dd6df81/spiral_sdk-0.16.67-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:64114f4a7a89cfd6aee051cfc653881fecb01acc6fc5cf3256848dac816d2529", size = 93925337, upload-time = "2026-11-17T17:57:14.184Z" },
+    { url = "https://files.pythonhosted.org/packages/05/81/98fe79916ea631000763183587b78a146a633304537c5486598904d66445/spiral_sdk-0.16.94-cp311-abi3-macosx_11_0_arm64.whl", hash = "sha256:6974888b27501ec5cf8490d41e433e4bed15fe9e81123c432a7bfbf3e2775844", size = 86339213, upload-time = "2026-12-17T11:59:02.056Z" },
+    { url = "https://files.pythonhosted.org/packages/83/c3/61d103320d17257d96e8c219625ce727b19b99cd10488569114a41611de3/spiral_sdk-0.16.94-cp311-abi3-manylinux_2_28_aarch64.whl", hash = "sha256:43ec1c68e7df901c195514039e6957612b111ed32cbdde65d2529d06e29fcbb6", size = 97844120, upload-time = "2026-12-17T11:59:06.812Z" },
+    { url = "https://files.pythonhosted.org/packages/96/fa/496df08a5b8a27cd2cb55c409792ed95ea74b3a0f8f9d477f9864a835b86/spiral_sdk-0.16.94-cp311-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:93a3268fe341c18d96cd8aaf91ae324495327cea7f29bf624e8acd932dfbd94c", size = 100576486, upload-time = "2026-12-17T11:59:12.844Z" },
 ]
 
 [[package]]

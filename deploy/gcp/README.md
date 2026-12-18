@@ -1,9 +1,9 @@
 # Deploy Agents to Cloud Run
 
-One Cloud Run service runs two containers: `web` (nginx, port 8080, the ingress) serves the built
-app and forwards `/api/`, `/oauth/` and `/v1/` to `backend` (port 8081), a sidecar that signs
-users in, serves the app's reads, takes agents' OpenTelemetry exports and stores state in Cloud
-SQL for PostgreSQL. A second service, `<service>-replayer`, runs the same backend image as the
+One Cloud Run service runs the `backend` container (port 8081), the origin behind the app's
+Cloudflare Worker ([worker/README.md](../../worker/README.md)): it serves the app's reads with the
+token the Worker forwards, takes agents' OpenTelemetry exports and stores state in Cloud SQL for
+PostgreSQL. The Worker serves the page and holds the sessions. A second service, `<service>-replayer`, runs the same backend image as the
 replayer alone. Spiral owns sign-in, the Application, its installation and the Tables.
 
 Every step below is for an operator.
@@ -27,7 +27,7 @@ Every step below is for an operator.
    rm -r "${auth%/*}"
    ```
 
-   This registers the callback `https://agents.spiral.build/oauth/cookie/callback`, the scopes,
+   This registers the callback `https://agents.spiral.build/oauth/callback`, the scopes,
    and the public half of a new Application key, and approves the installation. Run it in a
    checkout without a local stack's `data/`: it writes `data/backend.env` and reuses an existing
    `data/app-key.json`. Keep the key only long enough to store it in Secret Manager.
@@ -46,9 +46,8 @@ Every step below is for an operator.
      `public`, as the migrations do, so create it signed in as that user (`CREATE DATABASE`, for
      example through the Cloud SQL Auth Proxy);
    - a runtime service account with Cloud SQL Client and Secret Manager Secret Accessor on the
-     three secrets below;
-   - Secret Manager secrets `agent-traces-app-jwk` (the private JWK from `data/app-key.json`),
-     `agent-traces-cookie-key` (64 random bytes, standard base64: `openssl rand -base64 64 | tr -d '\n'`)
+     two secrets below;
+   - Secret Manager secrets `agent-traces-app-jwk` (the private JWK from `data/app-key.json`)
      and `agent-traces-database-url`
      (`host=/cloudsql/PROJECT:REGION:INSTANCE dbname=... user=... password=...`).
 3. **Database schema.** Apply `backend/migrations/` once, before the first revision: run the
@@ -58,31 +57,24 @@ Every step below is for an operator.
    operator step.
 4. **The first revisions.** Build and push the images (`deploy/container/build-images.sh` and
    `deploy/gcp/publish-image.sh`), fill in `deploy/gcp/service.yaml` and
-   `deploy/gcp/replayer.yaml` with their digests and the values above, and create the app's
-   service and the replayer's:
+   `deploy/gcp/replayer.yaml` with their digests and the values above (the replayer exports
+   straight to the app's service, `<APP_SERVICE_URL>`, so create that first), and create the
+   app's service and the replayer's:
 
    ```bash
    gcloud run services replace deploy/gcp/service.yaml --project=<PROJECT> --region=<REGION>
    gcloud run services replace deploy/gcp/replayer.yaml --project=<PROJECT> --region=<REGION>
    ```
 
-   Make both public (`allUsers` as Cloud Run Invoker): the app enforces Spiral sign-in and
-   authorization, and the replayer's service answers only `/api/readiness`, which a release
-   probes. The replayer's template disables CPU throttling and keeps one instance: it works
-   between requests. Check `/api/readiness`, sign in, and start the replayer from the demo's
-   Overview.
-
-   **Keep the app's service at one instance, or turn on session affinity.** The backend signs in
-   as the Application's public client. Spiral revokes a public client's whole sign-in when a
-   refresh token it already rotated comes back. Within one instance, parallel requests share one
-   renewal; two instances renewing the same session at once sign the person out. Set
-   `run.googleapis.com/maxScale: "1"` in `service.yaml`, or
-   `gcloud run services update <SERVICE> --session-affinity`, until the Worker (#28), whose
-   authenticated client gets the issuer's 60 s reuse grace, holds the session.
-5. **DNS.** Map `agents.spiral.build` to the service (a Cloud Run domain mapping or a load
-   balancer) and wait for its certificate. The origin must equal `AGENT_TRACES_PUBLIC_ORIGIN` and
-   the Application's registered callback exactly. The app's former hostname,
-   `agent-traces.spiral.build`, keeps its domain mapping; `web` redirects it to the origin.
+   Make both public (`allUsers` as Cloud Run Invoker): every app route needs a Spiral token
+   that Spiral itself authorizes, agents' exports carry their keys, and the replayer's service
+   answers only `/api/readiness`, which a release probes. The replayer's template disables CPU
+   throttling and keeps one instance: it works between requests. Check `/api/readiness`.
+5. **The Worker and DNS.** Deploy the Worker with the service's URL as its `ORIGIN_URL` and
+   route `agents.spiral.build` to it ([worker/README.md](../../worker/README.md)), then sign in
+   and start the replayer from Admin. `AGENT_TRACES_PUBLIC_ORIGIN` is that public origin, where
+   agents export (`/v1/logs`, which the Worker forwards here) and where Spiral Studio returns;
+   the Application's registered callback is `<origin>/oauth/cookie/callback`.
 
 ## Demo search
 
@@ -115,7 +107,6 @@ Create a `gcp` environment in the repository, restricted to `main`, with these v
 | `GCP_ARTIFACT_REGISTRY` | `REGION-docker.pkg.dev/PROJECT/REPOSITORY` |
 | `GCP_WORKLOAD_IDENTITY_PROVIDER` | `projects/NUMBER/locations/global/workloadIdentityPools/POOL/providers/PROVIDER` |
 | `GCP_DEPLOY_SERVICE_ACCOUNT` | The deploy service account's email |
-| `AGENT_TRACES_PUBLIC_ORIGIN` | `https://agents.spiral.build` |
 
 Federate GitHub's OIDC issuer `https://token.actions.githubusercontent.com`, mapping
 `google.subject=assertion.sub` and `attribute.repository_id=assertion.repository_id`, with a
@@ -141,18 +132,20 @@ Workload Identity User on the deploy account.
 `.github/workflows/deploy.yml` starts when CI passes on a push to `main`, or by hand. It pins
 `main`'s newest commit with a passing CI push run, by ancestry, and `release.py preflight` skips
 the release when the service already serves that commit or refuses a commit that does not
-descend from it. It builds both images, smoke-tests the pair, pushes them, and pins the digests
+descend from it. It builds the backend's image, smoke-tests it, pushes it, and pins the digest
 the push reported. `release.py release` then reads the serving configuration, changes only the
-two images and the release label, and stages a revision with a `candidate-<sha>` tag and no
-traffic. It probes the candidate's `/api/readiness` and `/`, moves all traffic to it, probes the
-public origin, and moves traffic back to the previous revision if that fails. Finally it removes
+image and the release label, and stages a revision with a `candidate-<sha>` tag and no traffic.
+It probes the candidate's `/api/readiness`, moves all traffic to it, probes the service's own
+URL, and moves traffic back to the previous revision if that fails. Finally it removes
 the tag, so the old revision scales to zero.
 
-It then releases `<GCP_CLOUD_RUN_SERVICE>-replayer` the same way, after its own preflight, with the
-backend image alone,
+It then releases `<GCP_CLOUD_RUN_SERVICE>-replayer` the same way, after its own preflight,
 probing its `/api/readiness`. Once its old revision scales to zero and gives up the PostgreSQL
 lease, the new revision's replayer, which waited for it, takes over and pauses the replay: start
 it again from Admin. So the replayer's preflight also skips a commit that changes
 nothing the replayer runs since the commit its service serves: the backend image's inputs, without
 the modules only the app's routes and operator commands use (`RELEASE_PATHS` in the workflow). A
 manual run with `replayer` checked releases it regardless. Without that service, the app's service runs the replayer, as before the split.
+
+Last, the `worker` job builds the page and deploys the Worker with that commit, once the
+Cloudflare side is configured ([worker/README.md](../../worker/README.md)).

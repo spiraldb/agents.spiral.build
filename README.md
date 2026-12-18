@@ -12,22 +12,26 @@ to measure page views and engagement. It reports fixed screen paths without Proj
 query strings, fragments, referrers or trace data. Local and self-hosted copies do not load the tracker.
 [Spiral privacy policy](https://spiraldb.com/privacy)
 
-- `backend/` is one Rust service, the `agent-traces` binary: it signs users in with Spiral,
-  serves shared demo reads as the Application's installation and tenant reads as each user,
-  takes agents' OTLP exports at `/v1/logs`, keeps keys and the replayer's settings in PostgreSQL,
-  and runs the replayer. Python scripts beside it prepare a stack: `copy_source.py` copies the
-  replay source, `build_pool.py` picks the sessions the replay plays, and `register_app.py`
-  registers the Application.
-- `app/` is a React app with no Spiral credentials of its own. It calls the backend on its own
-  origin.
-- `deploy/` holds the container images, the Cloud Run service and its release script, and a
+- `worker/` is the app's Cloudflare Worker, the public origin. It serves the page, holds each
+  browser's session (Spiral sign-in, tokens sealed in an HttpOnly cookie and refreshed while
+  serving) and every Spiral credential, and forwards the API to the backend with the token each
+  request may use: the signed-in user's, or for the sample data one narrowed to that Project. It
+  answers the session routes `@spiraldb/appkit` expects (`/session`, `/oauth/cookie/*`).
+- `backend/` is one Rust service, the `agent-traces` binary, behind the Worker: it runs the
+  pages' scans with the token the Worker forwards, takes agents' OTLP exports at `/v1/logs`,
+  keeps keys and the replayer's settings in PostgreSQL, and runs the replayer. Python scripts
+  beside it prepare a stack: `copy_source.py` copies the replay source, `build_pool.py` picks the
+  sessions the replay plays, and `register_app.py` registers the Application.
+- `app/` is a React app on `@spiraldb/appkit`'s `SpiralApp`, with no Spiral credentials of its
+  own. Its addresses name no Project: appkit's Project switcher picks it.
+- `deploy/` holds the backend's image, its Cloud Run services and their release script, and a
   local PostgreSQL. It mirrors [o11y.spiral.build](https://github.com/spiraldb/o11y.spiral.build).
 
 ```
-                     Cloud Run service agent-traces (the app)
- browser ──HTTPS──▶ [ web: nginx :8080 ] ──/api/, /oauth/──▶ [ backend :8081 ] ──▶ PostgreSQL
- agents ──OTLP────▶                      ──/v1/logs───────▶   user: tenant reads, permission checks
-                                                              installation: demo reads, ingest
+                     Cloudflare Worker agents                Cloud Run service agent-traces
+ browser ──HTTPS──▶ [ page, /session, /oauth/cookie/* ] ──/api/ + Bearer──▶ [ backend :8081 ] ──▶ PostgreSQL
+ agents ──OTLP────▶ [                                 ] ──/v1/logs──────▶   token: reads, permission checks
+                                                                            installation: ingest
                      Cloud Run service agent-traces-replayer
                      [ backend :8081, replayer ] ──OTLP, like any agent──▶ /v1/logs
  /v1/logs ──ingest, per Project──▶ segments ──fold Task──▶ events ──scans──▶ the pages
@@ -83,21 +87,26 @@ short-context rate, so it is a floor for requests above a long-context threshold
 negotiated discounts. Agents' own reported cost is shown only on a model request of one session,
 as "Reported cost".
 
-Every page's address names its Project: `/projects/<project>/sessions`, so a link opens the same
-Project for whoever follows it. `/projects/<project>` opens Sessions when the Project has had
-events and Setup otherwise; the projects list says when each Project's keys last delivered an
-export, so knowing costs no scan. Sample data always opens on Sessions. The Project menu lists the
-viewer's Projects first and the sample data last. An address without a Project, such as `/`,
-opens the Project opened last, else the viewer's first own Project, else the sample data.
-Earlier addresses redirect with their query: `/overview`, `/models`, `/tools` and `/calls` to
-`/usage`, `/conversations[/:id]` to `/sessions[/:id]`, and `/connect` to `/setup`. Opening or
+Addresses name no Project: `/sessions`, `/usage`, `/setup` read the Project chosen in appkit's
+Project switcher, which remembers it, else the viewer's first own Project, else the sample data.
+A visitor who is not signed in sees the splash at `/`, and can open the sample data from it
+without signing in. Signed in, `/` opens Sessions when the Project has had events and Setup
+otherwise; `/api/projects/{project}/summary` says when its keys last delivered an export, so
+knowing costs no scan. The switcher lists the viewer's Projects first and the sample data last.
+A session's address, `/sessions/<id>`, opens in whichever of the viewer's Projects (or the sample
+data) holds it: the Worker looks, starting with the Project on screen, and the switcher follows;
+a session it cannot show to a visitor asks them to sign in. Earlier addresses redirect with their
+query: `/projects/<project>/...` to the same page in that Project, `/overview`, `/models`,
+`/tools` and `/calls` to `/usage`, `/conversations[/:id]` to `/sessions[/:id]`, and `/connect`
+to `/setup`. Opening or
 switching to a Project changes nothing in it: Setup creates its tables only when asked. Spiral's
 administrators also find the load generator under Admin, which replays into the open Project.
 
 **Who sees what.** Viewers sign in with their Spiral account. A Project of theirs is read with
 their own credential, so Spiral's permissions decide what they can read there; the app holds no
-access rules of its own. The sample data is read by the app itself, for anyone signed in whose
-Organization has installed it.
+access rules of its own. The sample data is read for anyone, signed in or not, with a token the
+Worker obtains as the app's installation and narrows (RFC 8693 exchange, ADR 087) to that Project
+alone with read scopes, and only for reads.
 
 **Sample data.** If the last demo key use was more than 15 minutes ago, the default range covers
 the last 15 minutes of replay. The time selector shows the dates. An explicit range such as
@@ -127,37 +136,39 @@ operator commands run in the process too.
 `deploy/native-runtime.sh` downloads the SDK release's libspiral archive and checks it against the
 checksum the release pins; run it once before building, as CI and the image build do.
 
-**Sign-in** serves the session routes of `@spiraldb/appkit`, which draws the page's frame, Project
-switcher, account menu and sign-in screens: `POST /oauth/cookie/login` (form fields `returnTo` and
-`prompt`), `GET /oauth/cookie/callback`, `POST /oauth/cookie/logout`, and `GET /session`, which
-answers appkit's `SessionResponse` (`anonymous`, `expired` or `signed-in` with the user, the
-Organization, the installation and the Projects to switch between: the user's own that the
-installation reaches, then the demo). The backend runs the authorization code flow with PKCE on
-the Application's public client registration. It checks that the token works for this
-Application's active installation in the user's Organization, then seals the session, the access
-token and the refresh grant in separate host-only, HttpOnly, `SameSite=Strict` cookies (AES-GCM
-under `AGENT_TRACES_BROWSER_COOKIE_KEY`). One sign-in lasts up to seven days; any request whose
-access token is due renews it from the refresh grant as it is served, so the page renews nothing.
-The browser never holds a Spiral token. The demo still needs a signed-in viewer, so visitors see
-appkit's sign-in screen.
+**Sign-in** is the Worker's ([worker/README.md](worker/README.md)). It runs the authorization
+code flow with PKCE as the Application's confidential client (`private_key_jwt`), with the
+callback `<origin>/oauth/cookie/callback`, and seals the tokens in an HttpOnly, `SameSite=Lax`
+cookie. It refreshes the access token while serving a request, checks the `Origin` of every
+change, and forwards the API with `Authorization: Bearer`. The backend holds no session.
 
-The page's addresses name no Project (`/sessions`, `/sessions/<id>`, `/setup`); the Project on
-screen is the switcher's, kept in local storage. `GET /api/sessions/<id>` finds a session in
-whichever Project the viewer may open holds it, so a shared link opens for anyone who can read it,
-and the page switches to that Project. Addresses from before (`/projects/<project>/...`) redirect
-to the new ones and select their Project.
+**Who a request comes from.** Reads go to Spiral with the forwarded token, so Spiral decides what
+they reach. Whatever the backend does as the app's installation for a caller (creating a
+Project's tables, minting ingest keys, saving a dataset version, the load generator) first asks
+Spiral which Organization the user's token reaches this Application's active installation in,
+caching the answer for at most 60 seconds and never past the token's expiry. The token's claims
+only label the user.
 
 **Reads** are typed routes rather than a ScanDAL proxy. A proxy would have kept the browser's
 SDK scans, but the SDK obtains a ScanDAL capability for every Table version it reads, which is a
 Spiral credential in the browser unless the proxy also took over storage resolution. The routes
 run the same scans in the backend, on one pinned table version each, and return JSON columns.
-The shared demo Project (`AGENT_TRACES_PROJECT`) is readable by signed-in users of any Organization
-with an active Agents installation. The backend reads it using its configured demo installation
-(`AGENT_TRACES_INSTALLATION_ID` and the Application key); viewers need no personal grant on the
-publisher's Project. Every demo read checks the viewer's installation, caching that check for at
-most 60 seconds and never beyond the access token's expiry. All other Projects are read with the
-user's own credential. Replayer changes still require the user's own write permission on the
-Project the replay plays into.
+Replayer changes still require the user's own write permission on the Project the replay plays
+into.
+
+**What stays in the backend, and why.** The Worker took over the session, the credentials, the
+sample data's narrowing and the Project list. The pages' scans and `/v1/logs` ingest stay: they
+use the Rust SDK's Table reads and `Table::ingest`, which the TypeScript SDK does not have. So
+does the replayer, a long-running process.
+
+The backend's state is in PostgreSQL for now. Spiral apps keep their state in Cloudflare Durable
+Objects, not Spiral (there is no Apps installation storage), and the planned shape is one object
+per Project. It would hold that Project's replayer settings, replay batches and whether it is
+connected (`tenants`), with an alarm driving its replay in place of the PostgreSQL lease
+(`replayer_holders`) and heartbeats. Ingest keys would carry their Project in their visible
+prefix, so the Worker routes an export to that Project's object, which checks the key's hash.
+That removes today's lookup by hash across every tenant. The move is its own change: the
+replayer and ingest keys are rebuilt around it.
 
 Every page is a query run when the page opens: there are no rollup tables or in-memory copies to
 keep in step. The routes, under `/api/projects/{project}`, are:
@@ -307,10 +318,10 @@ installation cannot create the refresh Triggers.
 ## Connecting a team's agents
 
 Besides the demo, a viewer can send their own agents' telemetry to a Spiral Project of theirs
-and pick it from the Project menu, which lists the viewer's Projects that the app's installation
-in their Organization reaches, then the demo (Sample data). Every page's route names its Project
-(`/api/projects/{project}/...`). Tenant Projects are read with the viewer's own credential;
-the shared demo is read with the server's installation and has the replay's controls.
+and pick it from the Project switcher, which lists the viewer's Projects that the app's
+installation in their Organization reaches, then the demo (Sample data). Every API route names
+its Project (`/api/projects/{project}/...`). Tenant Projects are read with the viewer's own
+credential; the shared demo is read with a token narrowed to it and has the replay's controls.
 
 - **Set up.** On the Setup page, someone who may write to the Project has the backend create
   its `events` table, as the Application's
@@ -407,7 +418,8 @@ project. The scripts use the Python `spiral-sdk` 0.16.67 or later.
    ```
 
 2. Register the Application, give it a key and install it for the project. It writes
-   `data/backend.env` (with a new cookie-sealing key) and `data/app-key.json`. On a local stack
+   `data/backend.env`, `data/app-key.json` and the Worker's `worker/.dev.vars` (with a new
+   session-sealing secret). On a local stack
    the API's token audience is its `127.0.0.1` address, and ScanDAL keeps the hosted audience:
 
    ```bash
@@ -442,8 +454,13 @@ project. The scripts use the Python `spiral-sdk` 0.16.67 or later.
    env -i HOME="$HOME" PATH="$PATH" bash -c 'set -a; source data/backend.env; exec target/release/agent-traces serve'
    ```
 
-5. Run the app and open http://127.0.0.1:3100. The dev server forwards `/api/`, `/oauth/` and
-   `/v1/` to the backend on 8081. Sign in, then start the replayer from Admin.
+5. Run the Worker, which forwards to the backend on 8081, then the app, and open
+   http://127.0.0.1:3100. The dev server forwards `/api/`, `/oauth/`, `/session` and `/v1/` to
+   the Worker on 8787. Sign in, then start the replayer from Admin.
+
+   ```bash
+   cd worker && npm install && npm run dev
+   ```
 
    ```bash
    cd app && npm install && npm run dev
@@ -460,8 +477,9 @@ scans of its own.
 
 ## Deploy
 
-[deploy/gcp](deploy/gcp/README.md) describes the Cloud Run service, its first setup and the
-GitHub Actions release that ships `main`'s newest commit with green CI.
+[deploy/gcp](deploy/gcp/README.md) describes the backend's Cloud Run services, their first setup
+and the GitHub Actions release that ships `main`'s newest commit with green CI. The same release
+then deploys the page and its Worker ([worker/README.md](worker/README.md)).
 
 ## Operating
 
@@ -484,8 +502,8 @@ The operator commands read `data/backend.env` like the server (`set -a; source d
 
 - A session's agent is the least `agent` among its rows and its model the greatest `model`:
   aggregates offer min and max, not the most common value.
-- Unlike o11y, tabs do not coordinate session renewal through Web Locks: two tabs renewing at
-  once can each redeem the same rotating refresh grant, and the loser signs in again.
+- The sample data needs no sign-in, so the Worker reads it as the app's installation for anyone;
+  its scans run on the backend at the app's cost.
 - The replayer needs CPU between requests and one instance that stays up: its Cloud Run service
   disables CPU throttling and keeps one instance.
 - The app cannot delete a dataset or one of its versions; every version stays readable by its ID.

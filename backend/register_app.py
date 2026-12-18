@@ -4,15 +4,17 @@ Run it against the stack the backend will use, signed in as an owner of the proj
 Organization, who approves the installation. It is safe to rerun: it finds the Application by
 name and brings its callback, scopes and key up to date.
 
-- Users sign in through the backend at `<origin>/oauth/cookie/callback` on the Application's public
-  client registration. Spiral uses the scopes from sign-in to propose the installation grant.
-- The replayer signs in as the Application with a private key and acts as the installation. The
-  key lives in `data/app-key.json` (git ignores `data/`); its public half is registered here. In
-  production, store the private key in Secret Manager instead.
+- Users sign in through the app's Worker at `<origin>/oauth/cookie/callback`, which
+  authenticates as the Application with its private key (`private_key_jwt`). Spiral uses the
+  scopes from sign-in to propose the installation grant.
+- The Worker and the replayer sign in as the Application with that key and act as the
+  installation. The key lives in `data/app-key.json` (git ignores `data/`); its public half is
+  registered here. In production, store the private key as the Worker's `APP_PRIVATE_JWK` secret
+  and in Secret Manager for the backend.
 
-It writes `data/backend.env` with the backend's settings for this stack, including a new
-cookie-sealing key on first run. The defaults are the hosted endpoints; the README gives a local
-stack's.
+It writes `data/backend.env` with the backend's settings for this stack, and `worker/.dev.vars`
+with the Worker's for `wrangler dev`, including a new session-sealing secret on first run. The
+defaults are the hosted endpoints; the README gives a local stack's.
 """
 
 from __future__ import annotations
@@ -52,6 +54,7 @@ SCOPES = [
 DATA = Path(__file__).resolve().parent.parent / "data"
 KEY = DATA / "app-key.json"
 ENV = DATA / "backend.env"
+WORKER_VARS = Path(__file__).resolve().parent.parent / "worker" / ".dev.vars"
 
 
 def _b64(value: int) -> str:
@@ -88,9 +91,9 @@ def ensure_application(spiral_client: spiral.Client, project: str, name: str, or
         name=name,
         enabled=True,
         scopes=SCOPES,
-        # `/oauth/callback` is the backend's callback before appkit's routes; keeping it registered
-        # lets this run before or after the deploy that moves sign-in to `/oauth/cookie/callback`.
-        redirect_uris=[f"{origin}/oauth/cookie/callback", f"{origin}/oauth/callback"],
+        redirect_uris=[f"{origin}/oauth/cookie/callback"],
+        # The Worker signs users in as a confidential client, with the key registered below.
+        token_endpoint_auth_method="private_key_jwt",
         allowed_cors_origins=[origin],
         jwks={"keys": [*(k for k in previous if k.get("kid") != key["kid"]), public_jwk(key)]},
     )
@@ -122,20 +125,39 @@ def install(spiral_client: spiral.Client, project: str, application: str) -> str
     return installation.id
 
 
-def write_env(values: dict[str, str]) -> None:
-    previous = {}
-    if ENV.exists():
-        for line in ENV.read_text().splitlines():
+def read_env(path: Path) -> dict[str, str]:
+    values = {}
+    if path.exists():
+        for line in path.read_text().splitlines():
             if "=" in line and not line.startswith("#"):
                 name, _, value = line.partition("=")
-                previous[name] = value
-    # Keep the sealing key across runs, so existing browser sessions stay valid.
-    values["AGENT_TRACES_BROWSER_COOKIE_KEY"] = (
-        previous.get("AGENT_TRACES_BROWSER_COOKIE_KEY") or base64.b64encode(secrets.token_bytes(64)).decode()
-    )
-    ENV.write_text("".join(f"{name}={value}\n" for name, value in values.items()))
-    os.chmod(ENV, 0o600)
-    log(f"wrote {ENV}")
+                values[name] = value
+    return values
+
+
+def write_env(path: Path, values: dict[str, str]) -> None:
+    path.write_text("".join(f"{name}={value}\n" for name, value in values.items()))
+    os.chmod(path, 0o600)
+    log(f"wrote {path}")
+
+
+def worker_vars(values: dict[str, str], key: dict, backend: str, scandal_audience: str | None) -> dict[str, str]:
+    """The Worker's settings for `wrangler dev`: the same Application, the backend as its origin."""
+    previous = read_env(WORKER_VARS)
+    worker = {
+        "SPIRAL_AUTH_URL": values["AGENT_TRACES_PLATFORM_AUTH_URL"],
+        "SPIRAL_API_URL": values["AGENT_TRACES_PLATFORM_API_URL"],
+        "SPIRAL_CLIENT_ID": values["AGENT_TRACES_APP_CLIENT_ID"],
+        "SPIRAL_INSTALLATION_ID": values["AGENT_TRACES_INSTALLATION_ID"],
+        "DEMO_PROJECTS": json.dumps([{"id": values["AGENT_TRACES_PROJECT"], "name": "Sample data"}]),
+        "ORIGIN_URL": backend,
+        "APP_PRIVATE_JWK": json.dumps(key),
+        # Keep the sealing secret across runs, so existing browser sessions stay valid.
+        "SESSION_SECRET": previous.get("SESSION_SECRET") or base64.b64encode(secrets.token_bytes(32)).decode(),
+    }
+    if audience := scandal_audience:
+        worker["SPIRAL_SCANDAL_AUDIENCE"] = audience
+    return worker
 
 
 def main() -> None:
@@ -146,10 +168,14 @@ def main() -> None:
     parser.add_argument("--api-url", default="https://api.spiraldb.dev", help="the API, also the users' token audience")
     parser.add_argument("--auth-url", default="https://auth.spiraldb.com", help="the OAuth issuer")
     parser.add_argument("--scandal-url", help="the ScanDAL server for users' reads and operator commands")
-    parser.add_argument("--scandal-audience", help="the audience that ScanDAL server accepts, if not --scandal-url")
+    parser.add_argument(
+        "--scandal-audience",
+        help="the audience that ScanDAL server accepts, if not --scandal-url: the Worker asks for it",
+    )
     parser.add_argument(
         "--spfs-url", default="https://spfs.spiraldb.dev", help="the SPFS endpoint of the replayer's embedded ScanDAL"
     )
+    parser.add_argument("--bind", default="127.0.0.1:8081", help="where the backend listens for the Worker")
     parser.add_argument("--database-url", default="postgresql://agent_traces:agent_traces@127.0.0.1:5433/agent_traces")
     args = parser.parse_args()
 
@@ -169,13 +195,11 @@ def main() -> None:
         "AGENT_TRACES_DATABASE_URL": args.database_url,
         "AGENT_TRACES_DATABASE_MIGRATIONS": "apply",
     }
-    for name, value in (
-        ("AGENT_TRACES_SCANDAL_URL", args.scandal_url),
-        ("AGENT_TRACES_SCANDAL_AUDIENCE", args.scandal_audience),
-    ):
-        if value:
-            values[name] = value
-    write_env(values)
+    if args.scandal_url:
+        values["AGENT_TRACES_SCANDAL_URL"] = args.scandal_url
+    values["AGENT_TRACES_BIND"] = args.bind
+    write_env(ENV, values)
+    write_env(WORKER_VARS, worker_vars(values, key, f"http://{args.bind}", args.scandal_audience or args.scandal_url))
 
 
 if __name__ == "__main__":
