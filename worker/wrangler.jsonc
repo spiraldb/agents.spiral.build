@@ -1,0 +1,30 @@
+// Agents' Worker: the frontend, the session routes and the API's front door. See README's
+// "Hosting" for what each value is and the two secrets (`wrangler secret put`):
+//   APP_PRIVATE_JWK  the Application's private JWK (`private_key_jwt`, installation tokens)
+//   SESSION_SECRET   32 random bytes in base64 that seal the session cookie
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agents",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "../app/dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // These paths are the Worker's, never a file or the page.
+    "run_worker_first": ["/api/*", "/session", "/oauth/*", "/v1/*"]
+  },
+  // Logs, but not invocation logs: those record each request's URL, and the sign-in callback's
+  // carries the authorization code and state.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
+  "vars": {
+    "SPIRAL_AUTH_URL": "https://auth.spiraldb.com",
+    "SPIRAL_API_URL": "https://api.spiraldb.dev",
+    "SPIRAL_SCANDAL_AUDIENCE": "https://scandal.spiraldb.dev",
+    "SPIRAL_CLIENT_ID": "<APPLICATION_ID>",
+    "SPIRAL_INSTALLATION_ID": "<INSTALLATION_ID>",
+    "DEMO_PROJECTS": "[{\"id\": \"agent-traces-recovery-545686\", \"name\": \"Sample data\"}]",
+    "ORIGIN_URL": "<ORIGIN_URL>",
+    "HOST_REDIRECTS": "{\"agent-traces.spiral.build\": \"https://agents.spiral.build\"}"
+  }
+}
