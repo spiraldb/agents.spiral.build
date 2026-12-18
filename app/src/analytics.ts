@@ -33,9 +33,9 @@ export async function trackPageview(pathname: string) {
 
 const pages = ["/sessions", "/usage", "/exposure", "/datasets", "/setup", "/admin"];
 
-/** Project and session identifiers never become part of an analytics URL. */
+/** Session identifiers never become part of an analytics URL, and addresses name no Project. */
 export function pagePath(pathname: string) {
   if (pathname === "/") return "/";
-  if (matchPath("/projects/:project/sessions/:id", pathname)) return "/sessions/detail";
-  return pages.find((page) => matchPath(`/projects/:project${page}`, pathname));
+  if (matchPath("/sessions/:id", pathname)) return "/sessions/detail";
+  return pages.find((page) => matchPath(page, pathname));
 }

@@ -11,8 +11,8 @@
   },
   "dependencies": {
     "@plausible-analytics/tracker": "^0.4.7",
-    "@spiraldb/appkit": "^0.0.3",
-    "@spiraldb/react": "^0.1.15",
+    "@spiraldb/appkit": "^0.0.5",
+    "@spiraldb/react": "^0.1.16",
     "apache-arrow": "^21.2.0",
     "echarts": "^6.1.0",
     "react": "^19.2.0",

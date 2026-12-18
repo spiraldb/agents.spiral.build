@@ -1,216 +1,148 @@
-import {
-  AccountMenu,
-  AppShell,
-  LoadingScreen,
-  Lockup,
-  NavItem,
-  NavList,
-  ScopeSwitcher,
-  signIn,
-  SplashScreen,
-  ThemeSwitch,
-  type IconName,
-} from "@spiraldb/appkit";
-import { Button, Callout, Skeleton } from "@spiraldb/react/controls";
+import { FrameNavigation, NavItem, NavList, SignInRequired, SpiralApp, useSpiralApp, type IconName } from "@spiraldb/appkit";
 import { useEffect, type ReactNode } from "react";
-import { Link, Navigate, Route, Routes, useLocation, useMatch, useNavigate, useParams } from "react-router-dom";
+import { Link, Navigate, Outlet, Route, Routes, useLocation, useMatch, useNavigate, useParams } from "react-router-dom";
 
 import { trackPageview } from "./analytics.ts";
-import { homePath, loadProjects, projectAt, projectName, projectPath, projectSegment, selectProject, useProjects, type ProjectChoice } from "./data/projects.ts";
+import { homePath, ProjectsFromSession, useProjects } from "./data/projects.ts";
 import { AdminPage } from "./pages/AdminPage.tsx";
 import { ConversationPage } from "./pages/ConversationPage.tsx";
 import { ConversationsPage } from "./pages/ConversationsPage.tsx";
-import { ExposurePage } from "./pages/ExposurePage.tsx";
 import { DatasetsPage } from "./pages/DatasetsPage.tsx";
+import { ExposurePage } from "./pages/ExposurePage.tsx";
 import { SetupPage } from "./pages/SetupPage.tsx";
 import { UsagePage } from "./pages/UsagePage.tsx";
-import { session, useSession, type SessionState } from "./spiral/session.ts";
+import { setUnauthorizedHandler } from "./spiral/api.ts";
+import { STORAGE_KEY } from "./storage.ts";
 
-const PRODUCT = "Agents";
-const SIDEBAR_STORAGE_KEY = "agent-traces.sidebar";
 const LEDE = "See what a team's coding agents do and cost, from the OpenTelemetry logs they send to Spiral.";
-
-export function App() {
-  const state = useSession();
-  const { pathname } = useLocation();
-  useEffect(() => {
-    if (state.status === "signed-out") void trackPageview("/");
-    if (state.status === "signed-in" && pathname !== "/") void trackPageview(pathname);
-  }, [pathname, state.status]);
-  if (state.status === "restoring") return <LoadingScreen label="Restoring your session…" />;
-  if (state.status !== "signed-in") {
-    return (
-      <SplashScreen
-        title={<Lockup product={PRODUCT} size={24} />}
-        lede={LEDE}
-        notices={state.error ? <Callout tone="error" title="Sign-in failed">{state.error}</Callout> : undefined}
-        action={<Button variant="primary" onClick={() => signIn()}>Sign in with Spiral</Button>}
-        footer={<ThemeSwitch includeSystem />}
-      />
-    );
-  }
-  return <SignedIn account={state} />;
-}
-
-type Account = Extract<SessionState, { status: "signed-in" }>;
+const NOTE = "An owner of your Organization approves Agents and chooses the Projects it reads.";
 
 /**
- * The app for a signed-in viewer, once it knows which Projects they can pick. Every page is under
- * its Project, `/projects/<project>/...`; an address without one opens the default Project.
+ * The app: `SpiralApp` owns the session, its screens, the frame, the Project switcher and the
+ * account menu; the app adds its pages and their navigation. Addresses name no Project: the
+ * switcher picks the one the pages read, and a session's page shows the Project it belongs to.
  */
-function SignedIn({ account }: { account: Account }) {
-  const projects = useProjects();
-  useEffect(() => {
-    void loadProjects();
-  }, []);
-  if (projects.status === "error") {
-    return (
-      <SplashScreen
-        title={<Lockup product={PRODUCT} size={24} />}
-        lede={LEDE}
-        notices={<Callout tone="error" title="Could not read your projects">{projects.error}</Callout>}
-        action={<Button variant="primary" onClick={() => void loadProjects()}>Try again</Button>}
-        footer={<ThemeSwitch includeSystem />}
-      />
-    );
-  }
+export function App() {
+  const navigate = useNavigate();
+  const { pathname } = useLocation();
   return (
-    <Routes>
-      <Route path="/projects/:project/*" element={<ProjectScope account={account} />} />
-      <Route path="*" element={<InDefaultProject account={account} />} />
-    </Routes>
-  );
-}
-
-/** An address without a Project, such as `/`, a bookmark from before addresses named one, or
- * Studio's return to `/connect`: the same page in the default Project, once the Projects are read. */
-function InDefaultProject({ account }: { account: Account }) {
-  const { current } = useProjects();
-  const { pathname, search } = useLocation();
-  if (!current) return <Shell account={account} />;
-  return <Navigate to={{ pathname: projectPath(pathname === "/" ? "" : pathname, current.id), search }} replace />;
-}
-
-/** The pages of the Project the URL names. They read whichever Project the store holds, so they
- * draw only once it holds this one; a Project the viewer cannot pick goes to the default. */
-function ProjectScope({ account }: { account: Account }) {
-  const { status, projects, current } = useProjects();
-  const { project: segment = "" } = useParams();
-  const { pathname, search } = useLocation();
-  const named = projectAt(projects, segment);
-  useEffect(() => {
-    if (named) selectProject(named.id);
-  }, [named]);
-  if (status === "ready" && !named) return <Navigate to="/" replace />;
-  // The demo by its Project ID, as links from before it had its own segment name it.
-  if (named && segment !== projectSegment(named)) {
-    const page = pathname.slice(`/projects/${segment}`.length);
-    return <Navigate to={{ pathname: projectPath(page, named.id), search }} replace />;
-  }
-  if (!named || current !== named) return <Shell account={account} />;
-  const { isAdmin } = account;
-  return (
-    <Shell account={account} project={named}>
+    <SpiralApp
+      name="Agents"
+      storageKey={STORAGE_KEY}
+      lede={LEDE}
+      note={NOTE}
+      navigate={navigate}
+      // A session belongs to one Project: choosing another leaves it for that Project's list.
+      onProjectChange={() => {
+        if (pathname.startsWith("/sessions/")) navigate("/sessions");
+      }}
+    >
+      <ProjectsFromSession />
+      <SessionHooks />
       <Routes>
-        <Route index element={<Navigate to={projectPath(homePath(named))} replace />} />
-        <Route path="sessions" element={<ConversationsPage />} />
-        <Route path="sessions/:id" element={<ConversationPage />} />
-        <Route path="usage" element={<UsagePage />} />
-        <Route path="exposure" element={<ExposurePage />} />
-        <Route path="datasets" element={<DatasetsPage />} />
-        <Route path="setup" element={<SetupPage />} />
-        {isAdmin && <Route path="admin" element={<AdminPage />} />}
-        {/* Earlier pages' addresses, which links and bookmarks still hold, and where Studio returns
-            new-Project requests proposed with /connect as their return address. */}
+        <Route index element={<Home />} />
+        <Route element={<Pages />}>
+          <Route path="sessions" element={<ConversationsPage />} />
+          <Route path="usage" element={<UsagePage />} />
+          <Route path="exposure" element={<ExposurePage />} />
+          <Route path="datasets" element={<DatasetsPage />} />
+          <Route path="setup" element={<SetupPage />} />
+          <Route path="admin" element={<AdminOnly />} />
+        </Route>
+        {/* A session's page reads the session first, then shows its Project. */}
+        <Route element={<Pages awaitProject={false} />}>
+          <Route path="sessions/:id" element={<ConversationPage />} />
+        </Route>
+        {/* Earlier addresses, which links and bookmarks still hold. */}
+        <Route path="projects/:project/*" element={<FromProjectAddress />} />
         {["overview", "models", "tools", "calls"].map((path) => (
           <Route key={path} path={path} element={<MovedTo path="/usage" />} />
         ))}
         <Route path="conversations" element={<MovedTo path="/sessions" />} />
         <Route path="conversations/:id" element={<MovedSession />} />
         <Route path="connect" element={<MovedTo path="/setup" />} />
-        <Route path="*" element={<Navigate to={projectPath("")} replace />} />
+        <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
-    </Shell>
+    </SpiralApp>
   );
 }
 
-/** The frame around the pages: it draws at once, with a placeholder switcher and no page until
- * the Project is known. Its administrators, members of the Organization that publishes it, also
- * get the Admin pages. */
-function Shell({ account, project, children }: { account: Account; project?: ProjectChoice; children?: ReactNode }) {
-  const nav = (path: string) => (project ? projectPath(path, project.id) : path);
+/** What the app does with the session outside its pages: page views, and a 401 from the API. */
+function SessionHooks() {
+  const { session, refreshSession } = useSpiralApp();
+  const { pathname } = useLocation();
+  useEffect(() => setUnauthorizedHandler(() => void refreshSession()), [refreshSession]);
+  useEffect(() => void trackPageview(pathname), [pathname, session.status]);
+  return null;
+}
+
+/** `/`: the splash for a visitor, else the Project's first page. */
+function Home() {
+  const { session } = useSpiralApp();
+  const { status, current } = useProjects();
+  if (session.status !== "signed-in") return <SignInRequired />;
   return (
-    <AppShell
-      key={project?.id ?? ""}
-      product={PRODUCT}
-      homeHref="/"
-      storageKey={SIDEBAR_STORAGE_KEY}
-      topbar={project ? <ProjectSwitcher /> : <Skeleton width="180px" className="at-switcher-skeleton" aria-label="Reading your projects" />}
-      actions={
-        <AccountMenu
-          name={account.name ?? account.email ?? "Signed in"}
-          details={account.name && account.email ? <span>{account.email}</span> : undefined}
-          userId={account.user}
-          picture={account.picture}
-          organization={{ id: account.organization, name: account.organizationName, avatarUrl: account.organizationAvatarUrl }}
-          onSignOut={() => void session.signOut()}
-        />
-      }
-      navigation={
-        <>
-          <NavList aria-label="Main">
-            <NavRow to={nav("/sessions")} icon="list-ordered">Sessions</NavRow>
-            <NavRow to={nav("/usage")} icon="chart-column">Usage</NavRow>
-            <NavRow to={nav("/exposure")} icon="access">Exposure</NavRow>
-            <NavRow to={nav("/datasets")} icon="table">Datasets</NavRow>
-            <NavRow to={nav("/setup")} icon="settings">Setup</NavRow>
-            {account.isAdmin && <NavRow to={nav("/admin")} icon="lock">Admin</NavRow>}
-          </NavList>
-        </>
-      }
-    >
-      {children}
-    </AppShell>
+    <>
+      {status === "ready" && current && <Navigate to={homePath(current)} replace />}
+    </>
   );
 }
 
-/** An earlier page's address: the page that took its place in the same Project, with the same query. */
-function MovedTo({ path }: { path: string }) {
-  return <Navigate to={{ pathname: projectPath(path), search: useLocation().search }} replace />;
-}
-
-/** An earlier session address, `/conversations/:id`, with its query, such as the call it opens. */
-function MovedSession() {
-  const { id = "" } = useParams();
-  return <MovedTo path={`/sessions/${encodeURIComponent(id)}`} />;
-}
-
-/** The Project the pages show: one of the viewer's own, or the replayed sample data. */
-function ProjectSwitcher() {
-  const { projects, current } = useProjects();
-  const navigate = useNavigate();
-  const inSetup = useMatch("/projects/:project/setup");
-  if (!current) return null;
+/** The pages' frame: the sidebar, and the page once the Project it reads is known. */
+function Pages({ awaitProject = true }: { awaitProject?: boolean }) {
+  const { status, isAdmin } = useProjects();
   return (
-    <ScopeSwitcher
-      label="Project"
-      icon="project"
-      name={projectName(current)}
-      choicesLabel="Projects"
-      choices={projects.map((p) => ({ id: p.id, name: projectName(p), detail: p.isDemo ? "Replayed sessions, read-only" : undefined }))}
-      currentId={current.id}
-      onSelect={(id) => navigate(projectPath("", id))}
-      actions={inSetup ? [] : [{ label: "Set up agents…", icon: "settings", onSelect: () => navigate(projectPath("/setup")) }]}
-    />
+    <>
+      <FrameNavigation>
+        <NavList aria-label="Main">
+          <NavRow to="/sessions" icon="list-ordered">Sessions</NavRow>
+          <NavRow to="/usage" icon="chart-column">Usage</NavRow>
+          <NavRow to="/exposure" icon="access">Exposure</NavRow>
+          <NavRow to="/datasets" icon="table">Datasets</NavRow>
+          <NavRow to="/setup" icon="settings">Setup</NavRow>
+          {isAdmin && <NavRow to="/admin" icon="lock">Admin</NavRow>}
+        </NavList>
+      </FrameNavigation>
+      {(!awaitProject || status === "ready") && <Outlet />}
+    </>
   );
+}
+
+function AdminOnly() {
+  const { isAdmin } = useProjects();
+  return isAdmin ? <AdminPage /> : <Navigate to="/" replace />;
 }
 
 /** A sidebar item, current on its page and the pages under it, such as a session under Sessions. */
-function NavRow({ to, icon, children }: { to: string; icon: IconName; children: string }) {
+function NavRow({ to, icon, children }: { to: string; icon: IconName; children: ReactNode }) {
   const current = useMatch({ path: to, end: false }) !== null;
   return (
     <NavItem icon={icon} current={current} asChild>
       <Link to={to}>{children}</Link>
     </NavItem>
   );
+}
+
+/** `/projects/<project>/<page>`, from when addresses named their Project: the page, in that Project when the viewer can open it. */
+function FromProjectAddress() {
+  const { project = "", "*": rest = "" } = useParams();
+  const { session, selectProject } = useSpiralApp();
+  const { search } = useLocation();
+  // The demo had its own segment name.
+  const named = project === "sample-data" ? session.projects.find((p) => p.isDemo) : session.projects.find((p) => p.id === project);
+  useEffect(() => {
+    if (named) selectProject(named.id);
+  }, [named, selectProject]);
+  return <Navigate to={{ pathname: `/${rest}`, search }} replace />;
+}
+
+/** An earlier page's address: the page that took its place, with the same query. */
+function MovedTo({ path }: { path: string }) {
+  return <Navigate to={{ pathname: path, search: useLocation().search }} replace />;
+}
+
+/** An earlier session address, `/conversations/:id`, with its query, such as the call it opens. */
+function MovedSession() {
+  const { id = "" } = useParams();
+  return <MovedTo path={`/sessions/${encodeURIComponent(id)}`} />;
 }

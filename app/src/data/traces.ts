@@ -1,4 +1,4 @@
-import { api } from "../spiral/session.ts";
+import { api } from "../spiral/api.ts";
 import { projectApi } from "./projects.ts";
 
 /** A trace: one top-level prompt of a session and the turn that answered it, subagents included. */
@@ -67,13 +67,13 @@ export function searchUrl(query: URLSearchParams, q: string): string {
   return projectApi(`/traces?${params}`);
 }
 
-export function traceUrl(id: string): string {
-  return projectApi(`/traces/${encodeURIComponent(id)}`);
+export function traceUrl(id: string, project?: string): string {
+  return projectApi(`/traces/${encodeURIComponent(id)}`, project);
 }
 
 /** The traces nearest a trace by meaning, in any range, that ask something else. */
-export function similarUrl(id: string): string {
-  return projectApi(`/traces/${encodeURIComponent(id)}/similar`);
+export function similarUrl(id: string, project?: string): string {
+  return projectApi(`/traces/${encodeURIComponent(id)}/similar`, project);
 }
 
 type SearchMode = "hybrid" | "semantic" | "words" | "prompts";

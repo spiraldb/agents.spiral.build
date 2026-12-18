@@ -2,18 +2,18 @@ import { appearanceBootstrapScript } from "@spiraldb/appkit";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-import { THEME_STORAGE_KEY } from "./src/theme.ts";
+import { STORAGE_KEY } from "./src/storage.ts";
 
-// The page and the backend share one origin: in production nginx forwards `/api/` and `/oauth/`
-// to the backend; here the dev server does. Sign-in redirects to this origin's `/oauth/callback`,
-// so it must equal the backend's AGENT_TRACES_PUBLIC_ORIGIN.
-const origin = new URL(process.env.AGENT_TRACES_PUBLIC_ORIGIN ?? "http://127.0.0.1:3100");
-const backend = process.env.AGENT_TRACES_BACKEND ?? "http://127.0.0.1:8081";
+// The backend serves the session routes and the API; nginx puts them on the page's origin. In
+// development this server forwards everything that is not the page to the backend
+// (http://127.0.0.1:8081), so sign-in returns to the backend's callback.
+const backend = process.env.AGENTS_BACKEND ?? "http://127.0.0.1:8081";
 const server = {
-  host: origin.hostname,
-  port: Number(origin.port),
+  host: "127.0.0.1",
+  port: 3100,
   strictPort: true,
-  proxy: { "/api/": backend, "/oauth/": backend, "/v1/": backend },
+  // A key starting with ^ is a pattern: `/session` alone, not the `/sessions` pages.
+  proxy: { "/api/": backend, "/oauth/": backend, "^/session(\\?|$)": backend, "/v1/": backend },
 };
 
 export default defineConfig({
@@ -22,9 +22,9 @@ export default defineConfig({
     {
       // Set the stored theme in the page's head, before the bundle loads, so a dark page does not
       // flash light.
-      name: "agent-traces-appearance",
+      name: "agents-appearance",
       transformIndexHtml: () => [
-        { tag: "script", children: appearanceBootstrapScript(THEME_STORAGE_KEY), injectTo: "head-prepend" },
+        { tag: "script", children: appearanceBootstrapScript(`${STORAGE_KEY}.theme`), injectTo: "head-prepend" },
       ],
     },
   ],

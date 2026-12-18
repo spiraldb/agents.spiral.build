@@ -1,5 +1,5 @@
 import { projectApi } from "./projects.ts";
-import { api } from "../spiral/session.ts";
+import { api } from "../spiral/api.ts";
 
 /** Which sessions a dataset holds: those with events in the range that match every other field
  * it names. An absent predicate keeps both kinds. */

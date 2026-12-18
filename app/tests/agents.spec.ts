@@ -1,22 +1,26 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 const lastExport = Date.now() - 7 * 3_600_000;
-const project = "/projects/team-123456";
-const sample = "/projects/sample-data/sessions";
+const team = { id: "team-123456", isDemo: false };
+const demo = { id: "demo", name: "Sample data", isDemo: true };
+const signedIn = {
+  status: "signed-in",
+  user: { id: "user_tester", name: "Tester", email: "tester@example.test" },
+  organization: { id: "org_team", name: "Team" },
+  installation: { status: "active" },
+  projects: [team, demo],
+};
+const visitor = { status: "anonymous", projects: [] };
 
-test.beforeEach(async ({ page }) => {
+/** Answers `/session` as the backend would, and the API's reads as an empty team Project and a sample. */
+async function serve(page: Page, session: unknown = signedIn, access: Record<string, unknown> = { allProjects: false, configurationUrl: "https://studio.example/agents" }) {
+  await page.route("**/session", (route) => route.fulfill({ json: session }));
   await page.route("**/api/**", (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (pathname === "/api/browser/session") {
-      return json({ user: "tester", organization: "team", accessExpiry: Date.now() / 1000 + 600 });
-    }
-    if (pathname === "/api/projects") {
-      return json({
-        projects: [{ id: "team-123456", isDemo: false, lastExportAt: null }, { id: "demo", isDemo: true, lastExportAt: lastExport }],
-        access: { allProjects: false, configurationUrl: "https://studio.example/agents" },
-      });
-    }
+    if (pathname === "/api/viewer") return json({ isAdmin: false, access });
+    if (pathname === "/api/projects/team-123456/summary") return json({ lastExportAt: null });
+    if (pathname === "/api/projects/demo/summary") return json({ lastExportAt: lastExport });
     if (pathname.startsWith("/api/projects/demo/")) {
       if (pathname.endsWith("/activity")) return json({ bucketMs: 600_000, groups: {}, sessions: {} });
       const includesExport = Number(searchParams.get("from_ms")) <= lastExport && lastExport < Number(searchParams.get("to_ms"));
@@ -31,13 +35,68 @@ test.beforeEach(async ({ page }) => {
     }
     return route.fulfill({ status: 404, json: { detail: "events is not readable" } });
   });
+}
+
+test.beforeEach(async ({ page }) => serve(page));
+
+/** Opens the sample Project, as a returning viewer who last chose it. */
+async function inSample(page: Page) {
+  await page.addInitScript(() => localStorage.setItem("agents.project", "demo"));
+}
+const sample = "/sessions";
+
+test("A visitor sees the splash at home and signs in to explore", async ({ page }) => {
+  await serve(page, visitor);
+  await page.goto("/");
+  await expect(page.getByRole("button", { name: "Sign in with Spiral" })).toBeVisible();
+  // The demo needs a signed-in viewer, so the splash offers no way in without signing in.
+  await expect(page.getByRole("link", { name: "Explore the demo" })).toHaveCount(0);
+});
+
+test("A session link asks a visitor to sign in", async ({ page }) => {
+  await serve(page, visitor);
+  await page.goto("/sessions/private-session");
+  await expect(page.getByRole("button", { name: "Sign in with Spiral" })).toBeVisible();
+});
+
+test("A signed-in viewer opens a session in its Project from an address that names none", async ({ page }) => {
+  await page.route("**/api/sessions/one?*", (route) => {
+    return route.fulfill({ json: {
+      project: "demo",
+      rows: { session_id: ["one"], kind: ["prompt"], prompt_text: ["Fix a flaky test"], event_time: [lastExport], observed_time: [lastExport] },
+      outcome: null,
+    } });
+  });
+  await page.goto(`/sessions/one?since=${lastExport}`);
+  await expect(page.getByText("Fix a flaky test").first()).toBeVisible();
+  await expect(page.getByRole("button", { name: "Project: Sample data" })).toBeVisible();
+  await expect(page).toHaveURL(`/sessions/one?since=${lastExport}`);
+});
+
+test("The app declares no icon of its own and frames its pages in SpiralApp", async ({ page }) => {
+  await page.goto("/usage");
+  await expect(page.locator('link[rel~="icon"]')).toHaveCount(1);
+  expect(await page.locator('link[rel~="icon"]').getAttribute("href")).not.toBe("/favicon.svg");
+  await expect(page).toHaveTitle("Agents | Spiral");
+  await expect(page.getByRole("button", { name: "Project: team-123456" })).toBeVisible();
+  await expect(page.getByRole("navigation").getByRole("link", { name: "Usage" })).toBeVisible();
+});
+
+test("Home opens Setup for a Project that has had no exports", async ({ page }) => {
+  await page.goto("/");
+  await expect(page).toHaveURL("/setup");
+});
+
+test("An address from before addresses were Project-free opens the page in its Project", async ({ page }) => {
+  await page.goto("/projects/sample-data/sessions?range=1h");
+  await expect(page).toHaveURL("/sessions?range=1h");
+  await expect(page.getByRole("button", { name: "Project: Sample data" })).toBeVisible();
 });
 
 test("Setup shows missing installation scopes and checks them again after Studio approval", async ({ page }) => {
   let missingScopes = ["catalog:write", "compute:read", "compute:run"];
-  await page.route("**/api/projects", (route) => route.fulfill({ json: {
-    projects: [{ id: "team-123456", isDemo: false, lastExportAt: null }],
-    access: { allProjects: true, missingScopes, configurationUrl: "https://studio.example/agents" },
+  await page.route("**/api/viewer", (route) => route.fulfill({ json: {
+    isAdmin: false, access: { allProjects: true, missingScopes, configurationUrl: "https://studio.example/agents" },
   } }));
   await page.route("**/connect", (route) => route.fulfill({ json: {
     canManage: true, ready: false, endpoint: "https://agents.example/v1/logs", keys: [],
@@ -47,7 +106,7 @@ test("Setup shows missing installation scopes and checks them again after Studio
     attempts++;
     return route.fulfill({ json: { ready: true } });
   });
-  await page.goto(project + "/setup");
+  await page.goto("/setup");
   const studio = page.getByRole("link", { name: "Check Project access" });
   await expect(studio).toHaveAttribute("href", "https://studio.example/agents");
   const scopes = page.getByRole("list", { name: "Missing scopes" });
@@ -77,19 +136,15 @@ test("Setup shows the next action and recovers after a failed table creation", a
     keys++;
     return route.fulfill({ json: { id: "test", key: "agt_test_only" } });
   });
-  await page.goto(project + "/exposure");
-  await page.getByRole("button", { name: "Project: team-123456" }).click();
-  await page.getByRole("button", { name: /Set up agents/ }).click();
-  await expect(page).toHaveURL(project + "/setup");
+  await page.goto("/exposure");
+  await page.getByRole("navigation").getByRole("link", { name: "Setup" }).click();
+  await expect(page).toHaveURL("/setup");
   await expect(page.getByRole("button", { name: "Create the tables" })).toBeVisible();
   await expect(page.locator('[aria-current="step"]')).toHaveText("1. Project");
   expect(attempts).toBe(0);
   await expect(page.getByText(/<your agents key>/)).toHaveCount(0);
   await page.getByRole("button", { name: "Create the tables" }).click();
   await expect(page.getByRole("link", { name: "Check Project access" })).toHaveAttribute("href", "https://studio.example/agents");
-  await page.getByRole("button", { name: "Project: team-123456" }).click();
-  await expect(page.getByRole("button", { name: /Set up agents/ })).toHaveCount(0);
-  await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Try again" }).click();
   await expect(page.locator('[aria-current="step"]')).toHaveText("2. Key");
   await page.getByRole("button", { name: "New key" }).click();
@@ -111,7 +166,7 @@ test("A new key does not inherit activity from an older key", async ({ page }) =
   await page.route("**/conversations?*", (route) => route.fulfill({ json: {
     conversations: { root_session_id: ["old"], title: ["Older session"], last_seen: [lastExport] },
   } }));
-  await page.goto(project + "/setup");
+  await page.goto("/setup");
   await expect(page.getByText("Older session")).toBeVisible();
   await page.getByRole("button", { name: "New key" }).click();
   await expect(page.getByText("Send a prompt in a new session.")).toBeVisible();
@@ -119,26 +174,27 @@ test("A new key does not inherit activity from an older key", async ({ page }) =
 });
 
 test("Sample setup offers real Projects without placeholder credentials", async ({ page }) => {
-  await page.goto(sample);
-  await page.getByRole("button", { name: "Project: Sample data" }).click();
-  await page.getByRole("button", { name: /Set up agents/ }).click();
+  await page.addInitScript(() => localStorage.setItem("agents.project", "demo"));
+  await page.goto("/setup");
   await expect(page.getByText(/<your agents key>/)).toHaveCount(0);
   await page.getByRole("button", { name: /team-123456/ }).click();
-  await expect(page).toHaveURL(project + "/setup");
+  await expect(page).toHaveURL("/setup");
+  await expect(page.getByRole("button", { name: "Project: team-123456" })).toBeVisible();
   await expect(page.getByText(/You need access/)).toBeVisible();
   await expect(page.getByRole("button", { name: "Create the tables" })).toHaveCount(0);
 });
 
 for (const path of ["exposure", "usage", "sessions"]) {
   test(path + " offers one route to Setup for unreadable events", async ({ page }) => {
-    await page.goto(project + "/" + path);
+    await page.goto("/" + path);
     const setup = page.getByRole("link", { name: "Set up agents" });
-    await expect(setup).toHaveAttribute("href", project + "/setup");
+    await expect(setup).toHaveAttribute("href", "/setup");
     await expect(page.getByText(/events is not readable/)).toHaveCount(0);
   });
 }
 
 test("Sample data opens on the latest export and respects an explicit live range", async ({ page }) => {
+  await inSample(page);
   await page.goto(sample);
   await expect(page.getByText("Sample session")).toBeVisible();
   await expect(page.getByRole("option", { name: "Latest sample" })).toHaveCount(1);
@@ -148,6 +204,7 @@ test("Sample data opens on the latest export and respects an explicit live range
 });
 
 test("A fixed demo range takes precedence over the last export", async ({ page }) => {
+  await inSample(page);
   const from = lastExport - 600_000;
   const to = lastExport - 300_000;
   const fleet = page.waitForRequest("**/fleet?*");
@@ -162,12 +219,13 @@ test("A service failure does not prompt the viewer to set up the Project", async
   await page.route("**/exposure**", (route) => route.request().resourceType() === "fetch"
     ? route.fulfill({ status: 503, json: { detail: "Service unavailable" } })
     : route.fallback());
-  await page.goto(project + "/exposure");
+  await page.goto("/exposure");
   await expect(page.getByText(/Cannot read the totals: Service unavailable/)).toBeVisible();
   await expect(page.getByRole("link", { name: "Set up agents" })).toHaveCount(0);
 });
 
 test("The 30-day timeline keeps labels apart as the window changes size", async ({ page }) => {
+  await inSample(page);
   await page.goto(sample + "?range=30d");
   const ticks = page.locator(".at-fleet .at-tl-tick");
   await expect(ticks.first()).toBeVisible();
@@ -188,6 +246,7 @@ const turn = {
 };
 
 test("Search keeps the paused demo range and links to the turn", async ({ page }) => {
+  await inSample(page);
   await page.route("**/api/projects/demo/traces?*", (route) => route.fulfill({ json: { mode: "hybrid", traces: [turn] } }));
   await page.goto(sample + "?repo=demo");
   const field = page.getByRole("searchbox", { name: "Search turns by meaning or words" });
@@ -206,6 +265,7 @@ test("Search keeps the paused demo range and links to the turn", async ({ page }
 });
 
 test("Prompt search opens the right message without a trace lookup", async ({ page }) => {
+  await inSample(page);
   let traceReads = 0;
   await page.route("**/api/projects/demo/traces/**", (route) => {
     traceReads++;
@@ -214,7 +274,8 @@ test("Prompt search opens the right message without a trace lookup", async ({ pa
   await page.route("**/api/projects/demo/traces?*", (route) => route.fulfill({ json: {
     mode: "prompts", traces: [{ ...turn, response: null, by_meaning: false, by_words: true }],
   } }));
-  await page.route("**/conversations/one?*", (route) => route.fulfill({ json: {
+  await page.route("**/api/sessions/one?*", (route) => route.fulfill({ json: {
+    project: "demo",
     rows: {
       session_id: ["one", "one"], kind: ["prompt", "prompt"], prompt_text: ["First turn", turn.prompt],
       event_time: [lastExport - 5000, lastExport], observed_time: [lastExport - 5000, lastExport],
@@ -230,6 +291,7 @@ test("Prompt search opens the right message without a trace lookup", async ({ pa
 });
 
 test("Word search explains the fallback and offers a new query", async ({ page }) => {
+  await inSample(page);
   await page.route("**/api/projects/demo/traces?*", (route) => route.fulfill({ json: {
     mode: "words", traces: new URL(route.request().url()).searchParams.get("q") === "fix" ? [turn] : [],
   } }));
@@ -245,7 +307,7 @@ test("A private Project ignores a demo search URL", async ({ page }) => {
     if (route.request().url().includes("/traces")) searches++;
     return route.fulfill({ json: { total: 0, rows: {}, titles: {}, conversations: {}, offset: 0, groups: {}, sessions: {}, bucketMs: 600000 } });
   });
-  await page.goto(project + "/sessions?q=fix");
+  await page.goto("/sessions?q=fix");
   await expect(page.getByLabel("Order", { exact: true })).toBeVisible();
   await expect(page.getByRole("searchbox", { name: /Search turns/ })).toHaveCount(0);
   expect(searches).toBe(0);
