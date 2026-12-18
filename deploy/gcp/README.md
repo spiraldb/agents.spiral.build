@@ -71,6 +71,14 @@ Every step below is for an operator.
    probes. The replayer's template disables CPU throttling and keeps one instance: it works
    between requests. Check `/api/readiness`, sign in, and start the replayer from the demo's
    Overview.
+
+   **Keep the app's service at one instance, or turn on session affinity.** The backend signs in
+   as the Application's public client. Spiral revokes a public client's whole sign-in when a
+   refresh token it already rotated comes back. Within one instance, parallel requests share one
+   renewal; two instances renewing the same session at once sign the person out. Set
+   `run.googleapis.com/maxScale: "1"` in `service.yaml`, or
+   `gcloud run services update <SERVICE> --session-affinity`, until the Worker (#28), whose
+   authenticated client gets the issuer's 60 s reuse grace, holds the session.
 5. **DNS.** Map `agents.spiral.build` to the service (a Cloud Run domain mapping or a load
    balancer) and wait for its certificate. The origin must equal `AGENT_TRACES_PUBLIC_ORIGIN` and
    the Application's registered callback exactly. The app's former hostname,
