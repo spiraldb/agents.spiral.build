@@ -491,14 +491,14 @@ async fn ingest(table: &Table, pieces: &[RecordBatch]) -> Result<Segment> {
     }
 }
 
-/// Whether the viewer may connect `project` and manage its keys.
+/// Whether the viewer may connect `project` and manage its keys, as Spiral answers for their
+/// token.
 pub(crate) async fn may_manage(
     state: &AppState,
     headers: &HeaderMap,
     project: &str,
 ) -> Result<bool, ApiError> {
-    let caller = state.auth.caller(headers)?;
-    let client = state.auth.client(&caller)?;
+    let client = state.auth.read_client(headers)?;
     Ok(client
         .authorization()
         .check_permissions(PermissionBatchRequest {
@@ -560,16 +560,13 @@ pub async fn status(
     })))
 }
 
-/// Check that a change comes from the app's own pages and from a viewer who may manage the
-/// Project.
+/// Check that a change comes from a viewer who may manage the Project; the Worker has checked
+/// that it comes from the app's own page.
 pub(crate) async fn admit_change(
     state: &AppState,
     headers: &HeaderMap,
     project: &str,
 ) -> Result<(), ApiError> {
-    if !state.auth.same_origin(headers) {
-        return Err(ApiError::new(403, "Changes must come from the app."));
-    }
     if !may_manage(state, headers, project).await? {
         return Err(ApiError::new(404, "Not Found"));
     }
@@ -585,7 +582,7 @@ pub async fn connect(
 ) -> Result<Json<Value>, ApiError> {
     let project = tenant(&scope)?;
     admit_change(&state, &headers, project).await?;
-    let caller = state.auth.caller(&headers)?;
+    let caller = state.auth.caller(&headers).await?;
     let tenant = Tenant {
         project: project.to_owned(),
         organization: caller.organization,
@@ -659,7 +656,7 @@ pub async fn create_key(
 ) -> Result<Json<Value>, ApiError> {
     let project = tenant(&scope)?;
     admit_change(&state, &headers, project).await?;
-    let caller = state.auth.caller(&headers)?;
+    let caller = state.auth.caller(&headers).await?;
     let key = mint_key(&state.store, project, &caller.user)
         .await
         .map_err(ApiError::internal)?;

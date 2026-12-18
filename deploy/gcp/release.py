@@ -4,18 +4,19 @@
     release.py release     # stage a tagged candidate with no traffic, probe it, then promote it
 
 Runtime settings (environment, secrets, Cloud SQL, scaling) belong to the operator: a release
-reads the serving configuration and changes only the two images and the release label. It never
-moves the service to a commit that is not a descendant of the serving one. If the public origin
-fails after promotion, it moves all traffic back to the previous revision.
+reads the serving configuration and changes only the image and the release label. It never
+moves the service to a commit that is not a descendant of the serving one. If the service fails
+its readiness after promotion, it moves all traffic back to the previous revision.
 
-The app's service runs a `web` and a `backend` container; the replayer's service runs a
-`backend` alone, which answers only its readiness. A release swaps the images of the containers
-the service has, and probes what that service serves.
+Both services run a `backend` container alone: the app's serves the routes the app's Worker
+forwards to, and the replayer's answers only its readiness. The Worker, not these services, is
+the public origin, so a release probes each service at its own URL. A service that still runs
+the `web` container of the nginx era needs service.yaml applied again first.
 
 Configuration comes from the environment: GCP_PROJECT, GCP_REGION, GCP_CLOUD_RUN_SERVICE,
-AGENT_TRACES_PUBLIC_ORIGIN, RELEASE_SHA, and for `release` WEB_IMAGE and BACKEND_IMAGE as
-digest-pinned references. RELEASE_PATHS, if set, holds the git pathspecs of what the service
-runs, separated by whitespace: `preflight` then skips a commit that changes none of them.
+RELEASE_SHA, and for `release` BACKEND_IMAGE as a digest-pinned reference. RELEASE_PATHS, if
+set, holds the git pathspecs of what the service runs, separated by whitespace: `preflight` then
+skips a commit that changes none of them.
 """
 
 from __future__ import annotations
@@ -152,17 +153,15 @@ def candidate_spec(service: dict, previous: str, name: str, tag: str) -> dict:
 
 
 def container_names(service: dict) -> list[str]:
-    """The app's containers the service runs: `web` and `backend`, or `backend` alone."""
-    names = sorted(
-        c.get("name") for c in service["spec"]["template"]["spec"]["containers"] if c.get("name") in ("web", "backend")
-    )
-    if names not in (["backend", "web"], ["backend"]):
-        raise ReleaseError("the service needs containers named web and backend, or backend alone")
+    """The app's containers the service runs: `backend` alone."""
+    names = [c.get("name") for c in service["spec"]["template"]["spec"]["containers"]]
+    if names != ["backend"]:
+        raise ReleaseError("the service needs one container, named backend; apply deploy/gcp/service.yaml")
     return names
 
 
 def release() -> None:
-    service_name, sha, origin = env("GCP_CLOUD_RUN_SERVICE"), env("RELEASE_SHA"), env("AGENT_TRACES_PUBLIC_ORIGIN")
+    service_name, sha = env("GCP_CLOUD_RUN_SERVICE"), env("RELEASE_SHA")
     service = describe()
     previous = serving_revision(service)
     name = f"{service_name}-{sha[:12]}-{int(time.time()) % 100000}"
@@ -173,16 +172,13 @@ def release() -> None:
     tagged = describe()
     url = next(t["url"] for t in tagged["status"]["traffic"] if t.get("tag") == tag)
     print(f"staged {name} at {url}", file=sys.stderr)
-    serves_app = "web" in container_names(service)
     probe(f"{url}/api/readiness")
-    if serves_app:
-        probe(f"{url}/")
     gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={name}=100")
     if scaled_to_zero(service):
         print(f"{service_name} runs no instances by its scaling; nothing to probe", file=sys.stderr)
     else:
         try:
-            probe(f"{origin if serves_app else tagged['status']['url']}/api/readiness", attempts=12)
+            probe(f"{tagged['status']['url']}/api/readiness", attempts=12)
         except ReleaseError:
             gcloud("run", "services", "update-traffic", service_name, f"--to-revisions={previous}=100")
             raise

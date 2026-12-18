@@ -33,10 +33,7 @@ pub async fn propose(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    if !state.auth.same_origin(&headers) {
-        return Err(ApiError::new(403, "Changes must come from the app."));
-    }
-    let caller = state.auth.caller(&headers)?;
+    let caller = state.auth.caller(&headers).await?;
     let installation = state
         .tenants
         .installation(&state.config, &caller.organization)
@@ -87,10 +84,7 @@ pub async fn finish(
     headers: HeaderMap,
     Path(request_id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
-    if !state.auth.same_origin(&headers) {
-        return Err(ApiError::new(403, "Changes must come from the app."));
-    }
-    let caller = state.auth.caller(&headers)?;
+    let caller = state.auth.caller(&headers).await?;
     let installation = state
         .tenants
         .installation(&state.config, &caller.organization)

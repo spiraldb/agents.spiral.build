@@ -41,10 +41,11 @@ spec:
             - { name: AGENT_TRACES_SPFS_URL, value: https://spfs.spiraldb.dev }
             - { name: AGENT_TRACES_DATABASE_MIGRATIONS, value: verify }
             - { name: AGENT_TRACES_APP, value: "off" }
+            # The replay's exports go straight to the app's Cloud Run service, not through the
+            # Worker: thousands of sessions export at once, and the Worker would only forward them.
+            - { name: AGENT_TRACES_OTLP_ENDPOINT, value: <APP_SERVICE_URL>/v1/logs }
             - name: AGENT_TRACES_APP_JWK_JSON
               valueFrom: { secretKeyRef: { name: agent-traces-app-jwk, key: "1" } }
-            - name: AGENT_TRACES_BROWSER_COOKIE_KEY
-              valueFrom: { secretKeyRef: { name: agent-traces-cookie-key, key: "1" } }
             - name: AGENT_TRACES_DATABASE_URL
               valueFrom: { secretKeyRef: { name: agent-traces-database-url, key: "1" } }
           startupProbe:

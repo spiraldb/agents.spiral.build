@@ -1,7 +1,6 @@
 /**
- * Same-origin JSON requests to the app's API. The backend reads the session cookie, uses the
- * Spiral credential it holds and keeps the session fresh, so the page holds no token and renews
- * nothing.
+ * Same-origin JSON requests to the app's API. The Worker attaches the Spiral credential each
+ * request may use and keeps the session fresh, so the page holds no token and renews nothing.
  */
 
 export class ApiError extends Error {

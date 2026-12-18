@@ -1,8 +1,8 @@
 name: Deploy
 run-name: Deploy main's newest commit with passing CI
 
-# Ships the newest main commit whose CI push run passed to Cloud Run: a green CI run on main
-# starts it, and a manual run redeploys. The job resolves its commit when it starts, so the one
+# Ships the newest main commit whose CI push run passed: the backend to Cloud Run, then the page
+# and its Worker to Cloudflare. A green CI run on main starts it, and a manual run redeploys. The job resolves its commit when it starts, so the one
 # pending run GitHub keeps behind an active deploy ships the newest green commit, and release.py
 # refuses to move the serving revision backwards. See deploy/gcp/README.md.
 
@@ -37,6 +37,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     environment: gcp
+    outputs:
+      sha: ${{ steps.pin.outputs.sha }}
     permissions:
       actions: read  # Find CI runs.
       contents: read
@@ -46,7 +48,6 @@ jobs:
       GCP_REGION: ${{ vars.GCP_REGION }}
       GCP_CLOUD_RUN_SERVICE: ${{ vars.GCP_CLOUD_RUN_SERVICE }}
       GCP_ARTIFACT_REGISTRY: ${{ vars.GCP_ARTIFACT_REGISTRY }}
-      AGENT_TRACES_PUBLIC_ORIGIN: ${{ vars.AGENT_TRACES_PUBLIC_ORIGIN }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -55,6 +56,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Pin main's newest commit with passing CI
+        id: pin
         env:
           GH_TOKEN: ${{ github.token }}
         # Newest by ancestry, not by when its run finished: CI runs can finish out of order. The
@@ -75,6 +77,7 @@ jobs:
           fi
           git checkout --detach "$sha"
           printf 'RELEASE_SHA=%s\n' "$sha" >> "$GITHUB_ENV"
+          printf 'sha=%s\n' "$sha" >> "$GITHUB_OUTPUT"
           printf 'Deploying %s.\n' "$sha" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Check the deploy configuration
         run: |
@@ -82,7 +85,6 @@ jobs:
             echo '::error::Set GCP_ARTIFACT_REGISTRY to REGION-docker.pkg.dev/PROJECT/REPOSITORY in the target project and region.'
             exit 1
           fi
-          : "${AGENT_TRACES_PUBLIC_ORIGIN:?Set AGENT_TRACES_PUBLIC_ORIGIN in the gcp environment}"
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
           project_id: ${{ vars.GCP_PROJECT }}
@@ -131,24 +133,21 @@ jobs:
       # Gives build-images.sh the Actions cache's address and token for its layer cache.
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
         if: steps.preflight.outputs.deploy == 'true' || steps.replayer.outputs.deploy == 'true'
-      - name: Build and smoke-test the image pair
+      - name: Build and smoke-test the backend image
         if: steps.preflight.outputs.deploy == 'true' || steps.replayer.outputs.deploy == 'true'
         id: build
-        run: deploy/container/build-images.sh "$RELEASE_SHA" | tail -n 2 >> "$GITHUB_OUTPUT"
-      - name: Publish the images by digest
+        run: deploy/container/build-images.sh "$RELEASE_SHA" | tail -n 1 >> "$GITHUB_OUTPUT"
+      - name: Publish the image by digest
         if: steps.preflight.outputs.deploy == 'true' || steps.replayer.outputs.deploy == 'true'
         id: images
         env:
-          WEB: ${{ steps.build.outputs.web }}
           BACKEND: ${{ steps.build.outputs.backend }}
         run: |
           gcloud auth configure-docker "${GCP_ARTIFACT_REGISTRY%%/*}" --quiet
-          printf 'web=%s\n' "$(deploy/gcp/publish-image.sh "$WEB" "$GCP_ARTIFACT_REGISTRY/agent-traces-web" "$RELEASE_SHA")" >> "$GITHUB_OUTPUT"
           printf 'backend=%s\n' "$(deploy/gcp/publish-image.sh "$BACKEND" "$GCP_ARTIFACT_REGISTRY/agent-traces-backend" "$RELEASE_SHA")" >> "$GITHUB_OUTPUT"
       - name: Stage, probe and promote the revision
         if: steps.preflight.outputs.deploy == 'true'
         env:
-          WEB_IMAGE: ${{ steps.images.outputs.web }}
           BACKEND_IMAGE: ${{ steps.images.outputs.backend }}
         run: python3 deploy/gcp/release.py release
       - name: Stage, probe and promote the replayer's revision
@@ -157,3 +156,47 @@ jobs:
           GCP_CLOUD_RUN_SERVICE: ${{ vars.GCP_CLOUD_RUN_SERVICE }}-replayer
           BACKEND_IMAGE: ${{ steps.images.outputs.backend }}
         run: python3 deploy/gcp/release.py release
+
+  # The page and its Worker, which hold the session and forward the API to the backend released
+  # above. It runs once the cloudflare environment is configured: the account and API token, and
+  # the Worker's settings as variables. Its secrets (APP_PRIVATE_JWK, SESSION_SECRET) are set once
+  # with `wrangler secret put`; see worker/README.md.
+  worker:
+    needs: deploy
+    if: vars.CLOUDFLARE_ACCOUNT_ID != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: cloudflare
+    permissions:
+      contents: read
+    env:
+      CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID }}
+      SPIRAL_CLIENT_ID: ${{ vars.SPIRAL_CLIENT_ID }}
+      SPIRAL_INSTALLATION_ID: ${{ vars.SPIRAL_INSTALLATION_ID }}
+      DEMO_PROJECTS: ${{ vars.DEMO_PROJECTS }}
+      ORIGIN_URL: ${{ vars.ORIGIN_URL }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ needs.deploy.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.14.1
+      - name: Build the page
+        working-directory: app
+        run: npm ci && npm run build
+      - name: Install the Worker's dependencies
+        working-directory: worker
+        run: npm ci
+      # Only this step sees the API token, not the packages' install scripts.
+      - name: Deploy the Worker
+        working-directory: worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: |
+          npx wrangler deploy \
+            --var "SPIRAL_CLIENT_ID:$SPIRAL_CLIENT_ID" \
+            --var "SPIRAL_INSTALLATION_ID:$SPIRAL_INSTALLATION_ID" \
+            --var "DEMO_PROJECTS:$DEMO_PROJECTS" \
+            --var "ORIGIN_URL:$ORIGIN_URL"

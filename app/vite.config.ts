@@ -4,16 +4,16 @@ import { defineConfig } from "vite";
 
 import { STORAGE_KEY } from "./src/storage.ts";
 
-// The backend serves the session routes and the API; nginx puts them on the page's origin. In
-// development this server forwards everything that is not the page to the backend
-// (http://127.0.0.1:8081), so sign-in returns to the backend's callback.
-const backend = process.env.AGENTS_BACKEND ?? "http://127.0.0.1:8081";
+// The Worker serves the page, the session routes and the API on one origin. In development
+// `wrangler dev` runs it (http://127.0.0.1:8787) and this server forwards everything that is not
+// the page to it, so sign-in returns to the Worker's callback.
+const worker = process.env.AGENTS_WORKER ?? "http://127.0.0.1:8787";
 const server = {
   host: "127.0.0.1",
   port: 3100,
   strictPort: true,
   // A key starting with ^ is a pattern: `/session` alone, not the `/sessions` pages.
-  proxy: { "/api/": backend, "/oauth/": backend, "^/session(\\?|$)": backend, "/v1/": backend },
+  proxy: { "/api/": worker, "/oauth/": worker, "^/session(\\?|$)": worker, "/v1/": worker },
 };
 
 export default defineConfig({

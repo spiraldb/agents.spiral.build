@@ -2,9 +2,8 @@
 //! app's installation reaches, which agents fill through the OTLP receiver.
 //!
 //! Every page's API route names its Project (`/api/projects/{project}/...`); the page's own
-//! addresses do not, and `/session` lists the Projects it may switch between. Tenant reads use the
-//! viewer's credential; a Project they cannot read answers like a missing one. The shared demo
-//! reads as the app's installation for viewers with an active Agents installation. Only the demo
+//! addresses do not, and the app's Worker finds and narrows the Project. Reads use the token the
+//! Worker forwards; a Project the viewer cannot read answers like a missing one. Only the demo
 //! has the backend's in-memory copies; a tenant's pages read its tables. The load generator
 //! replays into the demo or any connected Project (`control`).
 
@@ -63,13 +62,13 @@ fn missing_scopes(approved: &[String]) -> Vec<&'static str> {
 /// `GET /api/viewer`: what the signed-in viewer may do in the app, as `{isAdmin, access}`.
 /// `isAdmin` is whether they administer the app (the publisher's members). `access` describes
 /// which of the Organization's Projects the installation reaches and the scopes it lacks, and
-/// links to the installation in Spiral Studio when Spiral supplies a URL. `/session` lists the
-/// Projects themselves.
+/// links to the installation in Spiral Studio when Spiral supplies a URL. The Worker lists the
+/// Projects themselves in its `/session`.
 pub async fn viewer(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let caller = state.auth.caller(&headers)?;
+    let caller = state.auth.caller(&headers).await?;
     let client = state.auth.client(&caller)?;
     let installations = client.installations();
     let (installation, configuration_url, admin) = tokio::join!(

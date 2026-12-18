@@ -31,6 +31,7 @@ export function App() {
       storageKey={STORAGE_KEY}
       lede={LEDE}
       note={NOTE}
+      demoHref="/sessions"
       navigate={navigate}
       // A session belongs to one Project: choosing another leaves it for that Project's list.
       onProjectChange={() => {

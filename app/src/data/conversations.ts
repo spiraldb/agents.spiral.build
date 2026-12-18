@@ -129,7 +129,7 @@ export interface ConversationEvent extends TraceEvent {
 
 export interface Conversation {
   id: string;
-  /** The Project that holds it: its address names none, so the backend finds it. */
+  /** The Project that holds it: its address names none, so the Worker finds it. */
   project: string;
   /** Every event, its sessions' rows in their own order, sessions by when they began. */
   events: ConversationEvent[];
@@ -138,7 +138,7 @@ export interface Conversation {
 
 /**
  * The read of conversation `id`, from `fromMs` on when the list knows when it began. Its address
- * names no Project: the backend looks in the Projects the viewer can open, `hint` first.
+ * names no Project: the Worker looks in the Projects the viewer can open, `hint` first.
  */
 export function conversationUrl(id: string, fromMs: number | undefined, hint: string | undefined): string {
   const query = new URLSearchParams();

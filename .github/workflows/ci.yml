@@ -68,7 +68,26 @@ jobs:
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm test
 
-  # A push to main deploys, and the deploy builds and smoke-tests the same images first.
+  worker:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.14.1
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      # Bundles the Worker as `wrangler deploy` would, without an account or a deploy. The web job
+      # builds the page; an empty assets folder stands in for it here.
+      - run: mkdir -p ../app/dist && npx wrangler deploy --dry-run --outdir "$RUNNER_TEMP/worker"
+
+  # A push to main deploys, and the deploy builds and smoke-tests the same image first.
   images:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
@@ -81,7 +100,5 @@ jobs:
           version: v0.38.2
       # Gives build-images.sh the Actions cache's address and token for its layer cache.
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
-      - name: Build and smoke-test the image pair
+      - name: Build and smoke-test the backend image
         run: deploy/container/build-images.sh "$GITHUB_SHA"
-      - name: Check nginx access logs
-        run: deploy/container/test-access-log.sh "agent-traces-web:$GITHUB_SHA"

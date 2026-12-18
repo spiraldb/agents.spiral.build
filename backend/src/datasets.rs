@@ -712,7 +712,7 @@ pub async fn save(
         ));
     }
     request.filter.validate()?;
-    let caller = state.auth.caller(&headers)?;
+    let caller = state.auth.caller(&headers).await?;
     let sources = Sources::open(&state, &headers, project).await?;
     let candidates = candidates(&sources.events, &request.filter).await?;
     let picked = pick(candidates, &request.filter);

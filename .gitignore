@@ -7,3 +7,6 @@ __pycache__/
 /app/test-results/
 /app/tsconfig.tsbuildinfo
 /target/
+/worker/node_modules/
+/worker/.wrangler/
+/worker/.dev.vars
