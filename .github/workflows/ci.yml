@@ -63,6 +63,8 @@ jobs:
           node-version: 24.14.1
       - run: npm ci
       - run: npm run build
+      - name: Check the page renders through SpiralApp
+        run: npx appkit-conformance
       - run: npx playwright install --with-deps --only-shell chromium
       - run: npm test
 
