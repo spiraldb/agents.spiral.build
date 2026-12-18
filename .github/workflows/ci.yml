@@ -81,3 +81,5 @@ jobs:
       - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
       - name: Build and smoke-test the image pair
         run: deploy/container/build-images.sh "$GITHUB_SHA"
+      - name: Check nginx access logs
+        run: deploy/container/test-access-log.sh "agent-traces-web:$GITHUB_SHA"
